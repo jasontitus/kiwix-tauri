@@ -400,12 +400,14 @@ Only after preparation does the interactive command ask for `START`. It then
 updates the app **in place**, runs one combined scenario, and reserves cleanup
 within a **600-second total window**. Comparison mode installs both prepared
 apps and runs one paired AB or BA session; the opposite order requires
-another explicitly authorized window. Unexpected state stops the run rather
-than starting a debugging/retry loop. A successful **DEVICE RELEASED** message
+another authorized window. Unexpected state stops the run rather than
+starting a debugging/retry loop. A successful **DEVICE RELEASED** message
 requires a matching-device receipt confirming host cleanup and remote-runner
 termination. It reports completed steps and the failure, if any; release
 does not mean the tests passed. The assistant must immediately repeat the
-device handoff in chat and obtain a new agreement before further access.
+device handoff in chat. Every iPhone in the prepared receipt needs the
+owner's agreement for that window unless that particular iPhone has
+standing authorization and exactly matches the local `KIWIX_IPHONE_UDID`.
 
 For an assistant/API workflow, prepare first while the owner uses the phone:
 
@@ -413,8 +415,9 @@ For an assistant/API workflow, prepare first while the owner uses the phone:
 npm run iphone -- --prepare-only
 ```
 
-After the owner explicitly grants the short window, run the prepared artifact
-without any build step:
+Check authorization for every device in the receipt before running it.
+For `iphone-to-iphone`, the sender's authorization does not cover the
+receiver. Once all devices are authorized, run without rebuilding:
 
 ```sh
 npm run iphone -- --prepared .native/iphone-tool/prepared.json --start-device-window
@@ -509,10 +512,10 @@ unnecessary enrichment of every system process. `--userspace` takes
 precedence over `--mobdev2`; the ineffective latter flag is removed.
 The userspace tunnel is USB-first with Bonjour fallback, **not forced Wi-Fi**.
 The 12-second command limits and overall window remain unchanged. An earlier
-physical run completed five three-sample reader checkpoints, including both
-Wikipedia homes, both Animal bodies and native Hawaii. Our map was blocked
-by an app document-closing error; no map pair or general memory win is claimed.
-See [measured results and limits](PLATFORM_COMPARISON.md#physical-iphone-paired-wikipedia-memory-is-mixed).
+combined run reached both Wikipedia homes, both Animal bodies and native
+Hawaii, but did not measure our map. Later separate Wikipedia and Hawaii
+windows passed on a dedicated iPhone 13 Pro, including state preservation
+and cleanup. See [the scoped results and their limits](PLATFORM_COMPARISON.md#physical-iphone-scoped-wikipedia-and-hawaii).
 
 Host verification passed 12 memory-accounting and seven transport/ownership
 regressions, including actual offline CoreDevice parser coverage. Device,

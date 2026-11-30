@@ -1204,9 +1204,35 @@ The [simulator verification receipt](benchmarks/2026-11-05-iphone-simulator-veri
 records the exercised workflow, exact source/artifact bindings, rendered-map
 admission and preservation/cleanup results.
 
+#### Physical iPhone: scoped Wikipedia and Hawaii
+
+On an iPhone 13 Pro running iOS 27.2.1, Workbench `c7b8cbc3` and the
+source-built upstream reader `09a5ff1c` passed two separate baseline-first
+windows. Both readers opened the admitted Wikipedia 100 archive, found
+Animal through search, and rendered the article. Both opened the public
+replacement Hawaii StreetZIM, zoomed and panned. The existing library,
+settings, bookmarks and tabs were preserved, and cleanup was confirmed
+at the end of each window. The physical run reused the admitted Wikipedia
+archive; fresh import was exercised separately on the simulator.
+
+| Physical checkpoint | Workbench | Upstream | Boundary |
+|---|---:|---:|---|
+| Wikipedia 100 Home | 204.37 MiB | 189.54 MiB | Both captured the real Home page |
+| Animal after search | 253.49 MiB | 327.78 MiB | Both captured the article, montage and classification |
+| Hawaii after zoom and pan | 297.84 MiB | 319.79 MiB | Diagnostic: same 30 mi scale and island group, different vertical framing |
+
+Each number is the median of three observed kernel-coalition footprint-ledger
+sums after a 30-second settle. The before/after screenshots confirmed the real
+content in each app, not identical viewport or profile state. The Hawaii
+images place Oahu higher in Workbench, partly under map controls, so the
+map numbers do not establish an advantage at matched framing. These are
+not PSS, deduplicated RAM, peak memory or independent replication. This
+does not establish an overall winner, calibrated speed or Nearby sharing
+acceptance.
+
 #### Physical iPhone: paired Wikipedia memory is mixed
 
-On the same iPhone 17 Pro Max running iOS27.0.1, the baseline-first run
+In an earlier baseline-first run on a separate iPhone 17 Pro Max running iOS 27.0.1, the runner
 captured three stable observed-coalition samples per checkpoint after a
 30-second settling interval:
 
