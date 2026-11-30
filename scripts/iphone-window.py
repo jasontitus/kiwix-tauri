@@ -10,6 +10,7 @@ import fnmatch
 import hashlib
 import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
@@ -1231,8 +1232,10 @@ class Window:
             return min(seconds, left)
         # Launch's positional bundle begins variadic app arguments. Keep device
         # and output options before every leaf command's positional arguments.
+        # CoreDevice accepts whole seconds only. The fractional host timeout
+        # below still enforces a tighter window or per-step deadline.
         argv = ["xcrun", "devicectl", "device", *args[:2], "--device", self.device,
-                "--timeout", str(bounded(timeout)), "--json-output", str(receipt),
+                "--timeout", str(math.ceil(bounded(timeout))), "--json-output", str(receipt),
                 *args[2:]]
         started = time.monotonic()
         command(argv, bounded(timeout + 1), self.output / (label + ".log"))

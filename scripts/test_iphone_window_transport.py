@@ -515,6 +515,23 @@ class FilteredSamplerOwnershipTests(unittest.TestCase):
 
 
 class CoreDeviceLaunchParserTests(unittest.TestCase):
+    def test_fractional_copy_deadline_uses_whole_device_seconds_with_strict_host_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(window_module.time, "monotonic", return_value=100):
+                window = window_module.Window(Path(directory), "host-only-fixture", 600)
+                for remaining, expected in ((9.75, "10"), (0.25, "1")):
+                    with self.subTest(remaining=remaining), patch.object(window_module, "command") as run:
+                        run.side_effect = subprocess.TimeoutExpired("devicectl", remaining)
+                        with self.assertRaises(subprocess.TimeoutExpired):
+                            window.ctl("copy", ["copy", "from"], 10, deadline=100 + remaining)
+                        argv, host_timeout, _ = run.call_args.args
+                        self.assertEqual(argv[argv.index("--timeout") + 1], expected)
+                        self.assertEqual(host_timeout, remaining)
+                with patch.object(window_module, "command") as run:
+                    with self.assertRaises(TimeoutError):
+                        window.ctl("expired", ["copy", "from"], 10, deadline=100)
+                    run.assert_not_called()
+
     def test_malformed_success_inventory_raises_the_handoff_diagnostic(self):
         success = {"info": {"outcome": "success"}}
         with tempfile.TemporaryDirectory() as directory:
