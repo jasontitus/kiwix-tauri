@@ -531,6 +531,22 @@ def map_fixture(source):
     return source, expected_id, expected_size, expected_sha256
 
 
+def wiki_search_book(books):
+    # Search results show book titles, not UUIDs. Check this before selecting
+    # a tab or admitting a fresh fixture, even if the other edition has no hit
+    # on the first page of results.
+    pinned = None
+    for book in books:
+        if book.get("id") == WIKI_ID:
+            if (pinned is not None or book.get("size") != WIKI_SIZE or
+                    book.get("available") is not True or book.get("title") != "Wikipedia 100"):
+                raise RuntimeError("Wikipedia search requires one available pinned Wikipedia 100")
+            pinned = book
+        elif book.get("title") == "Wikipedia 100" and book.get("available") is not False:
+            raise RuntimeError("Another available archive uses the Wikipedia 100 search result label")
+    return pinned
+
+
 def other_hawaii_edition(books, selected_id):
     other_id = MAP_ID if selected_id == PUBLIC_HAWAII[0] else PUBLIC_HAWAII[0]
     return any(book.get("id") != selected_id and (book.get("id") == other_id or book.get("title") == "Hawaii")
@@ -2161,10 +2177,8 @@ def run_instrumented(args, authorized_start):
                 raise RuntimeError("Existing received archive is not the expected managed UUID and size")
             status["existing_received_job_before"] = nearby_job(window, "before-nearby", app["bundle_id"], nearby)
             status["transfer_performed_this_run"] = False
-        wiki_books = [book for book in before["books"] if book.get("id") == WIKI_ID]
-        if wiki_workload and (len(wiki_books) > 1 or (wiki_books and wiki_books[0].get("size") != WIKI_SIZE)):
-            raise RuntimeError("Wikipedia inventory is ambiguous or has unexpected size")
-        wiki_fresh = wiki_workload and not wiki_books
+        wiki_book = wiki_search_book(before["books"]) if wiki_workload else None
+        wiki_fresh = wiki_workload and wiki_book is None
         if wiki_fresh and not simulator:
             raise RuntimeError("Wikipedia 100 must already be admitted exactly once; do not reimport")
         wiki_tab = fixture_tab(before, WIKI_ID) if wiki_workload else None
@@ -2372,7 +2386,6 @@ def run_instrumented(args, authorized_start):
             if native_reused:
                 variables["KIWIX_REUSED_SIMULATOR_BASELINE"] = "1"
             if wiki_workload:
-                wiki_book = wiki_books[0] if wiki_books else None
                 selected = next((tab for tab in before["tabs"] if wiki_tab and tab["id"] == wiki_tab["id"]), None)
                 variables["KIWIX_OURS_WIKI_AT_HOME"] = "1" if selected is None or unquote(selected.get("path", "")) in ("", wiki_book["mainPath"]) else "0"
                 if wiki_fresh:

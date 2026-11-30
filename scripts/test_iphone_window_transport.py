@@ -244,6 +244,20 @@ class HawaiiFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Other Hawaii edition already installed"):
             window_module.require_single_hawaii_edition([{"id": "different-edition", "title": "Hawaii"}], public)
 
+    def test_wikipedia_search_title_must_identify_the_pinned_book_before_admission(self):
+        pinned = {"id": window_module.WIKI_ID, "size": window_module.WIKI_SIZE,
+                  "available": True, "title": "Wikipedia 100"}
+        other = dict(pinned, id="different-archive")
+        for inventory in ([other], [pinned, other], [dict(other, available=None), pinned]):
+            with self.subTest(inventory=inventory), self.assertRaisesRegex(RuntimeError, "search result label"):
+                window_module.wiki_search_book(inventory)
+        self.assertIsNone(window_module.wiki_search_book([dict(other, available=False)]))
+        self.assertEqual(window_module.wiki_search_book([dict(other, title="Another Wikipedia"), pinned]), pinned)
+        for invalid in ([pinned, pinned], [dict(pinned, size=1)], [dict(pinned, available=False)],
+                        [dict(pinned, title="Different title")]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "available pinned"):
+                window_module.wiki_search_book(invalid)
+
     def test_smoke_ignores_an_edition_without_an_open_action(self):
         original = {"id": window_module.MAP_ID, "size": window_module.MAP_SIZE, "available": True}
         public_id, public_size = window_module.PUBLIC_HAWAII[:2]

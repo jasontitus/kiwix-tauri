@@ -263,6 +263,40 @@ final class PhoneWindowUI: XCTestCase {
                                 accepting: { $0.frame.minY > field.frame.maxY })
     }
 
+    private func workbenchAnimalResult() throws -> XCUIElement {
+        let regions = app.webViews.otherElements.matching(NSPredicate(format:
+            "label == %@ OR label == %@", "Search results, region", "Search results"))
+        let rows = regions.otherElements.matching(NSPredicate(format: "label == %@", "article"))
+            .containing(.button, identifier: "Animal")
+        logLine("KIWIX_STAGE \(scoped("Wikipedia 100 Animal result"))")
+        let stop = ProcessInfo.processInfo.systemUptime + min(10, try budget())
+        while ProcessInfo.processInfo.systemUptime < stop {
+            _ = try budget()
+            var selected: XCUIElement?
+            // Read each bound row once, outside XCTWaiter: the remote WebKit
+            // snapshot can otherwise be interrupted midway through evaluation.
+            for row in rows.allElementsBoundByAccessibilityElement {
+                _ = try budget()
+                guard ProcessInfo.processInfo.systemUptime < stop else { break }
+                let children = try row.snapshot().children
+                let books = children.filter { $0.elementType == .staticText }
+                guard books.count == 1, books[0].label == "Wikipedia 100" else { continue }
+                let buttons = children.filter { $0.elementType == .button && $0.label == "Animal" }
+                guard buttons.count == 1, buttons[0].isEnabled, !buttons[0].frame.isEmpty else {
+                    try reject("Expected one enabled Animal title in the Wikipedia 100 result")
+                }
+                guard selected == nil else { try reject("Ambiguous Wikipedia 100 Animal result") }
+                selected = row.children(matching: .button).matching(NSPredicate(format: "label == %@", "Animal")).firstMatch
+            }
+            _ = try budget()
+            guard ProcessInfo.processInfo.systemUptime < stop else { break }
+            if let selected { return selected }
+            let delay = min(0.25, stop - ProcessInfo.processInfo.systemUptime, try budget())
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        }
+        try reject("No Wikipedia 100 Animal title in Search results")
+    }
+
     /// The library is a scrolling list; a fixture card below the fold is not
     /// hittable. Scroll until the exact button is hittable, then let `one`
     /// report the precise failure if it never appears.
@@ -680,6 +714,10 @@ final class PhoneWindowUI: XCTestCase {
             }
         }
         try tap(button("Library"))
+        try openOurWikiHome()
+    }
+
+    private func openOurWikiHome() throws {
         if let title = environment["KIWIX_WIKI_TAB_TITLE"] {
             try selectFixtureTab(title)
             if environment["KIWIX_OURS_WIKI_AT_HOME"] != "1" {
@@ -687,8 +725,9 @@ final class PhoneWindowUI: XCTestCase {
                 try tap(button("Archive home"))
             }
         } else {
-            try scrollToButton("Open Wikipedia 100").tap()
+            try scrollToButton(environment["KIWIX_WIKI_OPEN_LABEL"] ?? "Open Wikipedia 100").tap()
         }
+        try requireWikiHome()
     }
 
     private func selectNativeTab(_ title: String) throws {
@@ -880,18 +919,20 @@ final class PhoneWindowUI: XCTestCase {
     }
 
     private func searchAnimal(_ role: String) throws {
-        let field: XCUIElement
+        let result: () throws -> XCUIElement
+        let timingPrefix = productRole.map { "\($0)_" } ?? ""
         if role == "ours" {
             try searchBooksControl().tap()
             let fields = app.webViews.descendants(matching: .textField).matching(NSPredicate(format:
                 "label == %@ OR placeholderValue == %@", "Search your offline library", "Search books"))
-            field = try one(fields, "offline article search field")
+            let field = try one(fields, "offline article search field")
             _ = try budget()
             field.tap()
             try typeAnimal(field)
-            try timed("ours_search_tap_to_result_observation_seconds") {
+            result = { try self.workbenchAnimalResult() }
+            try timed("\(timingPrefix)search_tap_to_result_observation_seconds") {
                 try tap(button("Search"))
-                _ = try animalResult(after: field)
+                _ = try result()
             }
         } else {
             try requireNativeReaderUncovered()
@@ -909,8 +950,9 @@ final class PhoneWindowUI: XCTestCase {
             // iOS 26 presents active search separately from its drawer and
             // uses a close icon. Wait for input readiness, not a Cancel label.
             let keyboard = app.keyboards.firstMatch
-            field = try one(app.searchFields.matching(namedSearch), "active native offline Search field",
+            let field = try one(app.searchFields.matching(namedSearch), "active native offline Search field",
                             timeout: 8, accepting: { $0.isHittable && ($0.hasFocus || keyboard.exists) })
+            result = { try self.animalResult(after: field) }
             let recentHeader = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Recent Search"))
             let fieldValue = field.value as? String ?? ""
             // Use the native recent-search action only from the empty search sidebar.
@@ -928,19 +970,19 @@ final class PhoneWindowUI: XCTestCase {
                                 timeout: 8, accepting: {
                         $0.value as? String == "Animal" && !recentHeader.firstMatch.exists
                     })
-                    _ = try animalResult(after: field)
+                    _ = try result()
                 }
             } else {
                 try timed("baseline_query_input_to_result_observation_seconds") {
                     logLine("KIWIX_STAGE \(scoped("type Animal in native search"))")
                     try typeAnimal(field)
-                    _ = try animalResult(after: field)
+                    _ = try result()
                 }
             }
         }
         try capture("animal-results")
-        try timed("\(role)_result_tap_to_body_observation_seconds") {
-            try tap(try animalResult(after: field))
+        try timed("\(timingPrefix)result_tap_to_body_observation_seconds") {
+            try tap(try result())
             let view = try visibleArchiveWebView(containing: "Animal")
             // Reading text is not tapping a control: repeated words and
             // non-hit-testable heading children are legitimate article content.
@@ -949,6 +991,7 @@ final class PhoneWindowUI: XCTestCase {
             try text("are multicellular,", in: view)
             try text("organisms belonging to the biological kingdom", in: view)
         }
+        if role == "ours" { try requireNoWorkbenchError(at: "Animal article") }
     }
 
     private func saveOwnedArchiveCopy(_ filename: String, phase: String, timeout: TimeInterval = 30) throws {
@@ -1042,7 +1085,6 @@ final class PhoneWindowUI: XCTestCase {
                 try activateProduct(role)
                 if role == "ours" {
                     try prepareOurWiki()
-                    try requireWikiHome()
                 } else {
                     try prepareNativeFixture("wiki")
                 }
@@ -1228,40 +1270,9 @@ final class PhoneWindowUI: XCTestCase {
             }
         }
         try capture("library")
-        if let title = environment["KIWIX_WIKI_TAB_TITLE"] {
-            try selectFixtureTab(title)
-        } else {
-            try scrollToButton(environment["KIWIX_WIKI_OPEN_LABEL"] ?? "Open Wikipedia 100").tap()
-        }
+        try openOurWikiHome()
         try capture("wiki-open")
-        try searchBooksControl().tap()
-        let fields = app.webViews.descendants(matching: .textField).matching(NSPredicate(format:
-            "label == %@ OR placeholderValue == %@", "Search your offline library", "Search books"))
-        let field = try one(fields, "offline article search field")
-        _ = try budget()
-        field.tap()
-        let value = field.value as? String ?? ""
-        if value == "Animal" {
-            _ = try budget()
-            field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: value.count))
-        } else if !value.isEmpty && !["Search", "Search books", "Search your offline library"].contains(value) {
-            try reject("Refuse to replace a non-benchmark search query")
-        }
-        _ = try budget()
-        field.typeText("Animal")
-        XCTAssertEqual(field.value as? String, "Animal")
-        try timed("search_tap_to_result_observation_seconds") {
-            try tap(button("Search"))
-            _ = try animalResult(after: field)
-        }
-        try capture("animal-results")
-        try timed("result_tap_to_body_observation_seconds") {
-            try tap(try animalResult(after: field))
-            let article = try visibleArchiveWebView(containing: "Animal")
-            try text("Animal", in: article, exact: true)
-            try text("are multicellular,", in: article)
-            try text("organisms belonging to the biological kingdom", in: article)
-        }
+        try searchAnimal("ours")
         // Compact reading chrome probe. XCTest gestures on a web view can be
         // delivered as accessibility scrolls with no DOM touch events, and the
         // feature deliberately requires a genuine touch, so this records the
