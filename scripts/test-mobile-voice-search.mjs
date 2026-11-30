@@ -172,7 +172,12 @@ function shell(mediaState, platform = "ios") {
     setMobileIncoming() {}, setMobileRecoveryNeeded() {},
     setImporting() {}, setDocumentProgress() {},
     shouldKeepReaderForBackgroundMedia,
-    freezeReaderStorage: async () => { checkpoints.push("freeze"); return () => checkpoints.push("release"); },
+    freezeReaderStorage: async () => {
+      if (state.active && state.retirementRevision !== context.mobileRetirementRevision.current)
+        throw new Error("The archive could not finish closing its document.");
+      checkpoints.push("freeze");
+      return () => checkpoints.push("release");
+    },
     flushSession: async () => { checkpoints.push("flush"); },
     refresh: async () => {
       if (state.retirementRevision !== context.mobileRetirementRevision.current) policy.generation = 8;
@@ -415,6 +420,22 @@ test("non-media, privacy/read-only changes and native retirement cannot reuse re
     assert.equal(app.replacements(), 1, boundary);
     app.close();
   }
+});
+
+test("returning after an unobserved native retirement replaces the reader without contacting its closed origin", { timeout: 3000 }, async () => {
+  const app = shell({ audible: false, pictureInPicture: false });
+  app.wake();
+  await app.drain();
+  const document = app.readerDocument();
+  app.retire();
+  app.foreground();
+  await app.drain();
+  assert.deepEqual(app.errors, []);
+  assert.notEqual(app.readerDocument(), document);
+  assert.equal(app.replacements(), 1);
+  assert.equal(app.props.privacyGeneration, 8);
+  assert.equal(app.props.interactive, true);
+  app.close();
 });
 
 test("retirement or privacy changes beat delayed retained-session activation and retire its late native owner", { timeout: 3000 }, async () => {

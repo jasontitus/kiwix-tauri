@@ -1950,24 +1950,11 @@ export default function App() {
         setMobileIncoming(state.incoming.filter((item) => !dismissedIncoming.current.has(item.requestId)));
         if (state.active) {
           if (state.retirementRevision !== mobileRetirementRevision.current && !paused) {
+            // Native advances this revision after closing the old reader
+            // listeners. Adopt the new snapshot before draining; the retired
+            // origin can no longer serve a trusted pagehide successor.
             paused = true;
             flushSync(() => setMobileSuspended(true));
-            try {
-              if (!resumeStorage) {
-                const release = await freezeReaderStorage();
-                if (cancelled) {
-                  release(false);
-                  return;
-                }
-                resumeStorage = release;
-              }
-            } catch (value) {
-              if (!cancelled) {
-                onError(value);
-                setMobileRecoveryNeeded(true);
-              }
-            }
-            if (cancelled || current !== revision) return;
           }
           if (paused) {
             const refreshed = await refresh();
