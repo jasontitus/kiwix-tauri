@@ -193,6 +193,8 @@ def workload_arguments(prepared):
     arguments = ["--platform", prepared["platform"], "--mode", prepared["mode"], "--order", prepared["order"]]
     if prepared["mode"] != "launch":
         arguments += ["--map-source", prepared["map_source"]["path"]]
+    if prepared["mode"] in ("acceptance", "comparison"):
+        arguments += ["--map-sha256", prepared["map_source"]["sha256"]]
     if prepared["mode"] == "nearby":
         arguments += ["--nearby-json", json.dumps(prepared["nearby"])]
     if prepared["mode"] == "comparison":

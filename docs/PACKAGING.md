@@ -344,7 +344,7 @@ Configure the workstation once in ignored `.native/iphone-config.json`:
 | `signing_source` | Previously authorized signed `Kiwix.app`, including its widget and valid profiles |
 | `signing_identity` | Available signing certificate SHA-1 authorized by both profiles |
 | `pmd` | Optional explicit `pymobiledevice3` executable; the actual CLI must report supported 9.36.x |
-| `map_source` | Reader/comparison workloads: real `osm_en_hawaii_2026-10-26.zim` fixture, 150,605,015 bytes; not required by `launch` |
+| `map_source` | Public `osm_en_hawaii_2026-10-26.v0bae64f1.zim` (148,771,331 bytes) for reader tests; also accepted as the required preparation input for `nearby`, whose actual transfer source is configured separately. Not required by `launch`. |
 | `mode` | `launch` for an in-place update/foreground smoke without fixtures or navigation; `comparison` for both apps, `acceptance` for our reader, or `nearby` for phone sharing; default `acceptance` |
 | `order` | `AB` or `BA`; A is ours, B is upstream; default `AB` |
 | `wiki_source` | Comparison: real `wikipedia_en_100_2026-08.zim`, 333,429,922 bytes |
@@ -422,18 +422,42 @@ npm run iphone -- --prepared .native/iphone-tool/prepared.json --start-device-wi
 
 Acceptance mode requires **Wikipedia 100**, UUID
 `dd8a2bd2-c05b-ac6c-8074-6c30e14803fb`, already admitted exactly once.
-Comparison mode hash-binds both real Wikipedia and Hawaii source files for
-the same workloads in both apps. Ordinary UI/URL intake is used, not injected
+Both reader modes require a byte-exact Hawaii StreetZIM source. Use the
+English [public Hawaii recipe](https://streetzim.web.app/build/recipes/hawaii/en.json)
+output listed above (UUID `27a9d36f-d4b8-5f64-8261-e65ced7138cf`).
+The runner still accepts the pinned original `osm_en_hawaii_2026-10-26.zim`
+(150,605,015 bytes); results for the two editions are not interchangeable.
+Comparison also hash-binds the real Wikipedia source for both apps.
+Before sampling Wikipedia home, the runner waits for a card from the real
+archive. If a first-launch upstream file import leaves its Categories sheet
+in front, the runner dismisses that sheet and verifies that the Library is gone.
+Our reader can keep both Hawaii editions. Once the reader has restored its
+tabs and their display titles, the runner reuses a uniquely selectable tab
+for the pinned edition. If the other edition is installed and no pinned tab
+can be selected exactly, it uses the normal `zim:` link to open the pinned
+edition in a new tab, provided one slot is free and the readable managed
+file still exists at the pinned size in the installed app container. Other
+map tabs keep their archive, camera and history.
+The upstream comparison app still requires an isolated library containing
+only this run's edition and Wikipedia 100. If it already contains a different
+edition, prepare a separate local `upstream_bundle_id` rather than removing it.
+For an already imported Hawaii archive, the runner checks UUID and size,
+not the installed bytes. Ordinary UI/URL intake is used, not injected
 library records. A unique existing fixture tab can be reused through the
 normal tab UI; unrelated tabs, archives, bookmarks and settings are preserved.
+Fresh physical reader uploads use a private host snapshot verified against
+the prepared fixture's size and SHA-256 before staging.
+For a fresh Hawaii import into our app on a physical iPhone, the runner
+uses the staged file's **Storage options → Save a copy in Kiwix** action
+without changing the app's default storage settings.
 Owned staging sources, normally admitted fixtures and test-created reader
 tabs remain intact; no reset/deletion is performed.
 
-The paired scenario captures both Wikipedia home checkpoints **before**
-attempting potentially fragile search controls, then performs an Animal
-query/article checkpoint and Hawaii Home/zoom/pan. Saved screenshots still
-require human inspection of real article content, rendered geography and
-gesture changes before comparison admission.
+The paired scenario captures both Wikipedia home checkpoints before searching.
+It waits for the upstream search field to receive focus, then checks the
+**Animal** search result and article before opening Hawaii and exercising
+Home, zoom and pan. Inspect the saved screenshots for real article content,
+rendered geography and gesture changes before accepting the comparison.
 
 Private evidence is under `.native/iphone-tool/runs/`. `result.json`
 distinguishes completion from failure and unconfirmed cleanup. Screenshots,
@@ -460,7 +484,7 @@ PMD 9.36 applies filters before its sequential executable-name RPCs, avoiding
 unnecessary enrichment of every system process. `--userspace` takes
 precedence over `--mobdev2`; the ineffective latter flag is removed.
 The userspace tunnel is USB-first with Bonjour fallback, **not forced Wi-Fi**.
-The 12-second command limits and overall window remain unchanged. The actual
+The 12-second command limits and overall window remain unchanged. An earlier
 physical run completed five three-sample reader checkpoints, including both
 Wikipedia homes, both Animal bodies and native Hawaii. Our map was blocked
 by an app document-closing error; no map pair or general memory win is claimed.
@@ -505,7 +529,7 @@ python3 scripts/test_iphone_window_transport.py
 Run the real paired fixture workflow without contacting a phone:
 
 ```sh
-npm run iphone -- --platform simulator --mode comparison --revision 3cce5af5677350996301b6cc335b30a5a00d4938
+npm run iphone -- --platform simulator --mode comparison --revision 3cbd58bc450b28b27d4bdd781e03ea78873943ee
 ```
 
 The current simulator scenario is bound to that committed reader revision.
@@ -515,6 +539,15 @@ with `--prepare-only`, followed by `--prepared` using the simulator receipt
 under `.native/iphone-tool/simulator/`. No physical `START` prompt or
 `--start-device-window` flag is used. Physical signing inputs, PMD and
 CoreDevice calls are excluded from simulator paths.
+Simulator comparison uses a longer progress watchdog for the native Files
+picker, including when resumed from `--prepared`. The overall window
+deadline is unchanged.
+
+Simulator comparison accepts the same pinned Hawaii editions as physical
+reader testing. Before opening a fresh Hawaii file, it also checks the
+staged SHA-256 in each app's simulator container. For an already imported
+file, the run reports only UUID and size checks. The same edition selection
+and upstream isolation rules apply on simulators.
 
 Simulator applications are genuine ARM64/IOSSIMULATOR builds. The app is
 ad-hoc signed; the simulator XCTest runner is built without device
@@ -523,13 +556,21 @@ and every app/runner manifest must match it. A device binary is not a
 simulator artifact. The default simulator app build shares the existing
 Cargo cache, whose target triples remain separate.
 
-The same XCTest UI scenario uses actual Wikipedia and Hawaii files,
-ordinary **Add to library** intake, Animal search/body assertions and map
-Home/zoom/pan. Targeted URL delivery uses public `XCUIApplication.open`,
-checked against the phase's authorized URL; library records are not
-injected. Simulator checkpoints validate real UI/state and save screenshots;
-**physical memory and profiling transport are not tested**, not replaced
-with invented values.
+The paired simulator scenario uses actual Wikipedia and Hawaii files, Animal
+search and article checks, and map Home, zoom, and pan. For a fresh import the
+host verifies the bytes staged in each app's local Documents folder. The UI
+runner then selects the authorized file through Files: **Import a managed
+copy** in Kiwix, or **Library → Opened → Open...** in the upstream build.
+Use an owned simulator whose upstream Opened view shows available archives;
+the runner leaves that filter unchanged. Library records are not injected.
+Simulator checkpoints validate UI and library state and save screenshots;
+they do not test external file URL delivery, revoked File Provider grants,
+physical memory, or physical profiling transport.
+A simulator pass and an off-device signing pass do not qualify a physical
+iPhone run. Use the matching physical `result.json` to verify reader
+checkpoints and cleanup; report memory only when its own admission checks
+pass. Neither the simulator run nor a desktop package launch qualifies other
+platforms for release.
 StreetZIM persists its camera across page reloads. Before the map-home
 screenshot, both apps receive the archive's real **Show the whole map**
 action, which restores configured center/zoom and zero bearing/pitch.
@@ -603,6 +644,11 @@ capturing its new identity alongside an unmigrated old profile gives a false
 preservation failure after normal launch repairs those managed paths. The
 helper retains exact authority/settings checks and normalizes only the
 verified old/new owned profile roots.
+An older profile may also gain three explicitly serialized defaults during
+the simulator comparison: uncustomized catalog filters, original reader
+width, and a disabled agent connector. Missing-to-default additions are
+accepted; existing settings, non-default additions, and physical-device
+checks stay strict.
 
 The upstream tab sheet can disappear when selecting a different tab replaces
 its presenting reader. The runner waits for that observed disappearance;

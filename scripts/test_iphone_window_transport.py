@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Host-only subprocess diagnostics and simulator ownership boundaries."""
+import argparse
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -7,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from unittest.mock import Mock, patch
 import iphone_peer
 
@@ -94,6 +97,315 @@ class NativeSizeContractTests(unittest.TestCase):
         self.assertFalse(window_module.native_size_matches(333429922, 333429922))
 
 
+class HawaiiFixtureTests(unittest.TestCase):
+    def test_streetzim_camera_fragment_does_not_change_document_identity(self):
+        self.assertTrue(window_module.map_at_main_page("index%2Ehtml#map=7/20.44716/-157.09092"))
+        self.assertFalse(window_module.map_at_main_page("other.html#map=7/20.44716/-157.09092"))
+        self.assertFalse(window_module.map_at_main_page("index.html%23other#map=7/20.44716/-157.09092"))
+
+    def test_late_map_failure_skips_receipt_that_xctest_cannot_consume(self):
+        with patch.object(window_module.time, "time", return_value=100), \
+                patch.object(window_module.time, "monotonic", return_value=20):
+            self.assertIsNone(window_module.hawaii_failure_ack_deadline(107))
+            self.assertIsNone(window_module.hawaii_failure_ack_deadline(111))
+            self.assertEqual(window_module.hawaii_failure_ack_deadline(112), 26)
+
+    def test_retained_map_resolves_a_renamed_title_only_for_the_pinned_archive(self):
+        pinned = {"id": "retained", "bookId": "hawaii", "title": "OpenStreetMap Offline"}
+        lookalike = {"id": "other", "bookId": "different-map", "title": "Hawaii — Offline Map"}
+        self.assertEqual(window_module.hawaii_tab_route({"tabs": [pinned, lookalike]}, "hawaii",
+                                                        allow_archive_link=False),
+                         {"id": "retained", "book_id": "hawaii", "title": pinned["title"]})
+        with self.assertRaisesRegex(RuntimeError, "no longer selectable"):
+            window_module.hawaii_tab_route({"tabs": [lookalike]}, "hawaii", allow_archive_link=False)
+
+    def test_physical_reader_preparation_requires_exact_public_bytes_before_signing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "hawaii.zim"
+            archive_id = window_module.PUBLIC_HAWAII[0]
+            content = b"ZIM\x04" + bytes(4) + uuid.UUID(archive_id).bytes + b"public test payload"
+            pin = (archive_id, len(content), hashlib.sha256(content).hexdigest())
+            with patch.object(window_module, "PUBLIC_HAWAII", pin), patch.object(
+                    window_module, "mobile_tool"), patch.object(
+                    window_module, "profile", side_effect=RuntimeError("no authorized signing input")):
+                for mode in ("acceptance", "comparison"):
+                    with self.subTest(mode=mode):
+                        args = argparse.Namespace(platform="device", test_mode=mode, pmd=None,
+                                                  signing_source=Path(directory), map_source=source)
+                        source.write_bytes(content)
+                        with self.assertRaisesRegex(RuntimeError, "no authorized signing input"):
+                            window_module.prepare(args)
+                        source.write_bytes(content[:-1] + b"x")
+                        with self.assertRaisesRegex(RuntimeError, "byte-exact real Hawaii"):
+                            window_module.prepare(args)
+
+    def test_physical_window_validation_binds_the_public_replacement(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def manifest(name, commit, bundle):
+                artifact = root / (name + ".app")
+                artifact.mkdir()
+                (artifact / "binary").write_bytes(name.encode())
+                path = root / (name + ".json")
+                path.write_text(json.dumps({
+                    "schema": 1, "status": "ready", "platform": "device", "source_commit": commit,
+                    "app_path": str(artifact), "artifact_sha256": window_module.tree_hash(window_module.tree(artifact)),
+                    "bundle_id": bundle, "team": "test-team", "signer_sha1": "test-signer",
+                }))
+                return path
+
+            app = manifest("reader", "test-commit", "test.reader")
+            baseline = manifest("baseline", window_module.UPSTREAM_COMMIT, "test.reader.comparison.upstream")
+            runner = root / "runner.json"
+            runner.write_text(json.dumps({"team": "test-team"}))
+            source = root / "hawaii.zim"
+            wiki = root / "wiki.zim"
+            archive_id = window_module.PUBLIC_HAWAII[0]
+            content = b"ZIM\x04" + bytes(4) + uuid.UUID(archive_id).bytes + b"public test payload"
+            pin = (archive_id, len(content), hashlib.sha256(content).hexdigest())
+            app_ids = {"reader": "test.reader", "baseline": "test.reader.comparison.upstream"}
+            original_content = b"ZIM\x04" + bytes(4) + uuid.UUID(window_module.MAP_ID).bytes + b"original payload"
+            original_hash = hashlib.sha256(original_content).hexdigest()
+            with patch.object(window_module, "PUBLIC_HAWAII", pin), patch.object(
+                    window_module, "MAP_SIZE", len(original_content)), patch.object(
+                    window_module, "MAP_SHA256", original_hash), patch.object(
+                    window_module, "mobile_tool"), patch.object(window_module, "validate_runner"), patch.object(
+                    window_module, "wiki_fixture", return_value=wiki), patch.object(
+                    window_module, "signing_check", side_effect=lambda path, *_: {
+                        "CFBundleIdentifier": app_ids[Path(path).stem],
+                    }):
+                for mode in ("acceptance", "comparison"):
+                    with self.subTest(mode=mode):
+                        args = argparse.Namespace(platform="device", test_mode=mode, device="test-device",
+                                                  pmd=None, app_manifest=app, runner_manifest=runner,
+                                                  baseline_manifest=baseline, wiki_source=wiki, map_source=source,
+                                                  map_sha256=pin[2])
+                        source.write_bytes(content)
+                        _, _, _, workload, native, _ = window_module.validate(args)
+                        self.assertEqual(workload, (source.resolve(), *pin))
+                        self.assertEqual(native is not None, mode == "comparison")
+                        source.write_bytes(content[:-1] + b"x")
+                        with self.assertRaisesRegex(RuntimeError, "byte-exact real Hawaii"):
+                            window_module.validate(args)
+                        replacement = root / "original.zim"
+                        replacement.write_bytes(original_content)
+                        self.assertEqual(window_module.map_fixture(replacement)[3], original_hash)
+                        replacement.replace(source)
+                        with self.assertRaisesRegex(RuntimeError, "differs from the prepared reader workload"):
+                            window_module.validate(args)
+                        args.map_source = None
+                        with self.assertRaisesRegex(RuntimeError, "Hawaii StreetZIM source is required"):
+                            window_module.validate(args)
+
+    def test_title_only_workloads_refuse_to_mix_the_two_editions(self):
+        original = window_module.MAP_ID
+        public = window_module.PUBLIC_HAWAII[0]
+        for selected, other in ((original, public), (public, original)):
+            with self.subTest(selected=selected):
+                window_module.require_single_hawaii_edition([{"id": selected}], selected)
+                with self.assertRaisesRegex(RuntimeError, "Other Hawaii edition already installed"):
+                    window_module.require_single_hawaii_edition([{"id": other}], selected)
+        with self.assertRaisesRegex(RuntimeError, "Other Hawaii edition already installed"):
+            window_module.require_single_hawaii_edition([{"id": "different-edition", "title": "Hawaii"}], public)
+
+    def test_smoke_ignores_an_edition_without_an_open_action(self):
+        original = {"id": window_module.MAP_ID, "size": window_module.MAP_SIZE, "available": True}
+        public_id, public_size = window_module.PUBLIC_HAWAII[:2]
+        unavailable = {"id": public_id, "size": public_size, "available": False}
+        window_module.require_hawaii_smoke_target([original, unavailable])
+        with self.assertRaisesRegex(RuntimeError, "exactly one available supported Hawaii"):
+            window_module.require_hawaii_smoke_target([original, dict(unavailable, available=True)])
+
+    def test_archive_link_rejects_unavailable_pin_even_with_a_readable_other_edition(self):
+        public_id, size = window_module.PUBLIC_HAWAII[:2]
+        window = Mock()
+        window.state.return_value = {"books": [
+            {"id": window_module.MAP_ID, "available": True},
+            {"id": public_id, "size": size, "managed": True, "available": False},
+        ]}
+        with self.assertRaisesRegex(RuntimeError, "archive is unavailable"):
+            window_module.admitted_hawaii_state(window, "test.app", public_id, size, False, float("inf"))
+
+    def test_archive_link_requires_the_pinned_backing_file_not_just_stored_availability(self):
+        archive_id, size = window_module.PUBLIC_HAWAII[:2]
+        bundle = "test.app"
+        container = "/private/var/mobile/Containers/Data/Application/verified"
+        relative = Path("Application Support") / bundle / "archives" / "owned" / "hawaii.zim"
+        book = {"id": archive_id, "size": size, "managed": True, "available": True,
+                "path": str(Path(container) / "Library" / relative)}
+
+        def entry(path, directory=False):
+            return {"relativePath": str(path), "metadata": {"size": size},
+                    "resources": {"isDirectory": directory, "isSymbolicLink": False, "isReadable": True}}
+
+        parents = [entry(path, directory=True) for path in relative.parents if path != Path(".")]
+        target = entry(relative)
+        symlink = {**parents[0], "resources": {**parents[0]["resources"], "isSymbolicLink": True}}
+        with tempfile.TemporaryDirectory() as directory:
+            window = window_module.Window(Path(directory), "host-only-fixture", 600)
+            verify = window_module.verify_hawaii_backing_file
+            for files, error in ((parents, "missing"), ([symlink, *parents[1:], target], "not a readable"),
+                                 ([*parents, {**target, "metadata": {"size": size - 1}}], "not a readable"),
+                                 ([*parents, target, target], "Ambiguous"), (None, "Unexpected")):
+                with self.subTest(error=error), patch.object(window, "ctl", return_value={"files": files}):
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        verify(window, bundle, container, book, float("inf"))
+            with patch.object(window, "ctl", return_value={"files": [*parents, target]}):
+                with self.assertRaisesRegex(RuntimeError, "not an owned managed file"):
+                    verify(window, bundle, container, {**book, "path": book["path"].replace("/verified/", "/other/")},
+                           float("inf"))
+                verify(window, bundle, container, book, float("inf"))
+            with patch.object(window, "ctl", side_effect=TimeoutError("CoreDevice inventory timed out")):
+                with self.assertRaisesRegex(TimeoutError, "CoreDevice inventory timed out"):
+                    verify(window, bundle, container, book, float("inf"))
+
+    def test_simulator_archive_link_distinguishes_regular_owned_files_from_missing_or_linked_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            relative = Path("Application Support/test.app/archives/owned/hawaii.zim")
+            target = root / "Library" / relative
+            target.parent.mkdir(parents=True)
+            backing = root / "unexpected.zim"
+            backing.write_bytes(b"map")
+            window = window_module.SimulatorWindow(root, "host-only-fixture", 600)
+            with patch.object(window, "app_container", return_value=root):
+                with self.assertRaisesRegex(RuntimeError, "missing"):
+                    window.require_hawaii_file("test.app", relative, 3, float("inf"))
+                target.symlink_to(backing)
+                with self.assertRaisesRegex(RuntimeError, "Refusing symlink"):
+                    window.require_hawaii_file("test.app", relative, 3, float("inf"))
+                target.unlink()
+                target.write_bytes(b"map")
+                window.require_hawaii_file("test.app", relative, 3, float("inf"))
+                with self.assertRaisesRegex(RuntimeError, "pinned size"):
+                    window.require_hawaii_file("test.app", relative, 4, float("inf"))
+
+    def test_archive_link_does_not_admit_a_valid_profile_that_arrived_after_deadline(self):
+        public_id, size = window_module.PUBLIC_HAWAII[:2]
+        window = Mock()
+        window.remaining.return_value = 30
+        window.state.return_value = {"books": [
+            {"id": public_id, "size": size, "managed": True, "available": True},
+        ]}
+        with patch.object(window_module.time, "monotonic", side_effect=(10, 10, 13)):
+            deadline = window_module.hawaii_handoff_deadline(window)
+            with self.assertRaisesRegex(TimeoutError, "Hawaii handoff exceeded its deadline"):
+                window_module.admitted_hawaii_state(window, "test.app", public_id, size, True, deadline)
+        self.assertEqual(window.state.call_args.kwargs["deadline"], 13)
+
+    def test_map_link_capacity_and_wiki_reuse_follow_restored_main_window(self):
+        tabs = [{"id": str(i), "bookId": window_module.WIKI_ID if i == 0 else None, "title": str(i)}
+                for i in range(199)]
+        value = {"books": [], "tabs": [], "activeTab": "stale",
+                 "windows": {"main": {"tabs": tabs, "activeSurface": "reader"}}}
+        with tempfile.TemporaryDirectory() as directory:
+            window = window_module.Window(Path(directory), "unused-host-fixture", 120)
+
+            def copy(_, args, **kwargs):
+                Path(args[args.index("--destination") + 1]).write_text(json.dumps(value))
+
+            with patch.object(window, "ctl", side_effect=copy):
+                state = window.state("before", "test.app")
+                wiki_tab = window_module.fixture_tab(state, window_module.WIKI_ID)
+                self.assertEqual(wiki_tab["id"], "0")
+                self.assertEqual(state["activeTab"], "0")
+                self.assertEqual(state["activeSurface"], "reader")
+                window_module.require_hawaii_tab_capacity(state, int(wiki_tab is None) + 1)
+                with self.assertRaisesRegex(RuntimeError, "needs 2 free tab slot"):
+                    window_module.require_hawaii_tab_capacity(state, 2)
+                tabs.append({"id": "last"})
+                with self.assertRaisesRegex(RuntimeError, "needs 1 free tab slot"):
+                    window_module.require_hawaii_tab_capacity(window.state("full", "test.app"), 1)
+                # The old mirror is ignored even when the main window is empty.
+                value.update(tabs=tabs, activeTab="last", windows={"main": {"tabs": []}})
+                self.assertIsNone(window_module.fixture_tab(
+                    window.state("empty", "test.app"), window_module.WIKI_ID))
+                # Pre-window profiles still count their original saved tabs.
+                del value["windows"]
+                legacy = window.state("legacy", "test.app")
+                self.assertEqual(legacy["activeTab"], "last")
+                with self.assertRaisesRegex(RuntimeError, "needs 1 free tab slot"):
+                    window_module.require_hawaii_tab_capacity(legacy, 1)
+
+    def test_coexisting_editions_reuse_the_pinned_tab_at_full_capacity(self):
+        public = window_module.PUBLIC_HAWAII[0]
+        original = window_module.MAP_ID
+        wiki = {"id": "wiki", "bookId": window_module.WIKI_ID, "title": "Wikipedia"}
+        pinned = {"id": "public", "bookId": public, "title": "OpenStreetMap Offline"}
+        other = {"id": "original", "bookId": original, "title": "Hawaii — Offline Map"}
+        state = {"books": [{"id": original}, {"id": public}],
+                 "tabs": [wiki, pinned, other, *({"id": str(i)} for i in range(197))]}
+        self.assertEqual(window_module.hawaii_tab_route(state, public, allow_archive_link=True),
+                         {"id": "public", "book_id": public, "title": "OpenStreetMap Offline"})
+        # Startup title hydration can make an initially unique title ambiguous.
+        other["title"] = pinned["title"]
+        with self.assertRaisesRegex(RuntimeError, "needs 1 free tab slot"):
+            window_module.hawaii_tab_route(state, public, allow_archive_link=True)
+        state["tabs"].pop()
+        self.assertIsNone(window_module.hawaii_tab_route(state, public, allow_archive_link=True))
+        with self.assertRaisesRegex(RuntimeError, "Fixture tab titles are ambiguous"):
+            window_module.hawaii_tab_route(state, public, allow_archive_link=False)
+
+    def test_slow_simulator_container_lookup_cannot_start_a_late_profile_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            root = home / "Library/Developer/CoreSimulator/Devices/test-simulator/data/Containers/TestApp"
+            source = root / window_module.STATE.format(bundle="test.app")
+            source.parent.mkdir(parents=True)
+            source.write_text('{"books":[],"tabs":[]}')
+            window = window_module.SimulatorWindow(home, "test-simulator", 600)
+            with patch.object(Path, "home", return_value=home), \
+                    patch.object(window, "remaining", return_value=100), \
+                    patch.object(window_module.time, "monotonic", side_effect=(10, 10, 20)), \
+                    patch.object(window, "sim", return_value=str(root).encode()) as lookup, \
+                    patch.object(window_module, "command") as process:
+                with self.assertRaisesRegex(TimeoutError, "Hawaii handoff exceeded its deadline"):
+                    window.state("admission", "test.app", deadline=20)
+            self.assertEqual(lookup.call_args.kwargs["timeout"], 10)
+            process.assert_not_called()
+
+    def test_staging_rejects_a_same_size_payload_change_since_preflight(self):
+        with tempfile.TemporaryDirectory() as directory:
+            staged = Path(directory) / "staged.zim"
+            staged.write_bytes(b"pinned payload")
+            expected = window_module.digest(staged)
+            self.assertEqual(window_module.staged_fixture_hash(staged, 14, expected), expected)
+            staged.write_bytes(b"altered bytes!")
+            with self.assertRaisesRegex(RuntimeError, "bytes differ from its pin"):
+                window_module.staged_fixture_hash(staged, 14, expected)
+
+    def test_physical_copy_uses_verified_snapshot_after_source_is_replaced(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "hawaii.zim"
+            original = b"pinned payload"
+            replacement = b"altered bytes!"
+            source.write_bytes(original)
+            pin = hashlib.sha256(original).hexdigest()
+            window = window_module.Window(root, "host-only", 120)
+            uploaded = []
+
+            def coredevice_copy(label, args, timeout):
+                # A late writer to the original path must not change the bytes
+                # CoreDevice would upload. Only the external transport is faked.
+                changed = root / "changed.zim"
+                changed.write_bytes(replacement)
+                changed.replace(source)
+                snapshot = Path(args[args.index("--source") + 1])
+                uploaded.append(snapshot.read_bytes())
+
+            with patch.object(window, "ctl", side_effect=coredevice_copy):
+                window.stage_pinned_fixture("stage", "com.example.kiwix", source,
+                                            "Documents/owned.zim", len(original), pin)
+                with self.assertRaisesRegex(RuntimeError, "bytes differ from its pin"):
+                    window.stage_pinned_fixture("stage", "com.example.kiwix", source,
+                                                "Documents/owned.zim", len(original), pin)
+            self.assertEqual(uploaded, [original])
+            self.assertEqual(source.read_bytes(), replacement)
+            self.assertEqual(list(root.glob("fixture-*")), [])
+
+
 class PreservationTests(unittest.TestCase):
     def state(self, tab, settings=None):
         return {"books": [], "settings": settings or {}, "bookmarks": [], "tabs": [tab]}
@@ -113,6 +425,30 @@ class PreservationTests(unittest.TestCase):
                     window_module.preservation(self.state(before_tab), self.state(after_tab),
                                                "/old", "/new", "com.example.app")
 
+    def test_coexisting_hawaii_only_allows_the_active_reader_title_to_resolve(self):
+        tab = {"id": "old", "bookId": window_module.PUBLIC_HAWAII[0],
+               "title": "Hawaii — Offline Map", "path": "index%2Ehtml#map=7/20.4/-157.0",
+               "scroll": 0.0, "back": [], "forward": []}
+        resolved = {**tab, "title": "OpenStreetMap Offline"}
+        args = ("/old", "/new", "com.example.app")
+
+        def before(value=tab, active="old", surface="reader"):
+            return {**self.state(value), "activeTab": active, "activeSurface": surface}
+
+        window_module.preservation(before(), self.state(resolved), *args, restored_hawaii_title=True)
+        for old, new, coexistence in (
+            (before(), self.state(resolved), False),
+            (before(active="another"), self.state(resolved), True),
+            (before(surface="library"), self.state(resolved), True),
+            (before(), self.state({**resolved, "path": "index%2Ehtml#map=1/2/3"}), True),
+            (before(), self.state({**resolved, "forward": [{"path": "other"}]}), True),
+            (before(), self.state({**resolved, "title": "Unexpected title"}), True),
+            (before({**tab, "bookId": "other"}), self.state({**resolved, "bookId": "other"}), True),
+        ):
+            with self.subTest(old=old, new=new, coexistence=coexistence), \
+                    self.assertRaisesRegex(RuntimeError, "Unrelated preexisting reader tab changed"):
+                window_module.preservation(old, new, *args, restored_hawaii_title=coexistence)
+
     def test_missing_default_empty_pin_list_is_schema_normalization(self):
         tab = {"id": "tab-1", "bookId": "book-1", "path": "A", "title": "A", "scroll": 0.0}
         window_module.preservation(self.state(tab), self.state(tab, {"pinnedBookIds": []}),
@@ -123,6 +459,25 @@ class PreservationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Settings or bookmarks changed"):
             window_module.preservation(self.state(tab), self.state(tab, {"pinnedBookIds": ["book-1"]}),
                                        "/old", "/new", "com.example.app")
+
+    def test_simulator_profile_upgrade_accepts_only_added_serialized_defaults(self):
+        tab = {"id": "tab-1", "bookId": "book-1", "path": "A", "title": "A", "scroll": 0.0}
+        defaults = {"catalogFiltersCustomized": False, "readerWidth": "original", "agentConnector": False}
+        before = self.state(tab)
+        after = self.state(tab, defaults)
+        args = ("/old", "/new", "com.example.app")
+        window_module.preservation(before, after, *args, simulator_comparison=True)
+        for old, new, simulator in (
+            (before, after, False),
+            (after, before, True),
+            (before, self.state(tab, {**defaults, "catalogFiltersCustomized": True}), True),
+            (before, self.state(tab, {**defaults, "readerWidth": "wide"}), True),
+            (before, self.state(tab, {**defaults, "agentConnector": True}), True),
+            (before, self.state(tab, {**defaults, "agentConnector": 0}), True),
+        ):
+            with self.subTest(settings=new["settings"], simulator=simulator):
+                with self.assertRaisesRegex(RuntimeError, "Settings or bookmarks changed"):
+                    window_module.preservation(old, new, *args, simulator_comparison=simulator)
 
 
 class FilteredSamplerOwnershipTests(unittest.TestCase):
@@ -160,6 +515,19 @@ class FilteredSamplerOwnershipTests(unittest.TestCase):
 
 
 class CoreDeviceLaunchParserTests(unittest.TestCase):
+    def test_malformed_success_inventory_raises_the_handoff_diagnostic(self):
+        success = {"info": {"outcome": "success"}}
+        with tempfile.TemporaryDirectory() as directory:
+            window = window_module.Window(Path(directory), "host-only-fixture", 600)
+            for contents in (success, {**success, "result": None}, {**success, "result": []}):
+                def inventory(argv, *args, **kwargs):
+                    receipt = Path(argv[argv.index("--json-output") + 1])
+                    receipt.write_text(json.dumps(contents))
+
+                with self.subTest(contents=contents), patch.object(window_module, "command", side_effect=inventory):
+                    with self.assertRaisesRegex(RuntimeError, "Unexpected CoreDevice result: ours-map-open-files"):
+                        window.require_hawaii_file("test.app", Path("archive.zim"), 1, float("inf"))
+
     @unittest.skipUnless(sys.platform == "darwin", "Requires Apple's devicectl argument parser")
     def test_launch_options_are_not_consumed_as_application_arguments(self):
         class CapturedCommand(Exception):

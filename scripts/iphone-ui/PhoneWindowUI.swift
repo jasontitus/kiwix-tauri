@@ -6,6 +6,7 @@ final class PhoneWindowUI: XCTestCase {
     private let environment = ProcessInfo.processInfo.environment
     private var app: XCUIApplication!
     private var productRole: String?
+    private var retainedMapTitle: String?
 
     private var appleLAN: Bool { environment["KIWIX_NEARBY_TOPOLOGY"] == "apple-lan" }
 
@@ -93,28 +94,54 @@ final class PhoneWindowUI: XCTestCase {
     }
 
     /// Select a retained reader tab only when its exact controls resolve.
-    /// A missing or non-hit-testable switcher must fall back to the Library
-    /// card; the article-content assertion below remains the authority.
-    private func selectRetainedTab(_ title: String) -> Bool {
+    /// Only the Nearby sender may dismiss an unmatched drawer and try the
+    /// Library card. Reader fixtures must leave the failed surface untouched.
+    private func selectRetainedTab(_ title: String, allowLibraryFallback: Bool = false) throws -> Bool {
+        // Foreground activation can precede restoration of the web view's
+        // accessibility tree. Wait for the exact controls, not just the app.
+        func waitForControl(_ resolve: @escaping () -> XCUIElement?) throws -> XCUIElement? {
+            var control: XCUIElement?
+            let expectation = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard (try? self.budget()) != nil else { return false }
+                control = resolve()
+                return control != nil
+            }, object: nil)
+            let result = XCTWaiter.wait(for: [expectation], timeout: min(8, try budget()))
+            _ = try budget()
+            return result == .completed ? control : nil
+        }
         let trigger = app.buttons.matching(NSPredicate(format:
             "label == %@ OR identifier == %@", "Open reader tabs", "Open reader tabs"))
-        let usableTrigger = trigger.allElementsBoundByAccessibilityElement.filter { usable($0) }
-        guard usableTrigger.count == 1 else { return false }
-        usableTrigger[0].tap()
+        guard let open = try waitForControl({
+            let matches = trigger.allElementsBoundByAccessibilityElement.filter { self.usable($0) }
+            return matches.count == 1 ? matches[0] : nil
+        }) else { return false }
+        try tap(open)
         let strip = app.otherElements.matching(NSPredicate(format:
             "label == %@ OR label == %@", "Open reader tabs", "Open reader tabs, navigation"))
-        guard strip.count == 1 else { return false }
-        let row = strip.firstMatch.buttons.matching(NSPredicate(format: "label == %@", "Close \(title)"))
-        let tabs = strip.firstMatch.buttons.matching(NSPredicate(format: "label == %@", title))
-        let usableTab = tabs.allElementsBoundByAccessibilityElement.filter { usable($0) }
-        guard row.count == 1, usableTab.count == 1 else { return false }
-        usableTab[0].tap()
+        let selectLabel = NSPredicate(format: "label == %@", title)
+        let closeLabel = NSPredicate(format: "label == %@", "Close \(title)")
+        guard let tab = try waitForControl({
+            guard strip.count == 1 else { return nil }
+            let drawer = strip.firstMatch
+            guard drawer.buttons.matching(closeLabel).count == 1 else { return nil }
+            let matches = drawer.buttons.matching(selectLabel).allElementsBoundByAccessibilityElement
+            return matches.count == 1 && self.usable(matches[0]) ? matches[0] : nil
+        }) else {
+            if allowLibraryFallback {
+                let close = strip.buttons.matching(NSPredicate(format: "label == %@", "Close"))
+                if close.count == 1, usable(close.firstMatch) { try tap(close.firstMatch) }
+            }
+            return false
+        }
+        _ = try budget()
+        tab.tap()
         return true
     }
 
     /// Fixture flows require the retained tab; the Nearby sender may fall back.
     private func selectFixtureTab(_ title: String) throws {
-        guard selectRetainedTab(title) else {
+        guard try selectRetainedTab(title) else {
             try reject("Expected uniquely usable retained reader tab: \(title)")
         }
     }
@@ -181,8 +208,9 @@ final class PhoneWindowUI: XCTestCase {
 
     /// Tap a visible control even when XCTest cannot hit-test it directly.
     @discardableResult
-    private func tap(_ element: XCUIElement) -> XCUIElement {
+    private func tap(_ element: XCUIElement) throws -> XCUIElement {
         if (try? element.isHittable) == true {
+            _ = try budget()
             element.tap()
             return element
         }
@@ -209,6 +237,7 @@ final class PhoneWindowUI: XCTestCase {
             try? reject("Control is obscured at its center: \(element)")
             return element
         }
+        _ = try budget()
         element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         return element
     }
@@ -391,9 +420,139 @@ final class PhoneWindowUI: XCTestCase {
         }
     }
 
+    private func filesCell(_ identifier: String, in collection: XCUIElement,
+                           description: String) throws -> XCUIElement {
+        logLine("KIWIX_STAGE \(scoped(description))")
+        let query = collection.cells.matching(NSPredicate(format: "identifier == %@", identifier))
+        let stop = Date().addingTimeInterval(min(40, try budget()))
+        func anchor() throws -> (String, CGRect) {
+            let view = try collection.snapshot()
+            guard let first = view.children.first(where: {
+                $0.elementType == .cell && $0.frame.intersects(view.frame)
+            }) else { return ("", .null) }
+            return (first.identifier, first.frame.integral)
+        }
+        // Check the restored viewport first. Walk toward the top until the
+        // visible row stops moving, then scan from there toward the bottom.
+        var towardTop = true
+        while Date() < stop {
+            let matches = query.allElementsBoundByAccessibilityElement
+            guard matches.count <= 1 else { try reject("Ambiguous \(description)") }
+            if let cell = matches.first, cell.isHittable { return cell }
+            let before = try anchor()
+            guard Date() < stop else { break }
+            _ = try budget()
+            if towardTop {
+                collection.swipeDown(velocity: .slow)
+            } else {
+                collection.swipeUp(velocity: .slow)
+            }
+            if try anchor() == before {
+                if !towardTop { break }
+                towardTop = false
+            }
+        }
+        try reject("Could not find a hittable \(description) in Files")
+    }
+
+    // The Files picker can start at Recents or remember the last folder.
+    // Select only the authorized basename in this product's local Documents.
+    private func selectSimulatorFixture(_ filename: String, request: String) throws {
+        guard filename.range(of: #"^kiwix-window-[a-f0-9]{32}-(wiki|map|hawaii)\.zim$"#,
+                             options: .regularExpression) != nil else {
+            try reject("Invalid simulator fixture basename")
+        }
+        let own = productRole == "ours"
+        let folder = own ? "Kiwix" : "Kiwix Upstream"
+        if own {
+            try tap(button("Library"))
+            try one(app.webViews.buttons.matching(NSPredicate(format: "label == %@", "Library actions")),
+                    "Library actions", accepting: { $0.isHittable }).tap()
+            try one(app.webViews.buttons.matching(NSPredicate(format: "label == %@", "Import a managed copy")),
+                    "Import a managed copy", accepting: { $0.isHittable }).tap()
+        } else {
+            try openNativeLibrary()
+            try one(app.navigationBars["Opened"].buttons.matching(NSPredicate(format: "label == %@", "Open...")),
+                    "native Opened import", accepting: { $0.isHittable }).tap()
+        }
+        let picker = app.otherElements["Browse View (Picker)"]
+        if !picker.waitForExistence(timeout: min(2, try budget())) {
+            let browse = try one(app.buttons.matching(NSPredicate(format: "label == %@", "Browse")),
+                                 "Files Browse tab", accepting: { $0.isHittable })
+            _ = try budget()
+            browse.tap()
+        }
+        let localID = "DOC.browsingRoot Source: com.apple.FileProvider.LocalStorage, Title: "
+        let local = picker.otherElements.matching(NSPredicate(format: "identifier BEGINSWITH %@", localID))
+        let locationID = "DOC.sidebar.item.On My iPhone"
+        let navigation = picker.descendants(matching: .any).matching(NSPredicate(format:
+            "identifier IN %@", [locationID, "BackButton"]))
+        // Enter the local provider from Locations even if the picker resumed
+        // in a folder with a plausible but untrusted name or breadcrumb.
+        let stop = Date().addingTimeInterval(min(60, try budget()))
+        logLine("KIWIX_STAGE \(scoped("Files Locations navigation"))")
+        while true {
+            guard Date() < stop else { try reject("Files did not reach Locations") }
+            // Read type, identity and geometry in one AX snapshot per candidate.
+            // Individual property queries each re-read the presenting app's tree.
+            var resolved: (element: XCUIElement, enter: Bool)?
+            let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                guard (try? self.budget()) != nil else { return false }
+                let matches = navigation.allElementsBoundByAccessibilityElement.compactMap { element
+                    -> (element: XCUIElement, enter: Bool)? in
+                    guard let state = try? element.snapshot(), state.isEnabled,
+                          !state.frame.isEmpty, !state.frame.isInfinite else { return nil }
+                    let enter = state.elementType == .cell && state.identifier == locationID
+                    guard enter || (state.elementType == .button && state.identifier == "BackButton"),
+                          element.isHittable else { return nil }
+                    return (element, enter)
+                }
+                resolved = matches.count == 1 ? matches[0] : nil
+                return resolved != nil
+            }, object: nil)
+            guard XCTWaiter.wait(for: [ready], timeout: max(0, stop.timeIntervalSinceNow)) == .completed,
+                  let control = resolved else { try reject("Files did not reach Locations") }
+            guard Date() < stop else { try reject("Files did not reach Locations") }
+            _ = try budget()
+            control.element.tap()
+            if control.enter { break }
+        }
+        let root = local.matching(NSPredicate(format: "identifier == %@", localID + "On My iPhone"))
+        _ = try one(root.navigationBars.staticTexts.matching(NSPredicate(format: "label == %@", "On My iPhone")),
+                    "On My iPhone storage root")
+        let fileView = NSPredicate(format: "identifier == %@", "File View")
+        let rootCollection = try one(root.collectionViews.matching(fileView), "local Files collection")
+        let appFolder = try filesCell("\(folder), Container", in: rootCollection, description: "local \(folder) folder")
+        _ = try budget()
+        appFolder.tap()
+        // On iOS 26.5 the provider wrapper's Title changes in some picker
+        // presentations. Bind to the same provider plus the folder's own bar.
+        let bars = local.navigationBars.matching(identifier: "FullDocumentManagerViewControllerNavigationBar")
+        _ = try one(bars, "Files \(folder) Documents location", accepting: { bar in
+            guard let state = try? bar.snapshot() else { return false }
+            return state.children.contains {
+                $0.elementType == .button && $0.identifier == "BackButton" && $0.label == "On My iPhone"
+            } && state.children.contains {
+                $0.elementType == .button && $0.label == "\(folder), Actions Menu"
+            }
+        })
+        let documentsCollection = try one(local.collectionViews.matching(fileView), "local \(folder) Files collection")
+        let file = try filesCell("\(filename), zim", in: documentsCollection, description: "authorized local fixture \(filename)")
+        try capture(request == "wiki-file" ? "wiki-intake" : "map-intake")
+        _ = try budget()
+        file.tap()
+        let confirm = picker.buttons.matching(NSPredicate(format: "label == %@", "Open"))
+        let open = try one(confirm, "Files Open selected fixture", accepting: { $0.isHittable })
+        _ = try budget()
+        open.tap()
+        guard picker.waitForNonExistence(timeout: min(12, try budget())) else {
+            try reject("Files did not dismiss after opening the authorized fixture")
+        }
+    }
+
     private func rendezvous(_ name: String, checkpoint: Bool,
                             whileWaiting: (() throws -> Void)? = nil) throws {
-        guard let role = productRole,
+        guard let role = productRole ?? (environment["KIWIX_MODE"] == "acceptance" ? "ours" : nil),
               let nonce = environment["KIWIX_CHECKPOINT_NONCE"],
               nonce.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil,
               let rawDeadline = environment["KIWIX_DEADLINE"], let deadline = Double(rawDeadline),
@@ -401,7 +560,7 @@ final class PhoneWindowUI: XCTestCase {
               let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             try reject("Missing authorized runner-private rendezvous identity")
         }
-        let phase = scoped(name)
+        let phase = "\(role)/\(name)"
         let slug = phase.replacingOccurrences(of: "/", with: "-")
         let ack = documents.appendingPathComponent("checkpoint-\(nonce)-\(slug).json")
         try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
@@ -441,26 +600,39 @@ final class PhoneWindowUI: XCTestCase {
                         try reject("Nearby acknowledgement does not match this device and frozen source")
                     }
                     if let failure = value["failure"] as? String {
-                        try reject("Paired host stopped: \(failure)")
+                        try reject("Host stopped: \(failure)")
                     }
                     _ = try budget()
-                    if environment["KIWIX_PLATFORM"] == "simulator" && !checkpoint {
-                        guard let rawURLs = environment["KIWIX_REQUEST_URLS"],
-                              let data = rawURLs.data(using: .utf8),
-                              let expected = try JSONSerialization.jsonObject(with: data) as? [String: String],
-                              let rawURL = value["payload_url"] as? String,
-                              expected[phase] == rawURL,
-                              ["wiki-file", "map-file", "wiki-reset", "map-reset"].contains(name),
-                              let url = URL(string: rawURL),
-                              (name.hasSuffix("-file") ? url.isFileURL : url.scheme == "zim") else {
-                            try reject("Unauthorized simulator fixture/navigation URL")
+                    let mapOpening = phase == "ours/map-open" && !checkpoint
+                    if let rawTitle = value["retained_map_title"] {
+                        guard mapOpening, let title = rawTitle as? String, !title.isEmpty,
+                              value["payload_url"] == nil, value["fixture_filename"] == nil else {
+                            try reject("Unexpected retained map tab in acknowledgement")
                         }
-                        // Public targeted OS URL delivery (iOS 16.4+), not a
-                        // process argument, product state injection or default-app routing.
-                        app.open(url)
+                        retainedMapTitle = title
+                    } else if mapOpening && environment["KIWIX_MAP_ALLOW_ARCHIVE_LINK"] != "1" {
+                        try reject("Missing retained map tab and fallback is not authorized")
+                    } else if environment["KIWIX_PLATFORM"] == "simulator" && !checkpoint {
+                        guard let raw = environment["KIWIX_SIMULATOR_REQUESTS"],
+                              let data = raw.data(using: .utf8),
+                              let expected = try JSONSerialization.jsonObject(with: data) as? [String: String] else {
+                            try reject("Missing authorized simulator requests")
+                        }
+                        if ["wiki-file", "map-file"].contains(name),
+                           let filename = value["fixture_filename"] as? String,
+                           expected[phase] == filename, value["payload_url"] == nil {
+                            try selectSimulatorFixture(filename, request: name)
+                        } else if ["wiki-reset", "map-reset", "map-open"].contains(name),
+                                  let rawURL = value["payload_url"] as? String,
+                                  expected[phase] == rawURL, value["fixture_filename"] == nil,
+                                  let url = URL(string: rawURL), url.scheme == "zim" {
+                            app.open(url)
+                        } else {
+                            try reject("Unauthorized simulator fixture or navigation request")
+                        }
                         _ = try budget()
-                    } else if value["payload_url"] != nil {
-                        try reject("Unexpected URL in checkpoint acknowledgement")
+                    } else if value["payload_url"] != nil || value["fixture_filename"] != nil {
+                        try reject("Unexpected fixture or URL in acknowledgement")
                     }
                     guard app.state == .runningForeground else {
                         try reject("Application left foreground before checkpoint acknowledgement")
@@ -476,14 +648,16 @@ final class PhoneWindowUI: XCTestCase {
     private func prepareOurWiki() throws {
         if environment["KIWIX_WIKI_MODE"] == "fresh" {
             try rendezvous("wiki-file", checkpoint: false)
-            guard let filename = environment["KIWIX_WIKI_FILENAME"] else {
-                try reject("Missing owned Wikipedia filename")
+            if environment["KIWIX_PLATFORM"] != "simulator" {
+                guard let filename = environment["KIWIX_WIKI_FILENAME"] else {
+                    try reject("Missing owned Wikipedia filename")
+                }
+                let heading = "Add \(filename) to your library?"
+                _ = try one(app.webViews.descendants(matching: .staticText)
+                    .matching(NSPredicate(format: "label == %@", heading)), heading)
+                try capture("wiki-intake")
+                try tap(button("Add to library"))
             }
-            let heading = "Add \(filename) to your library?"
-            _ = try one(app.webViews.descendants(matching: .staticText)
-                .matching(NSPredicate(format: "label == %@", heading)), heading)
-            try capture("wiki-intake")
-            try tap(button("Add to library"))
         }
         try tap(button("Library"))
         if let title = environment["KIWIX_WIKI_TAB_TITLE"] {
@@ -500,7 +674,13 @@ final class PhoneWindowUI: XCTestCase {
     private func selectNativeTab(_ title: String) throws {
         try tap(button("Tabs Manager"))
         let switcher = try one(app.navigationBars.matching(identifier: "Tabs"), "native tab switcher")
-        try tap(button(title))
+        // The pinned upstream tab sheet uses a SwiftUI List. Search its
+        // native rows, not the suspended reader's remote accessibility tree.
+        let row = app.collectionViews.buttons.matching(NSPredicate(format:
+            "label == %@ OR identifier == %@", title, title))
+        let tab = try one(row, "native tab row \(title)", accepting: { $0.isHittable })
+        _ = try budget()
+        tab.tap()
         // Switching tabs can dismiss the presenting BrowserTab's sheet.
         // Selecting the already-current tab leaves it open; only then use Done.
         if !switcher.waitForNonExistence(timeout: min(3, try budget())) {
@@ -511,28 +691,111 @@ final class PhoneWindowUI: XCTestCase {
         }
     }
 
+    private func nativeLibraryOpenedTab() -> XCUIElementQuery {
+        app.tabBars.buttons.matching(NSPredicate(format: "label == %@", "Opened"))
+    }
+
+    private func openNativeLibrary() throws {
+        if !nativeLibraryOpenedTab().firstMatch.exists {
+            try tap(button("Library"))
+        }
+        let opened = try one(nativeLibraryOpenedTab(), "native Opened library tab", accepting: { $0.isHittable })
+        if !opened.isSelected {
+            _ = try budget()
+            opened.tap()
+        }
+    }
+
+    private func openNativeArchive(_ title: String) throws {
+        let mainPage = "Open Main Page"
+        let detail = app.navigationBars[title]
+        let grid = app.navigationBars["Opened"]
+        let query = app.buttons.matching(NSPredicate(format: "identifier == %@ OR label == %@", title, mainPage))
+        let action = try one(query, "\(title) library card or main-page action", accepting: {
+            $0.isHittable && ($0.label == mainPage ? detail.exists && detail.isHittable : grid.exists && grid.isHittable)
+        })
+        if action.label == mainPage {
+            _ = try budget()
+            action.tap()
+        } else {
+            // The import notification can push the same detail while the grid
+            // reloads. Never tap through a pushed or transitioning detail.
+            if action.isHittable && !(detail.exists && detail.isHittable) {
+                _ = try budget()
+                action.tap()
+            }
+            _ = try one(app.navigationBars.matching(identifier: title), "\(title) detail",
+                        accepting: { $0.isHittable })
+            try tap(button(mainPage))
+        }
+    }
+
+    private func requireWikiHome() throws {
+        // This link title is on the pinned Wikipedia 100 home grid. A WebView
+        // can exist while the document is still loading or covered by a sheet.
+        logLine("KIWIX_STAGE \(scoped("Wikipedia 100 home content"))")
+        let card = app.webViews.staticTexts.matching(NSPredicate(format: "label == %@",
+            "List of presidents of the United States")).firstMatch
+        guard card.waitForExistence(timeout: min(30, try budget())) else {
+            try reject("Wikipedia 100 home content did not load")
+        }
+    }
+
+    private func requireNativeReaderUncovered() throws {
+        _ = try budget()
+        guard !nativeLibraryOpenedTab().firstMatch.exists else {
+            try reject("Native Library still covers the reader")
+        }
+    }
+
+    private func dismissNativeCategories() throws {
+        let library = nativeLibraryOpenedTab().firstMatch
+        guard library.exists else { return }
+        // A first-launch file import opens a new reader tab independently
+        // of the automatic Categories sheet. Dismiss that exact sheet, not
+        // a generic Done button or an unrelated presentation.
+        let done = app.navigationBars["Categories"].buttons.matching(NSPredicate(format: "label == %@", "Done"))
+        let button = try one(done, "native Categories Done", timeout: 8, accepting: { $0.isHittable })
+        _ = try budget()
+        button.tap()
+        guard library.waitForNonExistence(timeout: min(8, try budget())) else {
+            try reject("Native import Categories sheet did not dismiss")
+        }
+    }
+
     private func prepareNativeFixture(_ name: String) throws {
         let key = name == "wiki" ? "WIKI" : "MAP"
-        if environment["KIWIX_BASELINE_\(key)_IMPORT"] == "1" {
+        let title = name == "wiki" ? "Wikipedia 100" : "Hawaii"
+        let simulator = environment["KIWIX_PLATFORM"] == "simulator"
+        let imports = environment["KIWIX_BASELINE_\(key)_IMPORT"] == "1"
+        if imports {
             try rendezvous("\(name)-file", checkpoint: false)
+            if simulator {
+                try openNativeArchive(title)
+            } else {
+                try dismissNativeCategories()
+            }
         } else if let title = environment["KIWIX_BASELINE_\(key)_TAB_TITLE"] {
+            try dismissNativeCategories()
             try selectNativeTab(title)
             // Pinned upstream supports zim:// UUID main-page URLs through its
             // ordinary onOpenURL path, loading the selected tab, not injected state.
             try rendezvous("\(name)-reset", checkpoint: false)
         } else {
-            try tap(button("Library"))
-            try one(app.tabBars.buttons.matching(identifier: "Opened"), "native Opened library tab").tap()
-            let title = name == "wiki" ? "Wikipedia 100" : "Hawaii"
-            try one(app.buttons.matching(identifier: title), "native fixture library card").tap()
-            try tap(button("Open Main Page"))
+            try openNativeLibrary()
+            try openNativeArchive(title)
         }
-        _ = try visibleArchiveWebView()
+        if name == "wiki" {
+            try requireWikiHome()
+        }
+        if !simulator {
+            try dismissNativeCategories()
+        }
+        try requireNativeReaderUncovered()
     }
 
     private func typeAnimal(_ field: XCUIElement) throws {
         _ = try budget()
-        field.tap()
         let value = field.value as? String ?? ""
         if value == "Animal" {
             _ = try budget()
@@ -552,19 +815,31 @@ final class PhoneWindowUI: XCTestCase {
             let fields = app.webViews.descendants(matching: .textField).matching(NSPredicate(format:
                 "label == %@ OR placeholderValue == %@", "Search your offline library", "Search books"))
             field = try one(fields, "offline article search field")
+            _ = try budget()
+            field.tap()
             try typeAnimal(field)
             try timed("ours_search_tap_to_result_observation_seconds") {
                 try tap(button("Search"))
                 _ = try animalResult(after: field)
             }
         } else {
-            _ = try budget()
-            if !app.searchFields["Search"].isHittable {
+            try requireNativeReaderUncovered()
+            let namedSearch = NSPredicate(format: "label == %@ OR placeholderValue == %@", "Search", "Search")
+            let drawerFields = app.navigationBars.searchFields.matching(namedSearch)
+            let drawer = drawerFields.firstMatch
+            if !drawer.exists || !drawer.isHittable {
                 _ = try budget()
                 app.swipeDown() // One source-defined searchable navigation-drawer reveal.
             }
-            field = try one(app.searchFields.matching(NSPredicate(format:
-                "label == %@ OR placeholderValue == %@", "Search", "Search")), "native offline Search field")
+            let candidate = try one(drawerFields, "hittable native offline Search field",
+                                    accepting: { $0.isHittable })
+            _ = try budget()
+            candidate.tap()
+            // iOS 26 presents active search separately from its drawer and
+            // uses a close icon. Wait for input readiness, not a Cancel label.
+            let keyboard = app.keyboards.firstMatch
+            field = try one(app.searchFields.matching(namedSearch), "active native offline Search field",
+                            timeout: 8, accepting: { $0.isHittable && ($0.hasFocus || keyboard.exists) })
             try timed("baseline_query_input_to_result_observation_seconds") {
                 try typeAnimal(field)
                 _ = try animalResult(after: field)
@@ -583,20 +858,55 @@ final class PhoneWindowUI: XCTestCase {
         }
     }
 
+    private func saveOwnedArchiveCopy(_ filename: String, phase: String, timeout: TimeInterval = 30) throws {
+        let intake = app.otherElements.matching(NSPredicate(
+            format: "label == %@", "Add \(filename) to your library?, web dialog"))
+        let dialog = try one(intake, "exact owned intake dialog for \(filename)", timeout: timeout)
+        try capture(phase)
+        let storageName = NSPredicate(format: "label == %@", "Storage options")
+        try one(dialog.buttons.matching(storageName), "owned intake Storage options leaf",
+                accepting: { $0.buttons.matching(storageName).count == 0 }).tap()
+        // A developer file URL is not authority to retain the original.
+        try one(dialog.buttons.matching(NSPredicate(format: "label == %@", "Save a copy in Kiwix")),
+                "Save a copy in Kiwix for \(filename)").tap()
+        guard dialog.waitForNonExistence(timeout: min(35, try budget())) else {
+            try reject("Managed intake did not finish for \(filename)")
+        }
+    }
+
+    /// Returns true when the archive link already opened the pinned main page.
+    private func openPinnedHawaii() throws -> Bool {
+        if environment["KIWIX_MAP_MODE"] == "fresh" {
+            let web = app.webViews
+            let actions = web.buttons.matching(NSPredicate(format: "label == %@", "Library actions"))
+            let progress = web.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Importing archives"))
+            // Dismissing Files or the copy sheet is earlier than the import
+            // continuation's final refresh and switch to the Library pane.
+            _ = try one(actions, "Library after managed map import", timeout: 35,
+                        accepting: { _ in !progress.firstMatch.exists })
+        }
+        try rendezvous("map-open", checkpoint: false)
+        if let title = retainedMapTitle {
+            try selectFixtureTab(title)
+            return false
+        }
+        return true
+    }
+
     private func prepareOurMap() throws {
         if environment["KIWIX_MAP_MODE"] == "fresh" {
             try rendezvous("map-file", checkpoint: false)
-            guard let filename = environment["KIWIX_MAP_FILENAME"] else { try reject("Missing owned map filename") }
-            let heading = "Add \(filename) to your library?"
-            _ = try one(app.webViews.descendants(matching: .staticText)
-                .matching(NSPredicate(format: "label == %@", heading)), heading, timeout: 30)
-            try capture("map-intake")
-            try tap(button("Add to library"))
+            if environment["KIWIX_PLATFORM"] != "simulator" {
+                guard let filename = environment["KIWIX_MAP_FILENAME"] else { try reject("Missing owned map filename") }
+                try saveOwnedArchiveCopy(filename, phase: "map-intake")
+            }
         }
-        if let title = environment["KIWIX_MAP_TAB_TITLE"] {
-            try selectFixtureTab(title)
+        // Leave the resumed Animal article before querying the tab drawer.
+        // Its remote accessibility tree can still be unavailable after activation.
+        try tap(button("Library"))
+        if environment["KIWIX_MAP_RENDEZVOUS"] == "1" {
+            if try openPinnedHawaii() { return }
         } else {
-            try tap(button("Library"))
             try tap(button("Open Hawaii"))
         }
         try readerNavigationControl().tap()
@@ -635,7 +945,12 @@ final class PhoneWindowUI: XCTestCase {
         // Both Wiki-home checkpoints precede either product's search control.
         for role in roles {
             try activateProduct(role)
-            if role == "ours" { try prepareOurWiki() } else { try prepareNativeFixture("wiki") }
+            if role == "ours" {
+                try prepareOurWiki()
+                try requireWikiHome()
+            } else {
+                try prepareNativeFixture("wiki")
+            }
             _ = try budget()
             guard app.alerts.count == 0 else { try reject("Unexpected alert at Wiki-home checkpoint") }
             try rendezvous("wiki-home", checkpoint: true)
@@ -893,20 +1208,20 @@ final class PhoneWindowUI: XCTestCase {
                 guard let filename = environment["KIWIX_MAP_FILENAME"] else {
                     try reject("Fresh map admission is missing its owned filename")
                 }
-                let heading = "Add \(filename) to your library?"
-                _ = try one(app.webViews.descendants(matching: .staticText)
-                    .matching(NSPredicate(format: "label == %@", heading)), heading, timeout: 40)
-                try capture("map-intake")
-                try tap(button("Add to library"))
+                try saveOwnedArchiveCopy(filename, phase: "map-intake", timeout: 40)
             }
-            if let title = environment["KIWIX_MAP_TAB_TITLE"] {
-                try selectFixtureTab(title)
+            try tap(button("Library"))
+            let opensMainPage: Bool
+            if environment["KIWIX_MAP_RENDEZVOUS"] == "1" {
+                opensMainPage = try openPinnedHawaii()
             } else {
-                try tap(button("Library"))
                 try tap(button("Open Hawaii"))
+                opensMainPage = false
             }
-            try readerNavigationControl().tap()
-            try tap(button("Archive home"))
+            if !opensMainPage {
+                try readerNavigationControl().tap()
+                try tap(button("Archive home"))
+            }
             // Require actual archive semantics, not a canvas size or a tab title.
             let map = try archiveWebView()
             try text("Hawaii", in: map)
@@ -1401,21 +1716,13 @@ final class PhoneWindowUI: XCTestCase {
         try dismissStaleJoinPrompts(springboard: XCUIApplication(bundleIdentifier: "com.apple.springboard"))
         if sourceMode == "fresh" {
             try rendezvous("sender-file", checkpoint: false)
-            let intake = app.otherElements.matching(NSPredicate(
-                format: "label == %@", "Add \(filename) to your library?, web dialog"))
-            _ = try one(intake, "exact owned Nearby source intake dialog")
-            try capture("sender-intake")
-            let storageName = NSPredicate(format: "label == %@", "Storage options")
-            try one(intake.buttons.matching(storageName), "owned intake Storage options leaf",
-                    accepting: { $0.buttons.matching(storageName).count == 0 }).tap()
-            // A developer file URL grants no retained-original authority. Choose
-            // this intake's ordinary managed copy without changing global settings.
-            try one(intake.buttons.matching(NSPredicate(format: "label == %@", "Save a copy in Kiwix")),
-                    "Save a copy in Kiwix for the owned Nearby source").tap()
+            try saveOwnedArchiveCopy(filename, phase: "sender-intake")
         } else {
             try capture("sender-existing")
         }
-        let retained = environment["KIWIX_NEARBY_SOURCE_TAB"].map(selectRetainedTab) ?? false
+        let retained = try environment["KIWIX_NEARBY_SOURCE_TAB"].map {
+            try selectRetainedTab($0, allowLibraryFallback: true)
+        } ?? false
         if !retained {
             try tap(button("Library"))
             try scrollToButton("Open \(title)").tap()
@@ -1442,7 +1749,7 @@ final class PhoneWindowUI: XCTestCase {
         // ambiguous. This is the product's ordinary device-name action.
         if let sharing = environment["KIWIX_NEARBY_SHARING_NAME"], !sharing.isEmpty {
             let section = app.buttons.matching(NSPredicate(format: "label == %@", "Device name"))
-            if section.count == 1, usable(section.firstMatch) { tap(section.firstMatch) }
+            if section.count == 1, usable(section.firstMatch) { try tap(section.firstMatch) }
             let field = app.textFields.matching(NSPredicate(format:
                 "label CONTAINS %@ OR placeholderValue == %@", "Nearby device name", "Automatic platform name"))
             guard field.count == 1, usable(field.firstMatch) else {
@@ -1462,7 +1769,7 @@ final class PhoneWindowUI: XCTestCase {
                 // releases; otherwise it covers the Share all control.
                 input.typeText("\n")
                 let save = app.buttons.matching(NSPredicate(format: "label == %@", "Save device name"))
-                if save.count == 1, usable(save.firstMatch) { tap(save.firstMatch) }
+                if save.count == 1, usable(save.firstMatch) { try tap(save.firstMatch) }
                 if app.keyboards.count > 0 { input.typeText("\n") }
                 app.swipeDown()
                 app.swipeDown()
@@ -1482,7 +1789,7 @@ final class PhoneWindowUI: XCTestCase {
                 "You’re sharing your library", "You’re sharing your library, region"))
                 .buttons.matching(NSPredicate(format: "label == %@", "Stop sharing"))
             if priorStop.count == 1, usable(priorStop.firstMatch) {
-                tap(priorStop.firstMatch)
+                try tap(priorStop.firstMatch)
                 let idle = app.otherElements.matching(NSPredicate(format: "label == %@ OR label == %@",
                     "Share your library", "Share your library, region"))
                     .buttons.matching(NSPredicate(format: "label == %@", "Share all"))

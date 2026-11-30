@@ -17,8 +17,10 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.parse import quote, unquote, urlparse
 import uuid
@@ -31,7 +33,13 @@ ROOT = Path(__file__).resolve().parent
 UI = ROOT / "iphone-ui"
 RUNNER_ID = "com.tiltastech.kiwix.phonewindow.xctrunner"
 WIKI_ID = "dd8a2bd2-c05b-ac6c-8074-6c30e14803fb"
+WIKI_SIZE = 333429922
+WIKI_SHA256 = "2eb7fd115bfb8644a08a9482f01f52b507428b1b8a30129fead92f7b6715440b"
 MAP_ID = "c495a7aa-88f2-5dcc-a7bc-908af8a61cf2"
+MAP_SIZE = 150605015
+MAP_SHA256 = "d2fe53fc134651433c2b174ff8a683aeacf9529eea45111d4e599b0b9f95b18d"
+PUBLIC_HAWAII = ("27a9d36f-d4b8-5f64-8261-e65ced7138cf", 148771331,
+                 "b07b8943b8759add48d8364e8469a2ec9e66450e994921d0d818cfc3854daff3")
 UPSTREAM_COMMIT = "09a5ff1c9c3ffeda258ad593bbe16da612cfb149"
 STATE = "Library/Application Support/{bundle}/state.json"
 CLEANING_UP = False
@@ -357,15 +365,17 @@ def validate(args):
             if getattr(args, "window_seconds", 600) > 600:
                 raise RuntimeError("Paired Nearby windows cannot exceed ten minutes")
     pmd = mobile_tool(args.pmd) if args.platform == "device" else None
-    map_source = None if args.test_mode in ("nearby", "launch") else map_fixture(args.map_source)
+    map_workload = None if args.test_mode in ("nearby", "launch") else map_fixture(args.map_source)
+    if map_workload is not None and map_workload[3] != args.map_sha256:
+        raise RuntimeError("Hawaii StreetZIM differs from the prepared reader workload")
     if args.platform == "simulator" and (
-            args.test_mode != "comparison" or app["source_commit"] != "3cce5af5677350996301b6cc335b30a5a00d4938"):
+            args.test_mode != "comparison" or app["source_commit"] != "3cbd58bc450b28b27d4bdd781e03ea78873943ee"):
         raise RuntimeError("Simulator requires the pinned actual paired comparison build")
     baseline = None
     wiki_source = None
     if args.test_mode == "comparison":
-        if args.baseline_manifest is None or args.wiki_source is None or map_source is None:
-            raise RuntimeError("Comparison requires ready native baseline, real Wikipedia source and Hawaii source before START")
+        if args.baseline_manifest is None or args.wiki_source is None:
+            raise RuntimeError("Comparison requires ready native baseline and real Wikipedia source before START")
         baseline = json.loads(args.baseline_manifest.read_text())
         if (baseline.get("schema") != 1 or baseline.get("status") != "ready"
                 or baseline.get("source_commit") != UPSTREAM_COMMIT
@@ -382,7 +392,7 @@ def validate(args):
                 args.platform == "device" and baseline["team"] != app["team"]):
             raise RuntimeError("Native baseline identity/team mismatch")
         wiki_source = wiki_fixture(args.wiki_source)
-    return app, runner, pmd, map_source, baseline, wiki_source
+    return app, runner, pmd, map_workload, baseline, wiki_source
 
 
 def validate_iphone_prepared(source, args, sender_app):
@@ -443,6 +453,8 @@ def simulator_artifact(manifest, field):
 
 
 def prepare_simulator(args):
+    if args.test_mode != "comparison":
+        raise RuntimeError("Simulator requires the pinned actual paired comparison build")
     map_fixture(args.map_source)
     source_hashes = sources()
     toolchain = command(["xcodebuild", "-version"], 15).decode()
@@ -497,24 +509,117 @@ def mobile_tool(path=None):
 
 def map_fixture(source):
     if source is None:
-        return None
+        raise RuntimeError("A pinned Hawaii StreetZIM source is required; prepare fixture offline")
     source = source.resolve(strict=True)
+    if not source.is_file():
+        raise RuntimeError("Hawaii StreetZIM source must be a regular file")
     with source.open("rb") as stream:
         header = stream.read(32)
-    expected = "d2fe53fc134651433c2b174ff8a683aeacf9529eea45111d4e599b0b9f95b18d"
-    if (source.stat().st_size != 150605015 or header[:4] != b"ZIM\x04"
-            or str(uuid.UUID(bytes=header[8:24])) != MAP_ID or digest(source) != expected):
+    expected_id, expected_size, expected_sha256 = MAP_ID, MAP_SIZE, MAP_SHA256
+    archive_id = str(uuid.UUID(bytes=header[8:24])) if len(header) >= 24 and header[:4] == b"ZIM\x04" else None
+    if archive_id == PUBLIC_HAWAII[0]:
+        expected_id, expected_size, expected_sha256 = PUBLIC_HAWAII
+    if (archive_id != expected_id or source.stat().st_size != expected_size
+            or digest(source) != expected_sha256):
         raise RuntimeError("Expected byte-exact real Hawaii StreetZIM; prepare fixture offline")
-    return source
+    return source, expected_id, expected_size, expected_sha256
+
+
+def other_hawaii_edition(books, selected_id):
+    other_id = MAP_ID if selected_id == PUBLIC_HAWAII[0] else PUBLIC_HAWAII[0]
+    return any(book.get("id") != selected_id and (book.get("id") == other_id or book.get("title") == "Hawaii")
+               for book in books)
+
+
+def require_single_hawaii_edition(books, selected_id):
+    if other_hawaii_edition(books, selected_id):
+        raise RuntimeError("Other Hawaii edition already installed; use an owned test library without a conflicting archive")
+
+
+def require_hawaii_smoke_target(books):
+    open_targets = [book for book in books if book.get("available") is True]
+    pins = {(MAP_ID, MAP_SIZE), PUBLIC_HAWAII[:2]}
+    installed_maps = [book["id"] for book in open_targets if (book.get("id"), book.get("size")) in pins]
+    if len(installed_maps) != 1:
+        raise RuntimeError("Content smoke requires exactly one available supported Hawaii archive")
+    require_single_hawaii_edition(open_targets, installed_maps[0])
+
+
+def require_hawaii_tab_capacity(state, new_tabs):
+    # Main-window tab limit in src/App.tsx. Search reuses the Wikipedia tab.
+    if new_tabs and len(state["tabs"]) + new_tabs > 200:
+        raise RuntimeError(f"Hawaii reader workflow needs {new_tabs} free tab slot(s)")
+
+
+def time_before(deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Pinned Hawaii handoff exceeded its deadline")
+    return remaining
+
+
+def hawaii_handoff_deadline(window):
+    # CoreDevice allows one extra second per command. Leave time for a
+    # failure receipt (6s), local screenshot fallback (6s), and XCTest (15s).
+    work_seconds = window.remaining() - 27
+    if work_seconds <= 0:
+        raise TimeoutError("Pinned Hawaii handoff cannot start with too little time for failure evidence")
+    return time.monotonic() + work_seconds
+
+
+def hawaii_failure_ack_deadline(runner_deadline):
+    # A published receipt is not evidence if XCTest can no longer poll it.
+    # Leave 3s for the runner's cutoff, 1s for its poll, and 1s to capture.
+    if runner_deadline - time.time() <= 6 + 3 + 1 + 1:
+        return None
+    return time.monotonic() + 6
+
+
+def admitted_hawaii_state(window, bundle, archive_id, size, fresh, handoff_deadline):
+    limit = min(time.monotonic() + 10, handoff_deadline)
+    state = window.state("ours-map-open-admission", bundle, deadline=limit)
+    time_before(limit)
+    matches = [book for book in state["books"] if book.get("id") == archive_id]
+    if len(matches) != 1 or matches[0].get("size") != size:
+        raise RuntimeError("Pinned Hawaii archive is missing or has unexpected admission state")
+    book = matches[0]
+    if book.get("available") is not True:
+        raise RuntimeError("Pinned Hawaii archive is unavailable; no link opened or archive relinked")
+    if fresh and book.get("managed") is not True:
+        raise RuntimeError("Pinned Hawaii archive was not admitted as a managed copy")
+    return state, book
+
+
+def verify_hawaii_backing_file(window, bundle, installed_container, book, deadline):
+    path = book.get("path")
+    root = Path(installed_container) / "Library" / "Application Support" / bundle / "archives"
+    archive = Path(path) if isinstance(path, str) else None
+    if (book.get("managed") is not True or book.get("sourceReference") is not None
+            or archive is None or str(archive) != path or "\0" in path or ".." in archive.parts
+            or not archive.is_relative_to(root) or archive == root):
+        raise RuntimeError("Pinned Hawaii archive is not an owned managed file in the installed container")
+    limit = min(time.monotonic() + 10, deadline)
+    relative = archive.relative_to(Path(installed_container) / "Library")
+    window.require_hawaii_file(bundle, relative, book["size"], limit)
+    time_before(limit)
+
+
+def staged_fixture_hash(path, expected_size, expected_sha256):
+    if not path.is_file() or path.stat().st_size != expected_size:
+        raise RuntimeError("Staged simulator archive is not a regular file of the pinned size")
+    actual = digest(path)
+    if actual != expected_sha256:
+        raise RuntimeError("Staged simulator archive bytes differ from its pin")
+    return actual
 
 
 def wiki_fixture(source):
     source = source.resolve(strict=True)
     with source.open("rb") as stream:
         header = stream.read(32)
-    if (source.stat().st_size != 333429922 or header[:4] != b"ZIM\x04"
+    if (source.stat().st_size != WIKI_SIZE or header[:4] != b"ZIM\x04"
             or str(uuid.UUID(bytes=header[8:24])) != WIKI_ID
-            or digest(source) != "2eb7fd115bfb8644a08a9482f01f52b507428b1b8a30129fead92f7b6715440b"):
+            or digest(source) != WIKI_SHA256):
         raise RuntimeError("Expected byte-exact real Wikipedia 100 fixture")
     return source
 
@@ -579,7 +684,7 @@ def native_preservation(before, after, old_container, new_container, mutable_tab
         raise RuntimeError("Native unrelated preferences changed")
 
 
-def foreground_observer(window, log, phase, nonce, bundle):
+def foreground_observer(window, log, phase, nonce, bundle, *, deadline=None):
     """Consume runner heartbeats; never infer foreground from a process name."""
     offset = 0
     pending = ""
@@ -588,6 +693,8 @@ def foreground_observer(window, log, phase, nonce, bundle):
     def observe():
         nonlocal offset, pending, latest
         window.remaining()
+        if deadline is not None:
+            time_before(deadline)
         with log.open("r", errors="replace") as stream:
             stream.seek(offset)
             pending += stream.read()
@@ -617,22 +724,28 @@ def foreground_observer(window, log, phase, nonce, bundle):
     return require_foreground
 
 
-def acknowledge(window, phase, nonce, bundle, deadline, runner_bundle, payload_url=None, nearby_binding=None, failure=None):
+def acknowledge(window, phase, nonce, bundle, deadline, runner_bundle, *, payload_url=None,
+                fixture_filename=None, nearby_binding=None, failure=None, retained_map_title=None,
+                transport_deadline=None):
     slug = phase.replace("/", "-")
     path = window.output / (slug + "-ack-payload.json")
     payload = {"schema": 1, "phase": phase, "nonce": nonce, "app_id": bundle, "deadline": deadline}
     if payload_url is not None:
         payload["payload_url"] = payload_url
+    if fixture_filename is not None:
+        payload["fixture_filename"] = fixture_filename
     if nearby_binding is not None:
         payload["nearby_binding"] = nearby_binding
     if failure is not None:
         payload["failure"] = str(failure)[:1000]
+    if retained_map_title is not None:
+        payload["retained_map_title"] = retained_map_title
     payload["complete"] = "KIWIX_ACK_END_" + nonce
     with path.open("xb") as stream:
         stream.write(json.dumps(payload, separators=(",", ":")).encode() + b"\n")
     window.ctl(slug + "-ack", ["copy", "to", "--domain-type", "appDataContainer",
         "--domain-identifier", runner_bundle, "--source", str(path),
-        "--destination", "Documents/checkpoint-" + nonce + "-" + slug + ".json"], 5)
+        "--destination", "Documents/checkpoint-" + nonce + "-" + slug + ".json"], 5, deadline=transport_deadline)
 
 
 def nearby_job(window, label, bundle, source):
@@ -1108,23 +1221,85 @@ class Window:
             raise TimeoutError("Phone window deadline; stop and release, never debug/retry")
         return left
 
-    def ctl(self, label, args, timeout=15, cleanup=False):
+    def ctl(self, label, args, timeout=15, cleanup=False, *, deadline=None):
         self.stage = label
         receipt = self.output / (label + ".json")
+        def bounded(seconds):
+            left = self.remaining(cleanup)
+            if deadline is not None:
+                left = min(left, time_before(deadline))
+            return min(seconds, left)
         # Launch's positional bundle begins variadic app arguments. Keep device
         # and output options before every leaf command's positional arguments.
         argv = ["xcrun", "devicectl", "device", *args[:2], "--device", self.device,
-                "--timeout", str(min(timeout, self.remaining(cleanup))), "--json-output", str(receipt),
+                "--timeout", str(bounded(timeout)), "--json-output", str(receipt),
                 *args[2:]]
         started = time.monotonic()
-        command(argv, min(timeout + 1, self.remaining(cleanup)), self.output / (label + ".log"))
+        command(argv, bounded(timeout + 1), self.output / (label + ".log"))
         data = json.loads(receipt.read_text())
-        if data.get("info", {}).get("outcome") != "success":
+        info = data.get("info") if isinstance(data, dict) else None
+        if not isinstance(info, dict) or info.get("outcome") != "success":
             raise RuntimeError("Unexpected CoreDevice outcome: " + label)
+        result = data.get("result")
+        if not isinstance(result, dict):
+            raise RuntimeError("Unexpected CoreDevice result: " + label)
         self.commands.append({"label": label, "duration_seconds": time.monotonic() - started})
         if label in {"install-current", "install-runner", "install-baseline"}:
             self.completed_steps.append(label)
-        return data["result"]
+        return result
+
+    def stage_pinned_fixture(self, label, bundle, source, destination, size, sha256):
+        self.stage = label
+        # CoreDevice takes a path, not the descriptor we validated. Give it an
+        # owned snapshot so replacing the original path cannot change the upload.
+        with tempfile.TemporaryDirectory(prefix="fixture-", dir=self.output) as directory:
+            staged = Path(directory) / Path(destination).name
+            self.remaining()
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            with os.fdopen(os.open(source, flags), "rb") as original, staged.open("xb") as copy:
+                info = os.fstat(original.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                    raise RuntimeError("Fixture source is not a regular file of the pinned size")
+                checksum = hashlib.sha256()
+                left = size
+                while left:
+                    self.remaining()
+                    chunk = original.read(min(left, 1024 * 1024))
+                    if not chunk:
+                        raise RuntimeError("Fixture source was truncated during staging")
+                    copy.write(chunk)
+                    checksum.update(chunk)
+                    left -= len(chunk)
+                if original.read(1) or checksum.hexdigest() != sha256:
+                    raise RuntimeError("Fixture source bytes differ from its pin")
+            self.ctl(label, ["copy", "to", "--domain-type", "appDataContainer",
+                "--domain-identifier", bundle, "--source", str(staged), "--destination", destination], 35)
+        return sha256
+
+    def require_hawaii_file(self, bundle, relative, size, deadline):
+        files = self.ctl("ours-map-open-files", ["info", "files", "--domain-type", "appDataContainer",
+            "--domain-identifier", bundle, "--subdirectory", "Library"], 10, deadline=deadline).get("files")
+        if not isinstance(files, list) or any(
+                not isinstance(row, dict) or not isinstance(row.get("relativePath"), str) for row in files):
+            raise RuntimeError("Unexpected Hawaii backing-file inventory")
+        expected = {str(parent): True for parent in relative.parents if parent != Path(".")}
+        expected[str(relative)] = False
+        seen = set()
+        for row in files:
+            name = row["relativePath"]
+            if name not in expected:
+                continue
+            if name in seen:
+                raise RuntimeError("Ambiguous Hawaii backing-file inventory")
+            seen.add(name)
+            directory = expected[name]
+            resources, metadata = row.get("resources"), row.get("metadata")
+            if (not isinstance(resources, dict) or resources.get("isDirectory") is not directory
+                    or resources.get("isSymbolicLink") is not False or resources.get("isReadable") is not True
+                    or (not directory and (not isinstance(metadata, dict) or metadata.get("size") != size))):
+                raise RuntimeError("Pinned Hawaii backing file is not a readable owned file of the pinned size")
+        if seen != expected.keys():
+            raise RuntimeError("Pinned Hawaii backing file is missing from the installed container")
 
     def native_state(self, label, bundle):
         listing = self.ctl(label + "-files", ["info", "files", "--domain-type", "appDataContainer",
@@ -1179,14 +1354,35 @@ class Window:
                 attempt += 1
         return self.state("before", bundle)
 
-    def state(self, label, bundle, cleanup=False):
+    def state(self, label, bundle, cleanup=False, *, deadline=None):
         destination = self.output / (label + "-state.json")
         self.ctl(label, ["copy", "from", "--domain-type", "appDataContainer",
             "--domain-identifier", bundle, "--source", STATE.format(bundle=bundle),
-            "--destination", str(destination)], cleanup=cleanup)
+            "--destination", str(destination)], cleanup=cleanup, deadline=deadline)
         value = json.loads(destination.read_text())
-        if not isinstance(value.get("books"), list) or not isinstance(value.get("tabs"), list):
+        if not isinstance(value, dict) or not isinstance(value.get("books"), list):
             raise RuntimeError("Unexpected application state format")
+        # Match the app's main-window restore, not stale legacy mirror fields.
+        # Keep the unmodified on-disk copy as evidence.
+        windows = value.get("windows", {})
+        if not isinstance(windows, dict):
+            raise RuntimeError("Unexpected application window inventory")
+        has_main_window = "main" in windows
+        reader = windows["main"] if has_main_window else value
+        if not isinstance(reader, dict):
+            raise RuntimeError("Unexpected main window state")
+        tabs = reader.get("tabs", [])
+        if not isinstance(tabs, list) or any(
+                not isinstance(tab, dict) or not isinstance(tab.get("id"), str) or not tab["id"] for tab in tabs):
+            raise RuntimeError("Unexpected main window tabs")
+        tab_ids = {tab["id"] for tab in tabs}
+        if len(tab_ids) != len(tabs):
+            raise RuntimeError("Duplicate main window tab identities")
+        active = reader.get("activeTab")
+        if not isinstance(active, str) or active not in tab_ids:
+            active = tabs[0]["id"] if has_main_window and tabs else None
+        surface = reader.get("activeSurface", "library") if has_main_window else ("reader" if active else "library")
+        value.update(tabs=tabs, activeTab=active, activeSurface=surface)
         return value
 
     def filtered_processes(self, label, pmd, key, value):
@@ -1315,9 +1511,10 @@ class SimulatorWindow(Window):
         finally:
             self.commands.append({"label": label, "duration_seconds": time.monotonic() - started})
 
-    def app_container(self, bundle, kind="data", cleanup=False):
+    def app_container(self, bundle, kind="data", cleanup=False, *, deadline=None):
         raw = self.sim("container-" + bundle + "-" + kind,
-                       ["get_app_container", self.device, bundle, kind], cleanup=cleanup).decode().strip()
+                       ["get_app_container", self.device, bundle, kind],
+                       timeout=15 if deadline is None else min(15, time_before(deadline)), cleanup=cleanup).decode().strip()
         path = Path(raw)
         boundary = Path.home() / "Library/Developer/CoreSimulator/Devices" / self.device / "data/Containers"
         if (not path.is_absolute() or path.is_symlink() or path.resolve(strict=True) != path
@@ -1325,10 +1522,10 @@ class SimulatorWindow(Window):
             raise RuntimeError("Simulator container escapes the specified owned simulator")
         return path
 
-    def container_file(self, bundle, relative):
+    def container_file(self, bundle, relative, *, cleanup=False, deadline=None):
         if Path(relative).is_absolute() or ".." in Path(relative).parts:
             raise RuntimeError("Invalid simulator container-relative path")
-        root = self.app_container(bundle)
+        root = self.app_container(bundle, cleanup=cleanup, deadline=deadline)
         target = root / relative
         current = root
         for part in Path(relative).parts:
@@ -1337,7 +1534,16 @@ class SimulatorWindow(Window):
                 raise RuntimeError("Refusing symlink in simulator data path")
         return target
 
-    def ctl(self, label, args, timeout=15, cleanup=False):
+    def require_hawaii_file(self, bundle, relative, size, deadline):
+        path = self.container_file(bundle, Path("Library") / relative, deadline=deadline)
+        try:
+            info = path.lstat()
+        except FileNotFoundError as error:
+            raise RuntimeError("Pinned Hawaii backing file is missing from the installed container") from error
+        if not stat.S_ISREG(info.st_mode) or info.st_size != size or not os.access(path, os.R_OK):
+            raise RuntimeError("Pinned Hawaii backing file is not a readable owned file of the pinned size")
+
+    def ctl(self, label, args, timeout=15, cleanup=False, *, deadline=None):
         self.stage = label
         args = list(args)
         def option(name):
@@ -1382,11 +1588,13 @@ class SimulatorWindow(Window):
             return {"files": rows}
         if args[0] == "copy":
             bundle = option("--domain-identifier")
+            if deadline is not None:
+                deadline = min(deadline, time.monotonic() + timeout)
             source, destination = Path(option("--source")), Path(option("--destination"))
             if args[1] == "from":
-                source = self.container_file(bundle, str(source))
+                source = self.container_file(bundle, str(source), cleanup=cleanup, deadline=deadline)
             elif args[1] == "to":
-                destination = self.container_file(bundle, str(destination))
+                destination = self.container_file(bundle, str(destination), cleanup=cleanup, deadline=deadline)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if destination.exists():
                     raise RuntimeError("Refusing to replace simulator staging/ACK file")
@@ -1396,9 +1604,10 @@ class SimulatorWindow(Window):
                 raise RuntimeError("Simulator capture/staging source is not a regular file")
             if source.stat().st_size > 512 * 1024 * 1024:
                 raise RuntimeError("Simulator copy exceeds real fixture/capture bound")
-            self.remaining(cleanup)
-            command(["/bin/cp", "-n", source, destination],
-                    min(timeout, self.remaining(cleanup)), self.output / (label + ".log"))
+            remaining = min(timeout, self.remaining(cleanup))
+            if deadline is not None:
+                remaining = min(remaining, time_before(deadline))
+            command(["/bin/cp", "-n", source, destination], remaining, self.output / (label + ".log"))
             self.remaining(cleanup)
             save(self.output / (label + ".json"), {"platform": "simulator", "source": str(source),
                  "destination": str(destination), "size": destination.stat().st_size})
@@ -1476,7 +1685,7 @@ def container_path(apps, bundle):
     return value
 
 
-def fixture_tab(state, book_id):
+def fixture_tab(state, book_id, *, allow_ambiguous=False):
     candidates = [tab for tab in state["tabs"] if tab.get("bookId") == book_id]
     if not candidates:
         return None
@@ -1485,11 +1694,30 @@ def fixture_tab(state, book_id):
         if (isinstance(title, str) and title and isinstance(tab.get("id"), str)
                 and sum(other.get("title") == title for other in state["tabs"]) == 1):
             return {"id": tab["id"], "book_id": book_id, "title": title}
+    if allow_ambiguous:
+        return None
     raise RuntimeError("Fixture tab titles are ambiguous; cannot select an exact existing tab through ordinary UI")
 
 
+def hawaii_tab_route(state, map_id, *, allow_archive_link):
+    # Resolve after launch hydration. A unique title locates a tab already
+    # bound to the pinned UUID, not merely a card for the same map region.
+    tab = fixture_tab(state, map_id, allow_ambiguous=allow_archive_link)
+    if tab is None:
+        if not allow_archive_link:
+            raise RuntimeError("Retained Hawaii tab is no longer selectable")
+        require_hawaii_tab_capacity(state, 1)
+    return tab
+
+
+def map_at_main_page(path):
+    # StreetZIM stores its camera in the fragment. Strip the raw delimiter
+    # before unquoting so a literal encoded "#" in an entry is not stripped.
+    return path == "" or unquote(path.partition("#")[0]) == "index.html"
+
+
 def preservation(before, after, old_container, new_container, bundle, mutable_fixture_tabs=None,
-                 expected_sharing_name=None):
+                 expected_sharing_name=None, *, simulator_comparison=False, restored_hawaii_title=False):
     # Mirror profile_paths.rs State's filesystem inventory only. Article paths,
     # provider references, installation identity and unrelated settings stay exact.
     roots = [container + "/Library/Application Support/" + bundle
@@ -1535,6 +1763,14 @@ def preservation(before, after, old_container, new_container, bundle, mutable_fi
         if book_path(book) != book_path(new[key]):
             raise RuntimeError("Preexisting archive path changed outside verified profile relocation")
     left_settings, right_settings = settings(before["settings"]), settings(after["settings"])
+    if simulator_comparison:
+        # A newer reader can serialize previously absent preferences on save.
+        # Admit only added defaults, never a removed or changed preference.
+        for field, default in (("catalogFiltersCustomized", False),
+                               ("readerWidth", "original"), ("agentConnector", False)):
+            actual = right_settings.get(field)
+            if field not in left_settings and type(actual) is type(default) and actual == default:
+                del right_settings[field]
     if expected_sharing_name is not None:
         # Only the sender that the harness itself renamed may differ, and only
         # to the exact generated value for this run.
@@ -1559,8 +1795,23 @@ def preservation(before, after, old_container, new_container, bundle, mutable_fi
             current = tabs.get(tab["id"])
             if current is None or current.get("bookId") != mutable_fixture_tabs[tab["id"]]:
                 raise RuntimeError("Reused fixture tab identity changed or disappeared")
-        elif tabs.get(tab["id"]) is None or tab_state(tabs[tab["id"]]) != tab_state(tab):
-            raise RuntimeError("Unrelated preexisting reader tab changed")
+        else:
+            current = tabs.get(tab["id"])
+            if current is None:
+                raise RuntimeError("Unrelated preexisting reader tab changed")
+            expected = tab_state(tab)
+            # On restoration the reader may resolve StreetZIM's page title
+            # before the workflow switches to Wikipedia. The old tab's
+            # identity, camera fragment, history and policy must still match.
+            if (restored_hawaii_title and tab["id"] == before.get("activeTab")
+                    and before.get("activeSurface") == "reader"
+                    and tab.get("bookId") in (MAP_ID, PUBLIC_HAWAII[0])
+                    and tab.get("path") and map_at_main_page(tab["path"])
+                    and tab.get("title") == "Hawaii — Offline Map"
+                    and current.get("title") == "OpenStreetMap Offline"):
+                expected["title"] = current["title"]
+            if tab_state(current) != expected:
+                raise RuntimeError("Unrelated preexisting reader tab changed")
 
 
 def preserve_download_authority(before, after):
@@ -1702,9 +1953,11 @@ def run(args):
 def run_instrumented(args, authorized_start):
     global CLEANING_UP
     with TIMING.span("host_prepare", "validate-window"):
-        app, runner, pmd, map_source, baseline, wiki_source = validate(args)
+        app, runner, pmd, map_workload, baseline, wiki_source = validate(args)
+    map_source, map_id, map_size, map_sha256 = map_workload or (None, MAP_ID, MAP_SIZE, MAP_SHA256)
     nearby = args.nearby_json if args.test_mode == "nearby" else None
     launch_only = args.test_mode == "launch"
+    ui_test = os.environ.get("KIWIX_UI_TEST")
     wiki_workload = not nearby and not launch_only
     receiver_control = getattr(args, "_iphone_receiver", None)
     iphone_pair = bool(nearby and nearby.get("direction") == "iphone-to-iphone")
@@ -1732,11 +1985,14 @@ def run_instrumented(args, authorized_start):
               "app_manifest_sha256": digest(args.app_manifest), "runner_manifest_sha256": digest(args.runner_manifest),
               "test_mode": args.test_mode, "order": args.order if baseline else None,
               "completed_steps": [], "memory_checkpoints": {},
-              "requested_workload": {"wiki_uuid": WIKI_ID, "map_uuid": MAP_ID if map_source else None},
+              "requested_workload": {"wiki_uuid": WIKI_ID, "map_uuid": map_id,
+                  "map_source_size": map_size, "map_source_sha256": map_sha256},
               "retained_owned_data": "Installed runner, fixture tabs, any admitted map and any unique staging source remain; no archive deletion/reset.",
               "limitations": ["XCTest timings are instrumented end-to-end observation upper bounds, not calibrated cold-launch/search latency.",
                   "DVT raw process physFootprint is not Android PSS; no full WebKit cohort or unique physical-memory sum is claimed.",
-                  "Developer file URL plus ordinary Add proves managed intake, not Read originals/File Provider authority.",
+                  ("Simulator Files intake uses staged local fixtures; it does not exercise external URL delivery or revoked provider grants."
+                   if simulator else
+                   "Fresh Hawaii intake in our app uses a developer file URL and Save a copy in Kiwix, not Read originals/File Provider authority."),
                   "Map screenshots and actual archive semantics require human inspection of real rendered geography and gesture changes.",
                   "No official shipping comparison; archives/tabs left intact, histories and recent searches may grow through normal reading."]}
     if receiver_control:
@@ -1745,7 +2001,6 @@ def run_instrumented(args, authorized_start):
         status["receiver_work_started"] = False
         status["receiver_work_retired"] = False
     if launch_only:
-        ui_test = os.environ.get("KIWIX_UI_TEST")
         if ui_test == "testUiSmoke":
             status["requested_workload"] = {"ui_smoke": True}
             status["retained_owned_data"] = "Installed application and runner remain; no fixture staging, archive deletion or reset; book details opened and closed."
@@ -1834,7 +2089,7 @@ def run_instrumented(args, authorized_start):
             status["existing_received_job_before"] = nearby_job(window, "before-nearby", app["bundle_id"], nearby)
             status["transfer_performed_this_run"] = False
         wiki_books = [book for book in before["books"] if book.get("id") == WIKI_ID]
-        if wiki_workload and (len(wiki_books) > 1 or (wiki_books and wiki_books[0].get("size") != 333429922)):
+        if wiki_workload and (len(wiki_books) > 1 or (wiki_books and wiki_books[0].get("size") != WIKI_SIZE)):
             raise RuntimeError("Wikipedia inventory is ambiguous or has unexpected size")
         wiki_fresh = wiki_workload and not wiki_books
         if wiki_fresh and not simulator:
@@ -1844,21 +2099,34 @@ def run_instrumented(args, authorized_start):
             raise RuntimeError("Orphan Wikipedia tab cannot be repurposed")
         wiki_name = "kiwix-window-" + uuid.uuid4().hex + "-wiki.zim" if wiki_fresh else None
         status["wiki_admission_mode"] = "not_requested" if not wiki_workload else "fresh" if wiki_fresh else "existing"
-        map_tab = fixture_tab(before, MAP_ID) if map_source else None
-        map_books = [book for book in before["books"] if book.get("id") == MAP_ID]
-        if map_source and (len(map_books) > 1 or (map_books and map_books[0].get("size") != 150605015)):
+        if launch_only and ui_test == "testContentSmoke":
+            require_hawaii_smoke_target(before["books"])
+        map_tab = None
+        hawaii_coexists = map_rendezvous = False
+        map_books = [book for book in before["books"] if book.get("id") == map_id]
+        if map_source and (len(map_books) > 1 or (map_books and map_books[0].get("size") != map_size)):
             raise RuntimeError("Existing Hawaii archive inventory is ambiguous or has unexpected size")
         map_fresh = bool(map_source and not map_books)
-        if map_fresh and map_tab:
+        if map_fresh and any(tab.get("bookId") == map_id for tab in before["tabs"]):
             raise RuntimeError("An orphan Hawaii tab exists without its archive; refuse to repurpose it")
+        if map_source:
+            hawaii_coexists = other_hawaii_edition(before["books"], map_id)
+            if not wiki_workload:
+                require_single_hawaii_edition(before["books"], map_id)
+            else:
+                has_map_tab = any(tab.get("bookId") == map_id for tab in before["tabs"])
+                require_hawaii_tab_capacity(before, int(wiki_tab is None) + int(not has_map_tab))
+                map_rendezvous = hawaii_coexists or has_map_tab
         if not map_fresh:
             map_name = None
-        reused = [tab for tab in (wiki_tab, map_tab) if tab is not None]
+        reused = [wiki_tab] if wiki_tab else []
         mutable_tabs = {tab["id"]: tab["book_id"] for tab in reused}
         if sender_tab:
             mutable_tabs[sender_tab["id"]] = sender_tab["book_id"]
         status["reused_fixture_tabs"] = reused
         status["map_admission_mode"] = "fresh" if map_fresh else "existing" if map_source else "not_requested"
+        if map_source and not map_rendezvous:
+            status["map_open_route"] = "library"
         native_before = None
         native_old_container = None
         native_tabs = {}
@@ -1873,13 +2141,14 @@ def run_instrumented(args, authorized_start):
             if native_apps:
                 native_old_container = container_path(native_apps, baseline["bundle_id"])
                 native_before = window.native_state("baseline-before", baseline["bundle_id"])
-                if any(book["id"] not in {WIKI_ID, MAP_ID} for book in native_before["books"]):
+                require_single_hawaii_edition(native_before["books"], map_id)
+                if any(book["id"] not in {WIKI_ID, map_id} for book in native_before["books"]):
                     raise RuntimeError("Isolated comparison app contains unrelated opened archives; refuse to alter their grants")
             else:
                 if native_apps != []:
                     raise RuntimeError("Unexpected native app inventory")
             inventory = native_before or {"books": [], "tabs": []}
-            for key, expected_size in ((WIKI_ID, 333429922), (MAP_ID, 150605015)):
+            for key, expected_size in ((WIKI_ID, WIKI_SIZE), (map_id, map_size)):
                 books = [book for book in inventory["books"] if book["id"] == key]
                 if len(books) > 1 or (books and (not native_size_matches(books[0]["size"], expected_size) or not books[0]["available"])):
                     raise RuntimeError("Native fixture is ambiguous, unavailable or has unexpected size")
@@ -1887,13 +2156,22 @@ def run_instrumented(args, authorized_start):
                 native_tabs[key] = fixture_tab(inventory, key)
                 if native_fresh[key] and native_tabs[key]:
                     raise RuntimeError("Native orphan fixture tab would be repurposed by admission")
+            needs_opened = any(tab is None and (simulator or not native_fresh[key])
+                               for key, tab in native_tabs.items())
+            if needs_opened and inventory.get("preferences", {}).get("openZIMsShowBy") == '{"onlyMissing":{}}':
+                raise RuntimeError("Upstream Opened hides available archives. Use Show All or Show Only Available "
+                                   "in the isolated comparison app; no fixture was imported and settings were not changed.")
+            if simulator:
+                status["map_archive_verification"] = {
+                    role: "pending_staged_sha256" if fresh else "existing_uuid_and_size_only"
+                    for role, fresh in (("ours", map_fresh), ("baseline", native_fresh[map_id]))}
             status["profile_counts"] = {
                 "ours": {"before": {"books": len(before["books"]), "tabs": len(before["tabs"])}, "after": None},
                 "baseline": {"before": {"books": len(inventory["books"]), "tabs": len(inventory["tabs"])}, "after": None}}
             status["preservation_scope"] = "Owner's archives/settings retained; preexisting libraries and empty-tab conventions are not identical. This is matched fixture/workload evidence, not fully identical product state or a startup winner."
-            save(output / "fixture-sources.json", {"wiki": {"uuid": WIKI_ID, "size": wiki_source.stat().st_size,
-                 "sha256": digest(wiki_source)}, "map": {"uuid": MAP_ID, "size": map_source.stat().st_size,
-                 "sha256": digest(map_source)}})
+            save(output / "fixture-sources.json", {"wiki": {"uuid": WIKI_ID, "size": WIKI_SIZE,
+                 "sha256": WIKI_SHA256}, "map": {"uuid": map_id, "size": map_size,
+                 "sha256": map_sha256}})
         if not current_installed:
             window.ctl("install-current", ["install", "app", app["app_path"]], 75)
         native_container = None
@@ -1919,7 +2197,8 @@ def run_instrumented(args, authorized_start):
         app_info = plistlib.loads((Path(app["app_path"]) / "Info.plist").read_bytes())
         installed_executable = unquote(urlparse(installed[0]["url"]).path).rstrip("/") + "/" + app_info["CFBundleExecutable"]
         after_install = window.state("after-install", app["bundle_id"])
-        preservation(before, after_install, old_container, new_container, app["bundle_id"])
+        preservation(before, after_install, old_container, new_container, app["bundle_id"],
+                     simulator_comparison=simulator)
         if apple and not sending:
             jobs_before = nearby_jobs(window, "before-mac-receive", app["bundle_id"])
             if any(isinstance(job, dict) and (job.get("fileName") == nearby["file_name"]
@@ -1933,11 +2212,10 @@ def run_instrumented(args, authorized_start):
             window.receiver_control = receiver_control
         data_container = new_container
         if map_fresh and baseline is None:
-            window.ctl("stage-owned-map", ["copy", "to", "--domain-type", "appDataContainer",
-                "--domain-identifier", app["bundle_id"], "--source", str(map_source),
-                "--destination", "Documents/" + map_name], 35)
-            save(output / "owned-map.json", {"source_sha256": digest(map_source), "size": map_source.stat().st_size,
-                "uuid": MAP_ID, "staged_path": data_container + "/Documents/" + map_name,
+            source_sha256 = window.stage_pinned_fixture("stage-owned-map", app["bundle_id"], map_source,
+                "Documents/" + map_name, map_size, map_sha256)
+            save(output / "owned-map.json", {"source_sha256": source_sha256, "size": map_size,
+                "uuid": map_id, "staged_path": data_container + "/Documents/" + map_name,
                 "ownership": "Unique test-owned source left intact; managed admission copies archive. No deletion."})
         source_plan = Path(runner["xctestrun"])
         plan = plistlib.loads(source_plan.read_bytes())
@@ -1973,11 +2251,14 @@ def run_instrumented(args, authorized_start):
             variables["KIWIX_WIKI_TAB_TITLE"] = wiki_tab["title"]
         if map_source:
             variables["KIWIX_MAP_MODE"] = "fresh" if map_fresh else "existing"
-            if map_tab:
-                variables["KIWIX_MAP_TAB_TITLE"] = map_tab["title"]
         nonce = uuid.uuid4().hex
         sharing_name = None
         requests = {}
+        if map_rendezvous:
+            variables.update(KIWIX_MAP_RENDEZVOUS="1", KIWIX_CHECKPOINT_NONCE=nonce)
+        if hawaii_coexists:
+            variables["KIWIX_MAP_ALLOW_ARCHIVE_LINK"] = "1"
+            requests["ours/map-open"] = (app["bundle_id"], None, None, "zim://" + map_id)
         if sending:
             # A unique per-run sharing name removes ambiguity from cached
             # DNS-SD sessions that legitimately share a platform default name.
@@ -2014,7 +2295,7 @@ def run_instrumented(args, authorized_start):
             if wiki_fresh:
                 requests["ours/wiki-file"] = (app["bundle_id"], wiki_source, "Documents/" + wiki_name,
                     Path(data_container + "/Documents/" + wiki_name).as_uri())
-            for book_id, key, name in ((WIKI_ID, "WIKI", "wiki"), (MAP_ID, "MAP", "map")):
+            for book_id, key, name in ((WIKI_ID, "WIKI", "wiki"), (map_id, "MAP", "map")):
                 variables["KIWIX_BASELINE_" + key + "_IMPORT"] = "1" if native_fresh[book_id] else "0"
                 tab = native_tabs[book_id]
                 if tab:
@@ -2032,12 +2313,14 @@ def run_instrumented(args, authorized_start):
                 requests["ours/map-file"] = (app["bundle_id"], map_source, "Documents/" + map_name,
                     Path(data_container + "/Documents/" + map_name).as_uri())
         if simulator:
-            variables["KIWIX_REQUEST_URLS"] = json.dumps(
-                {phase: request[3] for phase, request in requests.items()}, separators=(",", ":"))
+            variables["KIWIX_SIMULATOR_REQUESTS"] = json.dumps({
+                phase: Path(destination).name if destination is not None else url
+                for phase, (_, _, destination, url) in requests.items()}, separators=(",", ":"))
 
         def semantic_check(label, phase):
             role, page = phase.split("/")
-            expected = WIKI_ID if page in ("wiki-home", "animal-body") else MAP_ID
+            expected = WIKI_ID if page in ("wiki-home", "animal-body") else map_id
+            expected_size = WIKI_SIZE if expected == WIKI_ID else map_size
             if role == "ours":
                 state = window.state(label, app["bundle_id"])
                 status["profile_counts"][role]["last_observed"] = {"books": len(state["books"]),
@@ -2045,22 +2328,28 @@ def run_instrumented(args, authorized_start):
                 active = [tab for tab in state["tabs"] if tab["id"] == state.get("activeTab")]
                 if len(active) != 1 or active[0].get("bookId") != expected:
                     raise RuntimeError("Active archive identity mismatch at " + phase)
-                if state.get("windows", {}).get("main", {}).get("activeSurface") != "reader":
+                if state.get("activeSurface") != "reader":
                     raise RuntimeError("Actual app surface is not reader at " + phase)
                 books = [book for book in state["books"] if book.get("id") == expected]
-                if len(books) != 1 or books[0].get("size") != (333429922 if expected == WIKI_ID else 150605015):
+                if len(books) != 1 or books[0].get("size") != expected_size:
                     raise RuntimeError("Admitted fixture inventory mismatch at " + phase)
-                expected_path = books[0]["mainPath"] if expected == WIKI_ID else "index.html"
-                if page != "animal-body" and unquote(active[0].get("path", "")) not in ("", expected_path):
+                fresh = wiki_fresh if expected == WIKI_ID else map_fresh
+                if fresh and books[0].get("managed") is not True:
+                    raise RuntimeError("Fresh fixture was not admitted as a managed copy at " + phase)
+                path = active[0].get("path", "")
+                if ((page == "map" and not map_at_main_page(path))
+                        or (page == "wiki-home" and unquote(path) not in ("", books[0]["mainPath"]))):
                     raise RuntimeError("Reader is not at the fixture main page at " + phase)
-                return {"archive_uuid": expected, "tab_id": active[0]["id"], "path": active[0].get("path"),
-                        "content": "pending visual admission of before/after screenshots"}
+                observed = {"archive_uuid": expected, "tab_id": active[0]["id"], "path": active[0].get("path"),
+                            "content": "pending visual admission of before/after screenshots"}
+                if page == "map" and map_tab and observed["tab_id"] != map_tab["id"]:
+                    raise RuntimeError("Hawaii was not opened in the authorized retained tab")
+                return observed
             state = window.native_state(label, baseline["bundle_id"])
             status["profile_counts"][role]["last_observed"] = {"books": len(state["books"]),
                 "tabs": len(state["tabs"]), "checkpoint": phase}
             books = [book for book in state["books"] if book["id"] == expected]
             tabs = [tab for tab in state["tabs"] if tab["bookId"] is not None]
-            expected_size = 333429922 if expected == WIKI_ID else 150605015
             if (len(books) != 1 or not books[0]["available"] or not tabs
                     or not native_size_matches(books[0]["size"], expected_size)):
                 raise RuntimeError("Native admitted archive identity unavailable at " + phase)
@@ -2091,15 +2380,10 @@ def run_instrumented(args, authorized_start):
         elif nearby:
             test_name = "testNearby"
         else:
-            test_name = os.environ.get("KIWIX_UI_TEST") or ("testLaunch" if launch_only else "testAcceptanceWindow")
+            test_name = ui_test or ("testLaunch" if launch_only else "testAcceptanceWindow")
         if launch_only and test_name == "testUiSmoke" and not before.get("books"):
             authorized.unlink(missing_ok=True)
             raise RuntimeError("UI smoke requires a preexisting library archive")
-        if (launch_only and test_name == "testContentSmoke"
-                and not any(book.get("id") == MAP_ID and book.get("size") == 150605015
-                            for book in before.get("books", []))):
-            authorized.unlink(missing_ok=True)
-            raise RuntimeError("Content smoke requires a preexisting Hawaii archive")
         argv = ["xcodebuild", "test-without-building", "-xctestrun", str(authorized),
             "-destination", ("platform=iOS Simulator,id=" if simulator else "platform=iOS,id=") + args.device, "-destination-timeout", "15",
             "-parallel-testing-enabled", "NO", "-maximum-concurrent-test-device-destinations", "1",
@@ -2121,7 +2405,12 @@ def run_instrumented(args, authorized_start):
             window.child = subprocess.Popen(argv, stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 while True:
-                    window.remaining()
+                    try:
+                        window.remaining()
+                    except TimeoutError:
+                        if ui_failure is None:
+                            raise
+                        raise RuntimeError(ui_failure) from None
                     now = time.monotonic()
                     finished = window.child.poll() is not None
                     with log.open("r", errors="replace") as reader:
@@ -2156,7 +2445,7 @@ def run_instrumented(args, authorized_start):
                             ui_failure = line.split(" : failed - ", 1)[-1].strip()
                             status["error_stage"] = window.stage
                             finalizing_until = time.monotonic() + min(15, window.remaining())
-                        if (baseline or sending) and ui_failure is None and line.startswith(("KIWIX_REQUEST ", "KIWIX_CHECKPOINT ")):
+                        if (baseline or sending or map_rendezvous) and ui_failure is None and line.startswith(("KIWIX_REQUEST ", "KIWIX_CHECKPOINT ")):
                             kind = "request" if line.startswith("KIWIX_REQUEST ") else "checkpoint"
                             prefix = "KIWIX_REQUEST " if kind == "request" else "KIWIX_CHECKPOINT "
                             event_phase, event_nonce = line.split(prefix, 1)[1].split()
@@ -2164,25 +2453,107 @@ def run_instrumented(args, authorized_start):
                                 raise RuntimeError("Stale, duplicate or unauthorized runner rendezvous")
                             rendezvous_seen.add(event_phase)
                             role, page = event_phase.split("/")
-                            if role not in (("ours",) if sending else ("ours", "baseline")):
+                            if role not in (("ours", "baseline") if baseline else ("ours",)):
                                 raise RuntimeError("Unknown product at runner rendezvous")
+                            if not baseline and not sending and (kind != "request" or event_phase != "ours/map-open"):
+                                raise RuntimeError("Unexpected acceptance rendezvous")
                             subject = app if role == "ours" else baseline
                             if kind == "request":
+                                slug = event_phase.replace("/", "-")
+                                if event_phase == "ours/map-open":
+                                    if not map_rendezvous:
+                                        raise RuntimeError("Unexpected Hawaii navigation request")
+                                    bundle = app["bundle_id"]
+                                    ack_attempted = False
+                                    try:
+                                        handoff_deadline = hawaii_handoff_deadline(window)
+                                        foreground = foreground_observer(window, log, event_phase, nonce, bundle,
+                                                                         deadline=handoff_deadline)
+                                        state, book = admitted_hawaii_state(window, bundle, map_id, map_size,
+                                                                            map_fresh, handoff_deadline)
+                                        map_tab = hawaii_tab_route(state, map_id,
+                                                                   allow_archive_link=hawaii_coexists)
+                                        title = url = None
+                                        if map_tab:
+                                            title = map_tab["title"]
+                                            status["map_open_route"] = "retained-tab"
+                                            prior = next((tab for tab in before["tabs"] if tab["id"] == map_tab["id"]), None)
+                                            if prior is not None:
+                                                if prior.get("bookId") != map_id:
+                                                    raise RuntimeError("Hawaii tab now occupies an unrelated preexisting tab")
+                                                mutable_tabs[map_tab["id"]] = map_tab["book_id"]
+                                                reused.append(map_tab)
+                                        else:
+                                            verify_hawaii_backing_file(window, bundle, new_container, book, handoff_deadline)
+                                            status["map_open_route"] = "archive-link"
+                                            url = requests[event_phase][3]
+                                            foreground()
+                                            if not simulator:
+                                                window.ctl(slug + "-open", ["process", "launch", "--payload-url", url, bundle], 8,
+                                                           deadline=handoff_deadline)
+                                        foreground()
+                                        ack_attempted = True
+                                        acknowledge(window, event_phase, nonce, bundle, deadline, runner["runner_bundle_id"],
+                                                    retained_map_title=title, payload_url=url if simulator else None,
+                                                    transport_deadline=handoff_deadline)
+                                    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+                                        ui_failure = str(error)
+                                        status["error_stage"] = slug
+                                        failure_ack_delivered = False
+                                        # A failed ACK copy might have partially published the
+                                        # original receipt. Do not overwrite it or repeat the URL.
+                                        failure_ack_deadline = None if ack_attempted else hawaii_failure_ack_deadline(deadline)
+                                        if failure_ack_deadline is not None:
+                                            try:
+                                                acknowledge(window, event_phase, nonce, bundle, deadline,
+                                                            runner["runner_bundle_id"], failure=ui_failure,
+                                                            transport_deadline=failure_ack_deadline)
+                                                failure_ack_delivered = True
+                                            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as ack_error:
+                                                status["failure_ack_error"] = str(ack_error)
+                                        if not failure_ack_delivered:
+                                            try:
+                                                window.ctl("first-failure-screen", ["capture", "screenshot", "--destination",
+                                                    str(output / "first-failure.png")], 5)
+                                                status["failure_screenshot"] = "first-failure.png"
+                                            except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as capture_error:
+                                                status["failure_screenshot_error"] = str(capture_error)
+                                        try:
+                                            finalizing_until = time.monotonic() + min(15, window.remaining())
+                                        except TimeoutError:
+                                            raise RuntimeError(ui_failure) from error
+                                    last_phase = time.monotonic()
+                                    continue
                                 if event_phase not in requests:
                                     raise RuntimeError("Unexpected archive-intake/navigation request")
-                                foreground = foreground_observer(window, log, event_phase, nonce, subject["bundle_id"])
                                 bundle, source, destination, url = requests[event_phase]
-                                slug = event_phase.replace("/", "-")
+                                foreground = foreground_observer(window, log, event_phase, nonce, bundle)
                                 if source is not None:
-                                    window.ctl(slug + "-stage", ["copy", "to", "--domain-type", "appDataContainer",
-                                        "--domain-identifier", bundle, "--source", str(source),
-                                        "--destination", destination], 35)
-                                    save(output / (slug + "-source.json"), {"archive_source_sha256": digest(source),
-                                        "destination": destination, "ordinary_intake": "Developer file URL, no product state injection"})
+                                    size, sha256 = (WIKI_SIZE, WIKI_SHA256) if page == "wiki-file" else (map_size, map_sha256)
+                                    if simulator or sending:
+                                        window.ctl(slug + "-stage", ["copy", "to", "--domain-type", "appDataContainer",
+                                            "--domain-identifier", bundle, "--source", str(source),
+                                            "--destination", destination], 35)
+                                    receipt = {"destination": destination,
+                                        "ordinary_intake": "Developer file URL, no product state injection"}
+                                    if simulator:
+                                        staged = window.container_file(bundle, destination)
+                                        receipt["staged_sha256"] = staged_fixture_hash(staged, size, sha256)
+                                        receipt["ordinary_intake"] = ("Files: Import a managed copy" if role == "ours"
+                                                                      else "Files: Opened Library")
+                                        if page == "map-file":
+                                            status["map_archive_verification"][role] = "staged_sha256_verified"
+                                    elif sending:
+                                        receipt["archive_source_sha256"] = digest(source)
+                                    else:
+                                        receipt["archive_source_sha256"] = window.stage_pinned_fixture(
+                                            slug + "-stage", bundle, source, destination, size, sha256)
+                                    save(output / (slug + "-source.json"), receipt)
                                 foreground()
                                 if simulator:
-                                    acknowledge(window, event_phase, nonce, bundle, deadline,
-                                                runner["runner_bundle_id"], payload_url=url)
+                                    acknowledge(window, event_phase, nonce, bundle, deadline, runner["runner_bundle_id"],
+                                        fixture_filename=Path(destination).name if source is not None else None,
+                                        payload_url=url if source is None else None)
                                 else:
                                     window.ctl(slug + "-open", ["process", "launch", "--payload-url", url, bundle], 8)
                                     foreground()
@@ -2198,7 +2569,7 @@ def run_instrumented(args, authorized_start):
                                             raise RuntimeError("Ordinary iPhone sender intake did not admit the frozen managed archive")
                                         active = [tab for tab in imported["tabs"] if tab["id"] == imported.get("activeTab")]
                                         if (len(active) != 1 or active[0].get("bookId") != nearby["archive_id"]
-                                                or imported.get("windows", {}).get("main", {}).get("activeSurface") != "reader"):
+                                                or imported.get("activeSurface") != "reader"):
                                             raise RuntimeError("Sender readable checkpoint is not the imported source UUID in the active reader")
                                         preservation(before, imported, old_container, new_container, app["bundle_id"], mutable_tabs)
                                         root = Path(new_container) / "Library/Application Support" / app["bundle_id"]
@@ -2326,7 +2697,7 @@ def run_instrumented(args, authorized_start):
                         if now >= finalizing_until:
                             raise RuntimeError(ui_failure + "; bounded result finalization expired")
                     else:
-                        phase_limit = 180 if nearby else 120 if os.environ.get("KIWIX_UI_TEST") else 45
+                        phase_limit = 180 if nearby else 120 if simulator or ui_test else 45
                         if now - last_phase > phase_limit:
                             raise TimeoutError(f"XCTest bootstrap/UI phase exceeded {phase_limit} seconds; release now")
                         if now - started > test_budget:
@@ -2364,6 +2735,8 @@ def run_instrumented(args, authorized_start):
                         required.add("ours/sender-join")
                 if window.child.returncode or not required.issubset(phases):
                     raise RuntimeError("Combined XCTest did not finish all requested actual UI phases")
+                if map_rendezvous and "ours/map-open" not in rendezvous_seen:
+                    raise RuntimeError("Reader did not resolve the pinned Hawaii archive route")
                 status["phases"] = sorted(phases)
             finally:
                 if receiver_control and sys.exc_info()[0] is not None:
@@ -2374,7 +2747,7 @@ def run_instrumented(args, authorized_start):
                 authorized.unlink(missing_ok=True)
         after = window.state("after", app["bundle_id"])
         wiki_after = [book for book in after["books"] if book.get("id") == WIKI_ID]
-        if wiki_workload and (len(wiki_after) != 1 or wiki_after[0].get("size") != 333429922
+        if wiki_workload and (len(wiki_after) != 1 or wiki_after[0].get("size") != WIKI_SIZE
                 or (wiki_fresh and wiki_after[0].get("managed") is not True)):
             raise RuntimeError("Real Wikipedia fixture missing or not managed after ordinary intake")
         if nearby:
@@ -2383,7 +2756,7 @@ def run_instrumented(args, authorized_start):
                 raise RuntimeError("Nearby did not admit exactly one managed archive of the expected identity and size")
             active = [tab for tab in after["tabs"] if tab["id"] == after.get("activeTab")]
             if not sending and (len(active) != 1 or active[0].get("bookId") != nearby["archive_id"]
-                    or after.get("windows", {}).get("main", {}).get("activeSurface") != "reader"):
+                    or after.get("activeSurface") != "reader"):
                 raise RuntimeError("Nearby readable UI is not the selected received archive")
             root = Path(new_container) / "Library/Application Support" / app["bundle_id"]
             relative = Path(received[0]["path"]).relative_to(root)
@@ -2408,7 +2781,8 @@ def run_instrumented(args, authorized_start):
             finally:
                 copied.unlink(missing_ok=True)
         preservation(before, after, old_container, new_container, app["bundle_id"], mutable_tabs,
-                     expected_sharing_name=sharing_name if sending else None)
+                     expected_sharing_name=sharing_name if sending else None, simulator_comparison=simulator,
+                     restored_hawaii_title=hawaii_coexists)
         status["preserved_before_books_settings_tabs"] = True
         if apple and not sending:
             publication = receiver_control.observation["publication"] if receiver_control else paired_peer.publication
@@ -2418,10 +2792,16 @@ def run_instrumented(args, authorized_start):
             status["iphone_received_job" if receiver_control else "mac_received_job"] = mac_received_job(
                 nearby_jobs(window, "after-mac-receive", app["bundle_id"]), jobs_before, nearby, authority, after)
         if map_source:
-            books = [book for book in after["books"] if book.get("id") == MAP_ID]
-            if (len(books) != 1 or books[0].get("size") != 150605015
+            books = [book for book in after["books"] if book.get("id") == map_id]
+            if (len(books) != 1 or books[0].get("size") != map_size
                     or (map_fresh and books[0].get("managed") is not True)):
                 raise RuntimeError("Real Hawaii archive is missing, ambiguous or not managed after fresh admission")
+            if not baseline:
+                active = [tab for tab in after["tabs"] if tab["id"] == after.get("activeTab")]
+                if (len(active) != 1 or active[0].get("bookId") != map_id
+                        or (map_tab and active[0]["id"] != map_tab["id"])
+                        or after.get("activeSurface") != "reader"):
+                    raise RuntimeError("Hawaii acceptance did not finish in the selected archive's reader tab")
         if baseline:
             native_after = window.native_state("baseline-after", baseline["bundle_id"])
             mutable_native = {tab["id"]: tab["book_id"] for tab in native_tabs.values() if tab}
@@ -2573,6 +2953,7 @@ def main():
         child.add_argument("--app-manifest", type=Path, required=True)
         child.add_argument("--runner-manifest", type=Path, required=True)
         child.add_argument("--map-source", type=Path)
+        child.add_argument("--map-sha256", help="Frozen Hawaii source SHA-256 from the prepared reader workload")
         child.add_argument("--mode", dest="test_mode", choices=["acceptance", "comparison", "nearby", "launch"], default="acceptance")
         child.add_argument("--baseline-manifest", type=Path)
         child.add_argument("--order", choices=["AB", "BA"], default="AB")
