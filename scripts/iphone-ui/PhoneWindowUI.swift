@@ -93,6 +93,16 @@ final class PhoneWindowUI: XCTestCase {
                       userInfo: [NSLocalizedDescriptionKey: message])
     }
 
+    private func requireNoWorkbenchError(at phase: String) throws {
+        _ = try budget()
+        // This is the Workbench shell's global banner action, not article
+        // content. A successful article load can coexist with a failed handoff.
+        let dismiss = app.buttons.matching(NSPredicate(format: "label == %@", "Dismiss error"))
+        if dismiss.allElementsBoundByAccessibilityElement.contains(where: usable) {
+            try reject("Workbench displayed an error at \(phase)")
+        }
+    }
+
     /// Select a retained reader tab only when its exact controls resolve.
     /// Only the Nearby sender may dismiss an unmatched drawer and try the
     /// Library card. Reader fixtures must leave the failed surface untouched.
@@ -472,8 +482,7 @@ final class PhoneWindowUI: XCTestCase {
                     "Import a managed copy", accepting: { $0.isHittable }).tap()
         } else {
             try openNativeLibrary()
-            try one(app.navigationBars["Opened"].buttons.matching(NSPredicate(format: "label == %@", "Open...")),
-                    "native Opened import", accepting: { $0.isHittable }).tap()
+            try one(nativeOpenedImportAction(), "native Opened import", accepting: { $0.isHittable }).tap()
         }
         let picker = app.otherElements["Browse View (Picker)"]
         if !picker.waitForExistence(timeout: min(2, try budget())) {
@@ -564,7 +573,11 @@ final class PhoneWindowUI: XCTestCase {
         let slug = phase.replacingOccurrences(of: "/", with: "-")
         let ack = documents.appendingPathComponent("checkpoint-\(nonce)-\(slug).json")
         try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
-        if checkpoint { try capture(name) }
+        let comparisonCheckpoint = checkpoint && environment["KIWIX_MODE"] == "comparison"
+        if checkpoint {
+            if comparisonCheckpoint && role == "ours" { try requireNoWorkbenchError(at: name) }
+            try capture(name)
+        }
         let kind = checkpoint ? "KIWIX_CHECKPOINT" : "KIWIX_REQUEST"
         logLine("\(kind) \(phase) \(nonce)")
         let localDeadline = Date().addingTimeInterval(min(name == "sender-ready" ? 240 : 90, try budget()))
@@ -636,6 +649,13 @@ final class PhoneWindowUI: XCTestCase {
                     }
                     guard app.state == .runningForeground else {
                         try reject("Application left foreground before checkpoint acknowledgement")
+                    }
+                    if comparisonCheckpoint {
+                        if role == "ours" {
+                            try requireNoWorkbenchError(at: "\(name) acknowledgement")
+                        }
+                        _ = try budget()
+                        logLine("KIWIX_CHECKPOINT_ACCEPTED \(phase) \(nonce)")
                     }
                     return
                 }
@@ -718,6 +738,10 @@ final class PhoneWindowUI: XCTestCase {
         app.tabBars.buttons.matching(NSPredicate(format: "label == %@", "Opened"))
     }
 
+    private func nativeOpenedImportAction() -> XCUIElementQuery {
+        app.navigationBars["Opened"].buttons.matching(NSPredicate(format: "label == %@", "Open..."))
+    }
+
     private func openNativeLibrary() throws {
         if !nativeLibraryOpenedTab().firstMatch.exists {
             try tap(button("Library"))
@@ -771,18 +795,41 @@ final class PhoneWindowUI: XCTestCase {
         }
     }
 
-    private func dismissNativeCategories() throws {
-        let library = nativeLibraryOpenedTab().firstMatch
+    private func dismissNativeCategories(openedArchive: String? = nil) throws {
+        let openedTabs = nativeLibraryOpenedTab()
+        let library = openedTabs.firstMatch
         guard library.exists else { return }
-        // A first-launch file import opens a new reader tab independently
-        // of the automatic Categories sheet. Dismiss that exact sheet, not
-        // a generic Done button or an unrelated presentation.
+        let categories = app.tabBars.buttons.matching(NSPredicate(format: "label == %@", "Categories"))
+        if let archive = openedArchive {
+            let opened = try one(openedTabs, "native Opened library tab", timeout: 8,
+                                 accepting: { $0.isHittable })
+            if opened.isSelected {
+                // Opened's toolbar belongs to the outer stack and can stay
+                // visible over a detail. The exact grid card must be hittable.
+                let cards = app.buttons.matching(identifier: archive)
+                let detailActions = app.buttons.matching(NSPredicate(format: "label == %@", "Open Main Page"))
+                let isOpenedRoot = {
+                    cards.count == 1 && cards.firstMatch.isHittable &&
+                    !detailActions.allElementsBoundByAccessibilityElement.contains(where: self.usable)
+                }
+                let tab = try one(categories, "native Categories from Opened grid", timeout: 8,
+                                  accepting: { $0.isHittable && !$0.isSelected && opened.isSelected && isOpenedRoot() })
+                _ = try budget()
+                guard isOpenedRoot(), tab.isHittable, opened.isSelected else {
+                    try reject("Native Opened grid changed before switching Library tabs")
+                }
+                tab.tap()
+            }
+        }
+        // LibraryTab's SheetContent provides Done on the Categories root.
         let done = app.navigationBars["Categories"].buttons.matching(NSPredicate(format: "label == %@", "Done"))
-        let button = try one(done, "native Categories Done", timeout: 8, accepting: { $0.isHittable })
+        let button = try one(done, "native Categories Done", timeout: 8, accepting: {
+            $0.isHittable && (openedArchive == nil || (categories.count == 1 && categories.firstMatch.isSelected))
+        })
         _ = try budget()
         button.tap()
         guard library.waitForNonExistence(timeout: min(8, try budget())) else {
-            try reject("Native import Categories sheet did not dismiss")
+            try reject("Native Library sheet did not dismiss")
         }
     }
 
@@ -798,9 +845,10 @@ final class PhoneWindowUI: XCTestCase {
             } else {
                 try dismissNativeCategories()
             }
-        } else if let title = environment["KIWIX_BASELINE_\(key)_TAB_TITLE"] {
-            try dismissNativeCategories()
-            try selectNativeTab(title)
+        } else if let tabTitle = environment["KIWIX_BASELINE_\(key)_TAB_TITLE"] {
+            let reused = simulator && environment["KIWIX_REUSED_SIMULATOR_BASELINE"] == "1"
+            try dismissNativeCategories(openedArchive: reused ? title : nil)
+            try selectNativeTab(tabTitle)
             // Pinned upstream supports zim:// UUID main-page URLs through its
             // ordinary onOpenURL path, loading the selected tab, not injected state.
             try rendezvous("\(name)-reset", checkpoint: false)
@@ -983,33 +1031,38 @@ final class PhoneWindowUI: XCTestCase {
     }
 
     private func comparison() throws {
-        guard let order = environment["KIWIX_ORDER"], ["AB", "BA"].contains(order) else {
-            try reject("Unknown paired comparison order")
+        guard let order = environment["KIWIX_ORDER"], ["AB", "BA"].contains(order),
+              let scope = environment["KIWIX_COMPARISON_SCOPE"], ["all", "wikipedia", "hawaii"].contains(scope) else {
+            try reject("Unknown paired comparison order or scope")
         }
         let roles = order == "AB" ? ["ours", "baseline"] : ["baseline", "ours"]
-        // Both Wiki-home checkpoints precede either product's search control.
-        for role in roles {
-            try activateProduct(role)
-            if role == "ours" {
-                try prepareOurWiki()
-                try requireWikiHome()
-            } else {
-                try prepareNativeFixture("wiki")
+        if scope != "hawaii" {
+            // Both Wiki-home checkpoints precede either product's search control.
+            for role in roles {
+                try activateProduct(role)
+                if role == "ours" {
+                    try prepareOurWiki()
+                    try requireWikiHome()
+                } else {
+                    try prepareNativeFixture("wiki")
+                }
+                _ = try budget()
+                guard app.alerts.count == 0 else { try reject("Unexpected alert at Wiki-home checkpoint") }
+                try rendezvous("wiki-home", checkpoint: true)
             }
-            _ = try budget()
-            guard app.alerts.count == 0 else { try reject("Unexpected alert at Wiki-home checkpoint") }
-            try rendezvous("wiki-home", checkpoint: true)
+            for role in roles {
+                try activateProduct(role)
+                try searchAnimal(role)
+                try rendezvous("animal-body", checkpoint: true)
+            }
         }
-        for role in roles {
-            try activateProduct(role)
-            try searchAnimal(role)
-            try rendezvous("animal-body", checkpoint: true)
-        }
-        for role in roles {
-            try activateProduct(role)
-            if role == "ours" { try prepareOurMap() } else { try prepareNativeFixture("map") }
-            try interactWithMap(role)
-            try rendezvous("map", checkpoint: true)
+        if scope != "wikipedia" {
+            for role in roles {
+                try activateProduct(role)
+                if role == "ours" { try prepareOurMap() } else { try prepareNativeFixture("map") }
+                try interactWithMap(role)
+                try rendezvous("map", checkpoint: true)
+            }
         }
         productRole = nil
         try capture("complete")

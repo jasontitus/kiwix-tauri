@@ -87,6 +87,27 @@ class SimulatorMetadataTests(unittest.TestCase):
                 result = window.ctl("before-app", ["info", "apps", "--bundle-id", "com.example.not-installed"])
             self.assertEqual(result, {"apps": []})
 
+    def test_simulator_baseline_reuse_requires_the_exact_complete_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = root / "Kiwix.app"
+            bundle.mkdir()
+            executable = bundle / "Kiwix"
+            executable.write_bytes(b"built executable")
+            resource = bundle / "Reader.js"
+            resource.write_bytes(b"pinned reader")
+            data = root / "Data" / "Application" / str(uuid.uuid4())
+            data.mkdir(parents=True)
+            installed = [{"bundleIdentifier": "example.upstream", "dataContainerPath": str(data),
+                          "url": bundle.as_uri()}]
+            artifact = {"bundle_id": "example.upstream",
+                        "artifact_sha256": window_module.tree_hash(window_module.tree(bundle))}
+            window = window_module.SimulatorWindow(root, "test-simulator", 600)
+            self.assertFalse(window.installed_artifact_matches([], artifact))
+            self.assertTrue(window.installed_artifact_matches(installed, artifact))
+            resource.write_bytes(b"other reader!")
+            self.assertFalse(window.installed_artifact_matches(installed, artifact))
+
 
 class NativeSizeContractTests(unittest.TestCase):
     def test_native_archive_metadata_is_whole_kib_not_exact_payload_bytes(self):
@@ -95,6 +116,20 @@ class NativeSizeContractTests(unittest.TestCase):
         self.assertFalse(window_module.native_size_matches(2048, 1536))
         self.assertFalse(window_module.native_size_matches(333430784, 333429922))
         self.assertFalse(window_module.native_size_matches(333429922, 333429922))
+
+    def test_upstream_admission_refuses_either_missing_archive_before_a_scoped_launch(self):
+        pins = ((window_module.WIKI_ID, window_module.WIKI_SIZE), window_module.PUBLIC_HAWAII[:2])
+        inventory = [{"id": uuid, "size": size // 1024 * 1024, "available": True}
+                     for uuid, size in pins]
+        map_id, map_size = window_module.PUBLIC_HAWAII[:2]
+        self.assertEqual(window_module.admitted_native_fixtures(inventory, map_id, map_size),
+                         {window_module.WIKI_ID, map_id})
+        for index, (archive_id, _) in enumerate(pins):
+            with self.subTest(missing_archive=archive_id):
+                unavailable = list(inventory)
+                unavailable[index] = dict(inventory[index], available=False)
+                with self.assertRaisesRegex(RuntimeError, "Native fixture .* unavailable"):
+                    window_module.admitted_native_fixtures(unavailable, map_id, map_size)
 
 
 class HawaiiFixtureTests(unittest.TestCase):
@@ -311,12 +346,12 @@ class HawaiiFixtureTests(unittest.TestCase):
                 self.assertEqual(wiki_tab["id"], "0")
                 self.assertEqual(state["activeTab"], "0")
                 self.assertEqual(state["activeSurface"], "reader")
-                window_module.require_hawaii_tab_capacity(state, int(wiki_tab is None) + 1)
+                window_module.require_reader_tab_capacity(state, int(wiki_tab is None) + 1)
                 with self.assertRaisesRegex(RuntimeError, "needs 2 free tab slot"):
-                    window_module.require_hawaii_tab_capacity(state, 2)
+                    window_module.require_reader_tab_capacity(state, 2)
                 tabs.append({"id": "last"})
                 with self.assertRaisesRegex(RuntimeError, "needs 1 free tab slot"):
-                    window_module.require_hawaii_tab_capacity(window.state("full", "test.app"), 1)
+                    window_module.require_reader_tab_capacity(window.state("full", "test.app"), 1)
                 # The old mirror is ignored even when the main window is empty.
                 value.update(tabs=tabs, activeTab="last", windows={"main": {"tabs": []}})
                 self.assertIsNone(window_module.fixture_tab(
@@ -326,7 +361,7 @@ class HawaiiFixtureTests(unittest.TestCase):
                 legacy = window.state("legacy", "test.app")
                 self.assertEqual(legacy["activeTab"], "last")
                 with self.assertRaisesRegex(RuntimeError, "needs 1 free tab slot"):
-                    window_module.require_hawaii_tab_capacity(legacy, 1)
+                    window_module.require_reader_tab_capacity(legacy, 1)
 
     def test_coexisting_editions_reuse_the_pinned_tab_at_full_capacity(self):
         public = window_module.PUBLIC_HAWAII[0]
@@ -425,29 +460,35 @@ class PreservationTests(unittest.TestCase):
                     window_module.preservation(self.state(before_tab), self.state(after_tab),
                                                "/old", "/new", "com.example.app")
 
-    def test_coexisting_hawaii_only_allows_the_active_reader_title_to_resolve(self):
+    def test_unrelated_hawaii_only_allows_the_active_available_reader_title_to_resolve(self):
         tab = {"id": "old", "bookId": window_module.PUBLIC_HAWAII[0],
                "title": "Hawaii — Offline Map", "path": "index%2Ehtml#map=7/20.4/-157.0",
                "scroll": 0.0, "back": [], "forward": []}
         resolved = {**tab, "title": "OpenStreetMap Offline"}
         args = ("/old", "/new", "com.example.app")
 
-        def before(value=tab, active="old", surface="reader"):
-            return {**self.state(value), "activeTab": active, "activeSurface": surface}
+        book = {"id": tab["bookId"], "size": window_module.PUBLIC_HAWAII[1], "available": True}
 
-        window_module.preservation(before(), self.state(resolved), *args, restored_hawaii_title=True)
-        for old, new, coexistence in (
-            (before(), self.state(resolved), False),
-            (before(active="another"), self.state(resolved), True),
-            (before(surface="library"), self.state(resolved), True),
-            (before(), self.state({**resolved, "path": "index%2Ehtml#map=1/2/3"}), True),
-            (before(), self.state({**resolved, "forward": [{"path": "other"}]}), True),
-            (before(), self.state({**resolved, "title": "Unexpected title"}), True),
-            (before({**tab, "bookId": "other"}), self.state({**resolved, "bookId": "other"}), True),
+        def snapshot(value=tab, *, active="old", surface="reader", archive=book):
+            return {**self.state(value), "activeTab": active, "activeSurface": surface, "books": [archive]}
+
+        window_module.preservation(snapshot(), snapshot(resolved), *args, allow_hawaii_title_hydration=True)
+        for old, new, allow in (
+            (snapshot(), snapshot(resolved), False),
+            (snapshot(active="another"), snapshot(resolved), True),
+            (snapshot(surface="library"), snapshot(resolved), True),
+            (snapshot(archive={**book, "size": 1}), snapshot(resolved, archive={**book, "size": 1}), True),
+            (snapshot(archive={**book, "available": False}), snapshot(resolved), True),
+            (snapshot(), snapshot(resolved, archive={**book, "available": False}), True),
+            (snapshot(), snapshot({**resolved, "path": "index%2Ehtml#map=1/2/3"}), True),
+            (snapshot({**tab, "path": "notes"}), snapshot({**resolved, "path": "notes"}), True),
+            (snapshot(), snapshot({**resolved, "forward": [{"path": "other"}]}), True),
+            (snapshot(), snapshot({**resolved, "title": "Unexpected title"}), True),
+            (snapshot({**tab, "bookId": "other"}), snapshot({**resolved, "bookId": "other"}), True),
         ):
-            with self.subTest(old=old, new=new, coexistence=coexistence), \
+            with self.subTest(old=old, new=new, allow=allow), \
                     self.assertRaisesRegex(RuntimeError, "Unrelated preexisting reader tab changed"):
-                window_module.preservation(old, new, *args, restored_hawaii_title=coexistence)
+                window_module.preservation(old, new, *args, allow_hawaii_title_hydration=allow)
 
     def test_missing_default_empty_pin_list_is_schema_normalization(self):
         tab = {"id": "tab-1", "bookId": "book-1", "path": "A", "title": "A", "scroll": 0.0}
@@ -478,6 +519,37 @@ class PreservationTests(unittest.TestCase):
             with self.subTest(settings=new["settings"], simulator=simulator):
                 with self.assertRaisesRegex(RuntimeError, "Settings or bookmarks changed"):
                     window_module.preservation(old, new, *args, simulator_comparison=simulator)
+
+
+class ComparisonAdmissionTests(unittest.TestCase):
+    def test_observations_without_runner_acceptance_are_diagnostic_only(self):
+        for simulator, status in ((True, "ui_state_observed"), (False, "complete_observed_coalition")):
+            with self.subTest(simulator=simulator):
+                observed = {f"{role}/{page}": {"status": status}
+                            for role in ("baseline", "ours") for page in ("wiki-home", "animal-body")}
+                accepted = set()
+                nonce = "3" * 32
+
+                def accept(phase, receipt=nonce):
+                    window_module.accept_comparison_checkpoint(
+                        f"KIWIX_CHECKPOINT_ACCEPTED {phase} {receipt}", nonce, observed, accepted)
+
+                accept("baseline/wiki-home")
+                accept("ours/wiki-home")
+                accept("baseline/animal-body")
+                for phase, receipt in (("ours/animal-body", "4" * 32), ("ours/map", nonce),
+                                       ("baseline/wiki-home", nonce)):
+                    with self.assertRaisesRegex(RuntimeError, "runner checkpoint acceptance"):
+                        accept(phase, receipt)
+                pages = ("wiki-home", "animal-body")
+                result = window_module.comparison_results(pages, simulator, "BA", accepted, observed)
+                self.assertEqual(result["wiki-home"]["status"], "pending_visual_admission")
+                self.assertEqual(result["animal-body"]["status"], "unavailable")
+                diagnostic = result["animal-body"]["ui_checkpoints" if simulator else "measurements"]
+                self.assertEqual(diagnostic["ours"], observed["ours/animal-body"])
+                accept("ours/animal-body")
+                result = window_module.comparison_results(pages, simulator, "BA", accepted, observed)
+                self.assertEqual(result["animal-body"]["status"], "pending_visual_admission")
 
 
 class FilteredSamplerOwnershipTests(unittest.TestCase):

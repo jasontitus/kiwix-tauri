@@ -458,9 +458,30 @@ It waits for the upstream native search field to become active. If its empty
 search screen offers **Animal** under **Recent Search**, it selects that entry
 and verifies the query and results; otherwise it types **Animal**.
 Recent-search and keyboard observation timings are recorded separately.
-Both paths open the actual **Animal** result before opening Hawaii and
-exercising Home, zoom and pan. Inspect the saved screenshots for real article
-content, rendered geography and gesture changes before accepting the comparison.
+Both paths open the actual **Animal** result. The Hawaii scenario exercises
+Home, zoom and pan. Inspect the saved screenshots for real article content,
+rendered geography and gesture changes before accepting a comparison.
+
+For the physical comparison, prepare separate receipts with
+`--comparison-scope wikipedia` and `--comparison-scope hawaii`, each with
+its own `--cache` directory. Use the same app and upstream revisions, maps,
+Wikipedia source, and `--order`. Run each receipt in its own bounded device
+window; scope cannot be changed when resuming a receipt. Wikipedia covers
+both apps' home and Animal checkpoints, and Hawaii covers both apps' map
+checkpoints. Each checkpoint still settles for 30 seconds and captures three
+samples. Each receipt reports only its selected workload. Do not combine
+measurements across windows into a single session or call them independent
+replications of the same page. `--comparison-scope all` (the default) runs
+both scenarios in one window, which can time out with physical XCTest.
+On the owned simulator, consecutive comparisons reuse a byte-identical
+installed upstream build to avoid invalidating its archive bookmarks with an
+unnecessary reinstall. The runner foregrounds it without forcing a restart.
+Before selecting a retained tab, it can dismiss the carried-over Categories
+root or a visible Opened grid with the exact archive card. It does not
+dismiss Library details. The physical installation path is unchanged.
+Each page requires a runner acknowledgement after the screenshots and
+observations. A visible Workbench error disqualifies that checkpoint; raw
+observations remain diagnostic and are not eligible for visual admission.
 
 Private evidence is under `.native/iphone-tool/runs/`. `result.json`
 distinguishes completion from failure and unconfirmed cleanup. Screenshots,
@@ -532,10 +553,12 @@ python3 scripts/test_iphone_window_transport.py
 Run the real paired fixture workflow without contacting a phone:
 
 ```sh
-npm run iphone -- --platform simulator --mode comparison --revision 3cbd58bc450b28b27d4bdd781e03ea78873943ee
+npm run iphone -- --platform simulator --mode comparison --revision c7b8cbc3f49fd5cf504813ad2a5d0dae706843be
 ```
 
-The current simulator scenario is bound to that committed reader revision.
+Simulator comparison accepts this exact committed reader revision. Use the
+same app revision for its physical comparison; validation of this build
+does not cover a different phone build.
 Configure an explicitly owned, already booted simulator as above; the tool
 never chooses, resets or erases another simulator. Preparation can be split
 with `--prepare-only`, followed by `--prepared` using the simulator receipt

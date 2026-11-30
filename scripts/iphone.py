@@ -24,6 +24,7 @@ TOOL_FILES = [SCRIPTS / name for name in ("iphone.py", "iphone-build.py", "iphon
 TOOL_FILES += [SCRIPTS / "iphone-ui" / name for name in ("PhoneWindowUI.swift", "project.yml")]
 NEARBY_DIRECTIONS = ("android-to-iphone", "iphone-to-android", "mac-to-iphone", "iphone-to-mac", "iphone-to-iphone")
 APPLE_DIRECTIONS = ("mac-to-iphone", "iphone-to-mac", "iphone-to-iphone")
+COMPARISON_SCOPES = ("all", "wikipedia", "hawaii")
 IPHONE_UDID = re.compile(r"(?:[A-Fa-f0-9]{40}|[A-Fa-f0-9]{8}-[A-Fa-f0-9]{16})")
 TIMING = None
 
@@ -129,6 +130,9 @@ def validate_prepared(path, device, expected_sha256=None):
         raise ValueError("iPhone tools changed after preparation; run --prepare-only again.")
     if prepared.get("mode") not in ("acceptance", "comparison", "nearby", "launch") or prepared.get("order") not in ("AB", "BA"):
         raise ValueError("Prepared receipt has an invalid mode or order; prepare again.")
+    if ((prepared["mode"] == "comparison" and prepared.get("comparison_scope") not in COMPARISON_SCOPES)
+            or (prepared["mode"] != "comparison" and "comparison_scope" in prepared)):
+        raise ValueError("Prepared receipt has an invalid comparison scope; prepare again.")
     artifacts = ("app", "runner", "baseline") if prepared["mode"] == "comparison" else ("app", "runner")
     for key in artifacts:
         receipt = prepared[key]
@@ -200,6 +204,7 @@ def workload_arguments(prepared):
     if prepared["mode"] == "comparison":
         arguments += ["--baseline-manifest", prepared["baseline"]["path"],
                       "--wiki-source", prepared["wiki_source"]["path"]]
+        arguments += ["--comparison-scope", prepared["comparison_scope"]]
     return arguments
 
 
@@ -286,6 +291,8 @@ def main_impl():
     parser.add_argument("--cache", type=Path, help="Artifact cache (default .native/iphone-tool, or its simulator subdirectory)")
     parser.add_argument("--mode", choices=("acceptance", "comparison", "nearby", "launch"), help="Workload (default from local config, otherwise acceptance)")
     parser.add_argument("--order", choices=("AB", "BA"), help="Comparison order: A is ours, B is upstream")
+    parser.add_argument("--comparison-scope", choices=COMPARISON_SCOPES,
+                        help="Comparison workload: all (default), Wikipedia home and Animal, or Hawaii map")
     parser.add_argument("--nearby-direction", choices=NEARBY_DIRECTIONS,
                         help="Nearby direction; Apple directions require explicit nearby.topology=apple-lan")
     mode = parser.add_mutually_exclusive_group()
@@ -303,8 +310,15 @@ def main_impl():
         parser.error("--window-minutes must be between 2 and 30")
     window_deadline = entered + args.window_minutes * 60 if args.start_device_window else None
     config = load(args.config.expanduser().resolve())
-    recorded = load(args.prepared.expanduser().resolve()) if args.prepared else None
-    platform = args.platform or (recorded.get("platform") if recorded else config.get("platform", "device"))
+    prepared_path = args.prepared.expanduser().resolve() if args.prepared else None
+    recorded = None
+    if prepared_path is not None:
+        selected_bytes = prepared_path.read_bytes()
+        prepared_sha256 = hashlib.sha256(selected_bytes).hexdigest()
+        recorded = json.loads(selected_bytes)
+        if not isinstance(recorded, dict):
+            raise ValueError("Prepared receipt must be a JSON object.")
+    platform = args.platform or (recorded.get("platform") if recorded is not None else config.get("platform", "device"))
     if platform not in ("device", "simulator"):
         parser.error("Select an explicit device or simulator platform; prepare old receipts again")
     if args.start_device_window and platform != "device":
@@ -317,9 +331,13 @@ def main_impl():
     if args.cache is None and platform == "simulator":
         cache /= "simulator"
     cache.mkdir(parents=True, exist_ok=True)
-    if args.prepared:
-        selected = args.prepared.expanduser().resolve()
-        validate_prepared(selected, device, sha256(selected))
+    if prepared_path is not None:
+        prepared = validate_prepared(prepared_path, device, prepared_sha256)
+        for key in ("platform", "mode", "order", "comparison_scope"):
+            if getattr(args, key) is not None and getattr(args, key) != prepared.get(key):
+                parser.error(f"--prepared selects its recorded {key}; prepare again to change it")
+        if args.nearby_direction is not None and args.nearby_direction != prepared.get("nearby", {}).get("direction", "android-to-iphone"):
+            parser.error("--prepared selects its recorded Nearby direction; prepare again to change it")
     # Admit every transitive timing source before importing it on a frozen run.
     timing_path = SCRIPTS / "testing_timing.py"
     content = timing_path.read_bytes()
@@ -334,14 +352,7 @@ def main_impl():
     # Cargo already isolates target triples; reuse host dependencies instead of
     # cloning a second multi-gigabyte target cache for simulator preparation.
     build_cache = cache.parent / "build" if platform == "simulator" and args.cache is None else cache / "build"
-    if args.prepared:
-        prepared_path = args.prepared.expanduser().resolve()
-        for key in ("platform", "mode", "order"):
-            if getattr(args, key) is not None and getattr(args, key) != recorded.get(key):
-                parser.error(f"--prepared selects its recorded {key}; prepare again to change it")
-        if args.nearby_direction is not None and args.nearby_direction != recorded.get("nearby", {}).get("direction", "android-to-iphone"):
-            parser.error("--prepared selects its recorded Nearby direction; prepare again to change it")
-    else:
+    if prepared_path is None:
         workload = args.mode or config.get("mode", "acceptance")
         required = () if platform == "simulator" else ("signing_source", "signing_identity")
         if workload != "launch":
@@ -352,6 +363,8 @@ def main_impl():
         order = args.order or config.get("order", "AB")
         if workload not in ("acceptance", "comparison", "nearby", "launch") or order not in ("AB", "BA"):
             parser.error("Config mode must be acceptance/comparison/nearby/launch and order must be AB/BA")
+        if args.comparison_scope is not None and workload != "comparison":
+            parser.error("--comparison-scope requires --mode comparison")
         nearby = dict(config.get("nearby", {})) if workload == "nearby" else None
         receiver_config = receiver_cache = None
         if nearby is not None:
@@ -412,6 +425,8 @@ def main_impl():
         products["runner"] = runner
         prepared = {"schema": 3, "platform": platform, "device": device, "mode": workload, "order": order,
                     "tool_sha256": {str(p.relative_to(REPO)): sha256(p) for p in TOOL_FILES}}
+        if workload == "comparison":
+            prepared["comparison_scope"] = args.comparison_scope or "all"
         if workload == "nearby":
             apple = nearby["direction"] in APPLE_DIRECTIONS
             if apple:
@@ -454,9 +469,10 @@ def main_impl():
             manifest = Path(result["manifest_path"]).resolve()
             prepared[key] = {"path": str(manifest), "sha256": sha256(manifest)}
         prepared_path = cache / "prepared.json"
-        prepared_path.write_text(json.dumps(prepared, indent=2) + "\n")
-    prepared_sha256 = sha256(prepared_path)
-    prepared = validate_prepared(prepared_path, device, prepared_sha256)
+        prepared_bytes = (json.dumps(prepared, indent=2) + "\n").encode()
+        prepared_path.write_bytes(prepared_bytes)
+        prepared_sha256 = hashlib.sha256(prepared_bytes).hexdigest()
+        prepared = validate_prepared(prepared_path, device, prepared_sha256)
     pair = prepared["mode"] == "nearby" and prepared["nearby"].get("direction") == "iphone-to-iphone"
     if pair and args.window_minutes > 10:
         parser.error("An iPhone pair shares one maximum ten-minute owner window")

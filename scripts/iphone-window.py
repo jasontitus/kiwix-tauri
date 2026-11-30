@@ -42,6 +42,11 @@ MAP_SHA256 = "d2fe53fc134651433c2b174ff8a683aeacf9529eea45111d4e599b0b9f95b18d"
 PUBLIC_HAWAII = ("27a9d36f-d4b8-5f64-8261-e65ced7138cf", 148771331,
                  "b07b8943b8759add48d8364e8469a2ec9e66450e994921d0d818cfc3854daff3")
 UPSTREAM_COMMIT = "09a5ff1c9c3ffeda258ad593bbe16da612cfb149"
+COMPARISON_PAGES = {
+    "all": ("wiki-home", "animal-body", "map"),
+    "wikipedia": ("wiki-home", "animal-body"),
+    "hawaii": ("map",),
+}
 STATE = "Library/Application Support/{bundle}/state.json"
 CLEANING_UP = False
 TIMING = None
@@ -370,7 +375,7 @@ def validate(args):
     if map_workload is not None and map_workload[3] != args.map_sha256:
         raise RuntimeError("Hawaii StreetZIM differs from the prepared reader workload")
     if args.platform == "simulator" and (
-            args.test_mode != "comparison" or app["source_commit"] != "3cbd58bc450b28b27d4bdd781e03ea78873943ee"):
+            args.test_mode != "comparison" or app["source_commit"] != "c7b8cbc3f49fd5cf504813ad2a5d0dae706843be"):
         raise RuntimeError("Simulator requires the pinned actual paired comparison build")
     baseline = None
     wiki_source = None
@@ -546,10 +551,10 @@ def require_hawaii_smoke_target(books):
     require_single_hawaii_edition(open_targets, installed_maps[0])
 
 
-def require_hawaii_tab_capacity(state, new_tabs):
+def require_reader_tab_capacity(state, new_tabs):
     # Main-window tab limit in src/App.tsx. Search reuses the Wikipedia tab.
     if new_tabs and len(state["tabs"]) + new_tabs > 200:
-        raise RuntimeError(f"Hawaii reader workflow needs {new_tabs} free tab slot(s)")
+        raise RuntimeError(f"Reader workload needs {new_tabs} free tab slot(s)")
 
 
 def time_before(deadline):
@@ -629,6 +634,21 @@ def native_size_matches(metadata_bytes, actual_bytes):
     # libkiwix 14.2.1 Book::update stores getArchiveFileSize (whole KiB) << 10.
     # This validates that metadata contract, not an exact payload-byte readback.
     return metadata_bytes == (actual_bytes // 1024) * 1024
+
+
+def admitted_native_fixtures(books, map_id, map_size):
+    require_single_hawaii_edition(books, map_id)
+    sizes = {WIKI_ID: WIKI_SIZE, map_id: map_size}
+    admitted = set()
+    for book in books:
+        book_id = book["id"]
+        if book_id not in sizes:
+            raise RuntimeError("Isolated comparison app contains unrelated opened archives; refuse to alter their grants")
+        if (book_id in admitted or book["available"] is not True
+                or not native_size_matches(book["size"], sizes[book_id])):
+            raise RuntimeError("Native fixture is ambiguous, unavailable or has unexpected size")
+        admitted.add(book_id)
+    return admitted
 
 
 def read_native_database(database, preferences):
@@ -1546,6 +1566,16 @@ class SimulatorWindow(Window):
         if not stat.S_ISREG(info.st_mode) or info.st_size != size or not os.access(path, os.R_OK):
             raise RuntimeError("Pinned Hawaii backing file is not a readable owned file of the pinned size")
 
+    def installed_artifact_matches(self, installed, artifact):
+        if not installed:
+            return False
+        container_path(installed, artifact["bundle_id"])
+        bundle = Path(unquote(urlparse(installed[0]["url"]).path))
+        self.remaining()
+        matched = tree_hash(tree(bundle)) == artifact["artifact_sha256"]
+        self.remaining()
+        return matched
+
     def ctl(self, label, args, timeout=15, cleanup=False, *, deadline=None):
         self.stage = label
         args = list(args)
@@ -1673,6 +1703,33 @@ def simulator_checkpoint(window, phase, nonce, bundle, log, deadline, runner_bun
     return result
 
 
+def accept_comparison_checkpoint(line, nonce, observations, accepted):
+    fields = line.removeprefix("KIWIX_CHECKPOINT_ACCEPTED ").split()
+    if (len(fields) != 2 or fields[1] != nonce
+            or fields[0] not in observations or fields[0] in accepted):
+        raise RuntimeError("Stale, duplicate or unmeasured runner checkpoint acceptance")
+    accepted.add(fields[0])
+
+
+def comparison_results(pages, simulator, order, accepted, observations):
+    results = {}
+    for page in pages:
+        observed = {role: observations.get(f"{role}/{page}") for role in ("ours", "baseline")}
+        expected = "ui_state_observed" if simulator else "complete_observed_coalition"
+        complete = all(value and value["status"] == expected and f"{role}/{page}" in accepted
+                       for role, value in observed.items())
+        result = {"status": "pending_visual_admission" if complete else "unavailable",
+                  "winner": None, "order": order}
+        if simulator:
+            result.update(ui_checkpoints=observed, physical_memory="not-applicable", physical_memory_tested=False,
+                          reason="Simulator UI/state validation only; physical-memory-not-tested")
+        else:
+            result.update(measurements=observed, independent_sessions=1,
+                          reason="Content screenshots require admission; no automatic winner, PSS or deduplicated-RAM claim")
+        results[page] = result
+    return results
+
+
 def container_path(apps, bundle):
     if len(apps) != 1 or apps[0].get("bundleIdentifier") != bundle:
         raise RuntimeError("Application container identity is ambiguous")
@@ -1709,7 +1766,7 @@ def hawaii_tab_route(state, map_id, *, allow_archive_link):
     if tab is None:
         if not allow_archive_link:
             raise RuntimeError("Retained Hawaii tab is no longer selectable")
-        require_hawaii_tab_capacity(state, 1)
+        require_reader_tab_capacity(state, 1)
     return tab
 
 
@@ -1720,7 +1777,7 @@ def map_at_main_page(path):
 
 
 def preservation(before, after, old_container, new_container, bundle, mutable_fixture_tabs=None,
-                 expected_sharing_name=None, *, simulator_comparison=False, restored_hawaii_title=False):
+                 expected_sharing_name=None, *, simulator_comparison=False, allow_hawaii_title_hydration=False):
     # Mirror profile_paths.rs State's filesystem inventory only. Article paths,
     # provider references, installation identity and unrelated settings stay exact.
     roots = [container + "/Library/Application Support/" + bundle
@@ -1803,12 +1860,16 @@ def preservation(before, after, old_container, new_container, bundle, mutable_fi
             if current is None:
                 raise RuntimeError("Unrelated preexisting reader tab changed")
             expected = tab_state(tab)
-            # On restoration the reader may resolve StreetZIM's page title
-            # before the workflow switches to Wikipedia. The old tab's
-            # identity, camera fragment, history and policy must still match.
-            if (restored_hawaii_title and tab["id"] == before.get("activeTab")
+            # Launch can resolve the active StreetZIM main-page title even
+            # when this window only exercises Wikipedia. Compare every other
+            # tab field, including camera, history and policy, unchanged.
+            book_id = tab.get("bookId")
+            hawaii_size = {MAP_ID: MAP_SIZE, PUBLIC_HAWAII[0]: PUBLIC_HAWAII[1]}.get(book_id)
+            if (allow_hawaii_title_hydration and tab["id"] == before.get("activeTab")
                     and before.get("activeSurface") == "reader"
-                    and tab.get("bookId") in (MAP_ID, PUBLIC_HAWAII[0])
+                    and hawaii_size is not None
+                    and old.get(book_id, {}).get("size") == hawaii_size
+                    and old[book_id].get("available") is True and new[book_id].get("available") is True
                     and tab.get("path") and map_at_main_page(tab["path"])
                     and tab.get("title") == "Hawaii — Offline Map"
                     and current.get("title") == "OpenStreetMap Offline"):
@@ -1958,10 +2019,14 @@ def run_instrumented(args, authorized_start):
     with TIMING.span("host_prepare", "validate-window"):
         app, runner, pmd, map_workload, baseline, wiki_source = validate(args)
     map_source, map_id, map_size, map_sha256 = map_workload or (None, MAP_ID, MAP_SIZE, MAP_SHA256)
+    comparison_scope = (args.comparison_scope or "all") if baseline else None
+    comparison_pages = COMPARISON_PAGES[comparison_scope] if baseline else ()
+    if baseline and "map" not in comparison_pages:
+        map_source = None
     nearby = args.nearby_json if args.test_mode == "nearby" else None
     launch_only = args.test_mode == "launch"
     ui_test = os.environ.get("KIWIX_UI_TEST")
-    wiki_workload = not nearby and not launch_only
+    wiki_workload = not nearby and not launch_only and (not baseline or "wiki-home" in comparison_pages)
     receiver_control = getattr(args, "_iphone_receiver", None)
     iphone_pair = bool(nearby and nearby.get("direction") == "iphone-to-iphone")
     apple = bool(nearby and nearby.get("direction") in ("mac-to-iphone", "iphone-to-mac", "iphone-to-iphone"))
@@ -1988,8 +2053,9 @@ def run_instrumented(args, authorized_start):
               "app_manifest_sha256": digest(args.app_manifest), "runner_manifest_sha256": digest(args.runner_manifest),
               "test_mode": args.test_mode, "order": args.order if baseline else None,
               "completed_steps": [], "memory_checkpoints": {},
-              "requested_workload": {"wiki_uuid": WIKI_ID, "map_uuid": map_id,
-                  "map_source_size": map_size, "map_source_sha256": map_sha256},
+              "requested_workload": {**({"wiki_uuid": WIKI_ID} if wiki_workload else {}),
+                  **({"map_uuid": map_id, "map_source_size": map_size,
+                      "map_source_sha256": map_sha256} if map_source else {})},
               "retained_owned_data": "Installed runner, fixture tabs, any admitted map and any unique staging source remain; no archive deletion/reset.",
               "limitations": ["XCTest timings are instrumented end-to-end observation upper bounds, not calibrated cold-launch/search latency.",
                   "DVT raw process physFootprint is not Android PSS; no full WebKit cohort or unique physical-memory sum is claimed.",
@@ -1998,6 +2064,9 @@ def run_instrumented(args, authorized_start):
                    "Fresh Hawaii intake in our app uses a developer file URL and Save a copy in Kiwix, not Read originals/File Provider authority."),
                   "Map screenshots and actual archive semantics require human inspection of real rendered geography and gesture changes.",
                   "No official shipping comparison; archives/tabs left intact, histories and recent searches may grow through normal reading."]}
+    if baseline:
+        status["comparison_scope"] = comparison_scope
+        accepted_checkpoints = set()
     if receiver_control:
         status.update(receiver_control.binding)
         status["receiver_role"] = "native-iphone-receiver"
@@ -2038,6 +2107,7 @@ def run_instrumented(args, authorized_start):
                       validation_scope="actual-paired-simulator-ui; physical-memory-not-tested",
                       ui_checkpoints={})
         status["limitations"].append("Simulator UI/state evidence is not physical iPhone memory, sampler-transport or performance proof.")
+    comparison_observations = status["ui_checkpoints" if simulator else "memory_checkpoints"]
     current_installed = False
     paired_peer = None
     jobs_before = None
@@ -2105,7 +2175,7 @@ def run_instrumented(args, authorized_start):
         if launch_only and ui_test == "testContentSmoke":
             require_hawaii_smoke_target(before["books"])
         map_tab = None
-        hawaii_coexists = map_rendezvous = False
+        hawaii_coexists = has_map_tab = map_rendezvous = False
         map_books = [book for book in before["books"] if book.get("id") == map_id]
         if map_source and (len(map_books) > 1 or (map_books and map_books[0].get("size") != map_size)):
             raise RuntimeError("Existing Hawaii archive inventory is ambiguous or has unexpected size")
@@ -2114,12 +2184,10 @@ def run_instrumented(args, authorized_start):
             raise RuntimeError("An orphan Hawaii tab exists without its archive; refuse to repurpose it")
         if map_source:
             hawaii_coexists = other_hawaii_edition(before["books"], map_id)
-            if not wiki_workload:
-                require_single_hawaii_edition(before["books"], map_id)
-            else:
-                has_map_tab = any(tab.get("bookId") == map_id for tab in before["tabs"])
-                require_hawaii_tab_capacity(before, int(wiki_tab is None) + int(not has_map_tab))
-                map_rendezvous = hawaii_coexists or has_map_tab
+            has_map_tab = any(tab.get("bookId") == map_id for tab in before["tabs"])
+            map_rendezvous = hawaii_coexists or has_map_tab
+        require_reader_tab_capacity(before, int(wiki_workload and wiki_tab is None)
+                                    + int(map_source is not None and not has_map_tab))
         if not map_fresh:
             map_name = None
         reused = [wiki_tab] if wiki_tab else []
@@ -2134,6 +2202,9 @@ def run_instrumented(args, authorized_start):
         native_old_container = None
         native_tabs = {}
         native_fresh = {}
+        native_fixtures = [(WIKI_ID, WIKI_SIZE, "wiki")] if wiki_workload else []
+        if map_source:
+            native_fixtures.append((map_id, map_size, "map"))
         if baseline:
             status["baseline_manifest_sha256"] = digest(args.baseline_manifest)
             status["baseline_source_commit"] = baseline["source_commit"]
@@ -2144,18 +2215,15 @@ def run_instrumented(args, authorized_start):
             if native_apps:
                 native_old_container = container_path(native_apps, baseline["bundle_id"])
                 native_before = window.native_state("baseline-before", baseline["bundle_id"])
-                require_single_hawaii_edition(native_before["books"], map_id)
-                if any(book["id"] not in {WIKI_ID, map_id} for book in native_before["books"]):
-                    raise RuntimeError("Isolated comparison app contains unrelated opened archives; refuse to alter their grants")
             else:
                 if native_apps != []:
                     raise RuntimeError("Unexpected native app inventory")
             inventory = native_before or {"books": [], "tabs": []}
-            for key, expected_size in ((WIKI_ID, WIKI_SIZE), (map_id, map_size)):
-                books = [book for book in inventory["books"] if book["id"] == key]
-                if len(books) > 1 or (books and (not native_size_matches(books[0]["size"], expected_size) or not books[0]["available"])):
-                    raise RuntimeError("Native fixture is ambiguous, unavailable or has unexpected size")
-                native_fresh[key] = not books
+            # Upstream revalidates all opened archives at launch and can
+            # remove missing tabs, even for a workload omitted by this scope.
+            admitted = admitted_native_fixtures(inventory["books"], map_id, map_size)
+            for key, _, _ in native_fixtures:
+                native_fresh[key] = key not in admitted
                 native_tabs[key] = fixture_tab(inventory, key)
                 if native_fresh[key] and native_tabs[key]:
                     raise RuntimeError("Native orphan fixture tab would be repurposed by admission")
@@ -2164,7 +2232,7 @@ def run_instrumented(args, authorized_start):
             if needs_opened and inventory.get("preferences", {}).get("openZIMsShowBy") == '{"onlyMissing":{}}':
                 raise RuntimeError("Upstream Opened hides available archives. Use Show All or Show Only Available "
                                    "in the isolated comparison app; no fixture was imported and settings were not changed.")
-            if simulator:
+            if simulator and map_source:
                 status["map_archive_verification"] = {
                     role: "pending_staged_sha256" if fresh else "existing_uuid_and_size_only"
                     for role, fresh in (("ours", map_fresh), ("baseline", native_fresh[map_id]))}
@@ -2180,10 +2248,18 @@ def run_instrumented(args, authorized_start):
         native_container = None
         native_executable = None
         if baseline:
-            window.ctl("install-baseline", ["install", "app", baseline["app_path"]], 75)
+            # An otherwise redundant simctl install can move the data
+            # container and invalidate upstream's existing file bookmarks.
+            native_reused = simulator and window.installed_artifact_matches(native_apps, baseline)
+            if not native_reused:
+                window.ctl("install-baseline", ["install", "app", baseline["app_path"]], 75)
             native_installed = window.ctl("baseline-installed-app", ["info", "apps", "--bundle-id",
                 baseline["bundle_id"], "--include-container-paths"], 10).get("apps", [])
             native_container = container_path(native_installed, baseline["bundle_id"])
+            if native_reused and native_installed != native_apps:
+                raise RuntimeError("Matching simulator baseline changed during admission")
+            if simulator:
+                status["baseline_simulator_install"] = "reused-exact-artifact" if native_reused else "installed"
             native_info = plistlib.loads((Path(baseline["app_path"]) / "Info.plist").read_bytes())
             native_executable = unquote(urlparse(native_installed[0]["url"]).path).rstrip("/") + "/" + native_info["CFBundleExecutable"]
             status["baseline_container_transition"] = {"before": native_old_container, "after": native_container}
@@ -2291,18 +2367,23 @@ def run_instrumented(args, authorized_start):
             status["nearby_binding"] = json.loads(binding)
         if baseline:
             variables.update(KIWIX_MODE="comparison", KIWIX_ORDER=args.order,
-                KIWIX_BASELINE_ID=baseline["bundle_id"], KIWIX_CHECKPOINT_NONCE=nonce)
-            wiki_book = wiki_books[0] if wiki_books else None
-            selected = next((tab for tab in before["tabs"] if wiki_tab and tab["id"] == wiki_tab["id"]), None)
-            variables["KIWIX_OURS_WIKI_AT_HOME"] = "1" if selected is None or unquote(selected.get("path", "")) in ("", wiki_book["mainPath"]) else "0"
-            if wiki_fresh:
-                requests["ours/wiki-file"] = (app["bundle_id"], wiki_source, "Documents/" + wiki_name,
-                    Path(data_container + "/Documents/" + wiki_name).as_uri())
-            for book_id, key, name in ((WIKI_ID, "WIKI", "wiki"), (map_id, "MAP", "map")):
-                variables["KIWIX_BASELINE_" + key + "_IMPORT"] = "1" if native_fresh[book_id] else "0"
+                KIWIX_COMPARISON_SCOPE=comparison_scope, KIWIX_BASELINE_ID=baseline["bundle_id"],
+                KIWIX_CHECKPOINT_NONCE=nonce)
+            if native_reused:
+                variables["KIWIX_REUSED_SIMULATOR_BASELINE"] = "1"
+            if wiki_workload:
+                wiki_book = wiki_books[0] if wiki_books else None
+                selected = next((tab for tab in before["tabs"] if wiki_tab and tab["id"] == wiki_tab["id"]), None)
+                variables["KIWIX_OURS_WIKI_AT_HOME"] = "1" if selected is None or unquote(selected.get("path", "")) in ("", wiki_book["mainPath"]) else "0"
+                if wiki_fresh:
+                    requests["ours/wiki-file"] = (app["bundle_id"], wiki_source, "Documents/" + wiki_name,
+                        Path(data_container + "/Documents/" + wiki_name).as_uri())
+            for book_id, _, name in native_fixtures:
+                key = "KIWIX_BASELINE_" + name.upper()
+                variables[key + "_IMPORT"] = "1" if native_fresh[book_id] else "0"
                 tab = native_tabs[book_id]
                 if tab:
-                    variables["KIWIX_BASELINE_" + key + "_TAB_TITLE"] = tab["title"]
+                    variables[key + "_TAB_TITLE"] = tab["title"]
                 if native_fresh[book_id]:
                     filename = "kiwix-window-" + nonce + "-" + name + ".zim"
                     source = wiki_source if book_id == WIKI_ID else map_source
@@ -2657,7 +2738,7 @@ def run_instrumented(args, authorized_start):
                                                 runner["runner_bundle_id"], nearby_binding=binding, failure=paired_failure)
                                     last_phase = time.monotonic()
                                     continue
-                                if page not in ("wiki-home", "animal-body", "map"):
+                                if page not in comparison_pages:
                                     raise RuntimeError("Unexpected memory checkpoint")
                                 executable = installed_executable if role == "ours" else native_executable
                                 competing = [native_executable if role == "ours" else installed_executable]
@@ -2669,6 +2750,9 @@ def run_instrumented(args, authorized_start):
                                     status["memory_checkpoints"][event_phase] = measured_checkpoint(
                                         window, event_phase, nonce, subject["bundle_id"], executable, competing, pmd,
                                         log, deadline, runner["runner_bundle_id"], semantic_check)
+                            last_phase = time.monotonic()
+                        if baseline and ui_failure is None and line.startswith("KIWIX_CHECKPOINT_ACCEPTED "):
+                            accept_comparison_checkpoint(line, nonce, comparison_observations, accepted_checkpoints)
                             last_phase = time.monotonic()
                         if line.startswith("KIWIX_WINDOW "):
                             phase = line.split("KIWIX_WINDOW ", 1)[1].split()[0]
@@ -2717,13 +2801,18 @@ def run_instrumented(args, authorized_start):
                         {"started", "nearby-found", "nearby-catalog", "nearby-completed", "nearby-readable"})
                 elif baseline:
                     required = {"started", "complete"}
-                    for role in ("ours", "baseline"):
-                        required |= {role + "/" + step for step in (
-                            "wiki-home", "animal-results", "animal-body", "map-home", "map-zoom", "map-pan", "map")}
+                    steps = set(comparison_pages)
+                    if wiki_workload:
+                        steps.add("animal-results")
+                    if map_source:
+                        steps.update(("map-home", "map-zoom", "map-pan"))
+                    required.update(f"{role}/{step}" for role in ("ours", "baseline") for step in steps)
                     if map_fresh:
                         required.add("ours/map-intake")
                     if wiki_fresh:
                         required.add("ours/wiki-intake")
+                    if not {f"{role}/{page}" for role in ("ours", "baseline") for page in comparison_pages} <= accepted_checkpoints:
+                        raise RuntimeError("Runner did not accept all requested comparison checkpoints")
                 else:
                     required = {"started", "library", "wiki-open", "animal-results", "wiki-body",
                                 "reading-pan-restored", "complete"}
@@ -2785,7 +2874,7 @@ def run_instrumented(args, authorized_start):
                 copied.unlink(missing_ok=True)
         preservation(before, after, old_container, new_container, app["bundle_id"], mutable_tabs,
                      expected_sharing_name=sharing_name if sending else None, simulator_comparison=simulator,
-                     restored_hawaii_title=hawaii_coexists)
+                     allow_hawaii_title_hydration=hawaii_coexists or comparison_scope == "wikipedia")
         status["preserved_before_books_settings_tabs"] = True
         if apple and not sending:
             publication = receiver_control.observation["publication"] if receiver_control else paired_peer.publication
@@ -2897,23 +2986,9 @@ def run_instrumented(args, authorized_start):
             status["commands"] = window.commands
             status["completed_steps"] = window.completed_steps
             if baseline:
-                status["comparisons"] = {}
-                for page in ("wiki-home", "animal-body", "map"):
-                    measured = {role: status["memory_checkpoints"].get(role + "/" + page)
-                                for role in ("ours", "baseline")}
-                    complete = all(value and value["status"] == "complete_observed_coalition" for value in measured.values())
-                    status["comparisons"][page] = {"status": "pending_visual_admission" if complete else "unavailable",
-                        "measurements": measured, "winner": None, "order": args.order, "independent_sessions": 1,
-                        "reason": "Content screenshots require admission; no automatic winner, PSS or deduplicated-RAM claim"}
-                if simulator:
-                    for page in ("wiki-home", "animal-body", "map"):
-                        observed = {role: status["ui_checkpoints"].get(role + "/" + page)
-                                    for role in ("ours", "baseline")}
-                        status["comparisons"][page] = {
-                            "status": "pending_visual_admission" if all(observed.values()) else "unavailable",
-                            "ui_checkpoints": observed, "physical_memory": "not-applicable",
-                            "physical_memory_tested": False, "winner": None, "order": args.order,
-                            "reason": "Simulator UI/state validation only; physical-memory-not-tested"}
+                status["accepted_checkpoints"] = sorted(accepted_checkpoints)
+                status["comparisons"] = comparison_results(comparison_pages, simulator, args.order,
+                                                           accepted_checkpoints, comparison_observations)
             status["phone_released"] = status["cleanup_complete"] and status["remote_runner_stopped"]
             if receiver_control:
                 status["cleanup_complete"] = status["cleanup_complete"] and status["receiver_work_retired"]
@@ -2960,6 +3035,7 @@ def main():
         child.add_argument("--mode", dest="test_mode", choices=["acceptance", "comparison", "nearby", "launch"], default="acceptance")
         child.add_argument("--baseline-manifest", type=Path)
         child.add_argument("--order", choices=["AB", "BA"], default="AB")
+        child.add_argument("--comparison-scope", choices=COMPARISON_PAGES)
         child.add_argument("--wiki-source", type=Path)
         child.add_argument("--nearby-json", type=json.loads, help="Frozen source identity and bytes for actual Nearby acceptance")
         child.add_argument("--pmd", type=Path, help="Explicit already-installed PMD 9.36.x executable; otherwise honor PATH")
@@ -2970,6 +3046,8 @@ def main():
             child.add_argument("--start-device-window", action="store_true",
                 help="Only after the owner grants one hands-off window of the authorized length")
     args = parser.parse_args()
+    if getattr(args, "comparison_scope", None) is not None and args.test_mode != "comparison":
+        parser.error("--comparison-scope requires --mode comparison")
     if args.mode == "prepare-only" and args.platform == "device" and (
             args.signing_source is None or args.signing_identity is None):
         parser.error("Device preparation requires --signing-source and --signing-identity")

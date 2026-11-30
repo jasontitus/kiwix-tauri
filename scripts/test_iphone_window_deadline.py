@@ -127,6 +127,7 @@ class PreparedAuthorizationTests(unittest.TestCase):
             manifest = {"path": str(artifact), "sha256": sha256(artifact)}
             source = {"path": str(fixture), "sha256": sha256(fixture)}
             receipt = {"schema": 3, "platform": "device", "device": "test-device", "mode": "comparison", "order": "AB",
+                       "comparison_scope": "wikipedia",
                        "tool_sha256": {str(path.relative_to(REPO)): sha256(path) for path in TOOL_FILES},
                        "app": manifest, "baseline": manifest, "runner": manifest,
                        "wiki_source": source, "map_source": source}
@@ -134,15 +135,44 @@ class PreparedAuthorizationTests(unittest.TestCase):
             path.write_text(json.dumps(receipt))
             original = path.read_bytes()
             authorized = sha256(path)
-            self.assertEqual(validate_prepared(path, "test-device", authorized)["order"], "AB")
-            receipt["order"] = "BA"
+            for field, replacement in (("order", "BA"), ("comparison_scope", "hawaii")):
+                with self.subTest(field=field):
+                    self.assertEqual(validate_prepared(path, "test-device", authorized)[field], receipt[field])
+                    path.write_text(json.dumps(receipt | {field: replacement}))
+                    self.assertEqual(validate_prepared(path, "test-device", sha256(path))[field], replacement,
+                                     "The replacement is valid on its own, not merely corrupt JSON")
+                    with self.assertRaisesRegex(ValueError, "changed after selection"):
+                        validate_prepared(path, "test-device", authorized)
+                    path.write_bytes(original)
+
+            # Replace the selected, already validated path before the launcher
+            # can start the device window. Both receipts are independently valid.
+            config = root / "config.json"
+            config.write_text("{}")
+            validations = 0
+
+            def validate_then_replace(*args):
+                nonlocal validations
+                value = validate_prepared(*args)
+                validations += 1
+                if validations == 1:
+                    path.write_text(json.dumps(receipt | {"comparison_scope": "hawaii"}))
+                return value
+
+            command = ["iphone.py", "--config", str(config), "--cache", str(root), "--device", "test-device",
+                       "--prepared", str(path), "--comparison-scope", "wikipedia", "--start-device-window"]
+            with patch.object(sys, "argv", command), patch.object(iphone, "TIMING", None), \
+                    patch.object(iphone, "validate_prepared", side_effect=validate_then_replace), \
+                    patch.object(iphone, "run_json"), patch.object(iphone, "run_window") as launch:
+                with self.assertRaisesRegex(ValueError, "changed after selection"):
+                    iphone.main()
+                launch.assert_not_called()
+
+            del receipt["comparison_scope"]
             path.write_text(json.dumps(receipt))
-            self.assertEqual(validate_prepared(path, "test-device", sha256(path))["order"], "BA",
-                             "The replacement is valid on its own, not merely corrupt JSON")
-            with self.assertRaisesRegex(ValueError, "changed after selection"):
-                validate_prepared(path, "test-device", authorized)
-            path.write_bytes(original)
-            self.assertEqual(validate_prepared(path, "test-device", authorized)["order"], "AB")
+            with self.assertRaisesRegex(ValueError, "invalid comparison scope"):
+                validate_prepared(path, "test-device", sha256(path))
+            receipt["comparison_scope"] = "wikipedia"
             receipt["platform"] = "simulator"
             path.write_text(json.dumps(receipt))
             with self.assertRaisesRegex(ValueError, "artifact platform"):
