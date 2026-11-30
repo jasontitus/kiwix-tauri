@@ -454,10 +454,13 @@ Owned staging sources, normally admitted fixtures and test-created reader
 tabs remain intact; no reset/deletion is performed.
 
 The paired scenario captures both Wikipedia home checkpoints before searching.
-It waits for the upstream search field to receive focus, then checks the
-**Animal** search result and article before opening Hawaii and exercising
-Home, zoom and pan. Inspect the saved screenshots for real article content,
-rendered geography and gesture changes before accepting the comparison.
+It waits for the upstream native search field to become active. If its empty
+search screen offers **Animal** under **Recent Search**, it selects that entry
+and verifies the query and results; otherwise it types **Animal**.
+Recent-search and keyboard observation timings are recorded separately.
+Both paths open the actual **Animal** result before opening Hawaii and
+exercising Home, zoom and pan. Inspect the saved screenshots for real article
+content, rendered geography and gesture changes before accepting the comparison.
 
 Private evidence is under `.native/iphone-tool/runs/`. `result.json`
 distinguishes completion from failure and unconfirmed cleanup. Screenshots,

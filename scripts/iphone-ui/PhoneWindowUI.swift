@@ -678,9 +678,32 @@ final class PhoneWindowUI: XCTestCase {
         // native rows, not the suspended reader's remote accessibility tree.
         let row = app.collectionViews.buttons.matching(NSPredicate(format:
             "label == %@ OR identifier == %@", title, title))
-        let tab = try one(row, "native tab row \(title)", accepting: { $0.isHittable })
+        logLine("KIWIX_STAGE \(scoped("native tab row \(title)"))")
+        // Save the sheet before querying it: XCTest can fail a test in the
+        // accessibility call itself, without reaching reject().
         _ = try budget()
-        tab.tap()
+        let sheetImage = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        sheetImage.name = "\(scoped("native-tab-sheet"))-screen"
+        sheetImage.lifetime = .deleteOnSuccess
+        add(sheetImage)
+        let stop = ProcessInfo.processInfo.systemUptime + min(30, try budget())
+        var selected: XCUIElement?
+        while ProcessInfo.processInfo.systemUptime < stop {
+            _ = try budget()
+            // Do not enumerate accessibility-bound elements inside an
+            // XCTWaiter callback. The sheet can be visible while WebKit is
+            // replacing the previously selected tab's remote AX elements.
+            let matches = row.allElementsBoundByAccessibilityElement
+            if matches.count == 1, usable(matches[0]), matches[0].isHittable {
+                selected = matches[0]
+                break
+            }
+            let delay = min(0.25, stop - ProcessInfo.processInfo.systemUptime, try budget())
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        }
+        guard let selected else { try reject("Expected exactly one hittable native tab row \(title)") }
+        _ = try budget()
+        selected.tap()
         // Switching tabs can dismiss the presenting BrowserTab's sheet.
         // Selecting the already-current tab leaves it open; only then use Done.
         if !switcher.waitForNonExistence(timeout: min(3, try budget())) {
@@ -840,9 +863,31 @@ final class PhoneWindowUI: XCTestCase {
             let keyboard = app.keyboards.firstMatch
             field = try one(app.searchFields.matching(namedSearch), "active native offline Search field",
                             timeout: 8, accepting: { $0.isHittable && ($0.hasFocus || keyboard.exists) })
-            try timed("baseline_query_input_to_result_observation_seconds") {
-                try typeAnimal(field)
-                _ = try animalResult(after: field)
+            let recentHeader = app.staticTexts.matching(NSPredicate(format: "label ==[c] %@", "Recent Search"))
+            let fieldValue = field.value as? String ?? ""
+            // Use the native recent-search action only from the empty search sidebar.
+            // It updates the same query without XCTest's keyboard event and idle wait.
+            let recent = (fieldValue.isEmpty || fieldValue == "Search") && recentHeader.firstMatch.exists
+                ? app.buttons.matching(NSPredicate(format: "label == %@", "Animal"))
+                    .allElementsBoundByAccessibilityElement.filter { $0.isHittable && usable($0) }
+                : []
+            guard recent.count <= 1 else { try reject("Ambiguous recent Animal search") }
+            if let entry = recent.first {
+                try timed("baseline_recent_search_tap_to_result_observation_seconds") {
+                    logLine("KIWIX_STAGE \(scoped("tap recent Animal search"))")
+                    try tap(entry)
+                    _ = try one(app.searchFields.matching(namedSearch), "Animal query with recent searches dismissed",
+                                timeout: 8, accepting: {
+                        $0.value as? String == "Animal" && !recentHeader.firstMatch.exists
+                    })
+                    _ = try animalResult(after: field)
+                }
+            } else {
+                try timed("baseline_query_input_to_result_observation_seconds") {
+                    logLine("KIWIX_STAGE \(scoped("type Animal in native search"))")
+                    try typeAnimal(field)
+                    _ = try animalResult(after: field)
+                }
             }
         }
         try capture("animal-results")
