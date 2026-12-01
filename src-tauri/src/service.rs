@@ -34,6 +34,7 @@ mod nearby_service;
 mod edition_service;
 #[path = "private_sync_service.rs"]
 mod private_sync_service;
+mod seed_preparation;
 
 #[cfg(mobile)]
 #[path = "mobile_service.rs"]
@@ -290,6 +291,8 @@ pub struct Service {
     shared_library: tokio::sync::OnceCell<crate::shared_library::SharedLibraryClient>,
     private_sync: tokio::sync::OnceCell<Arc<private_sync_service::PrivateSyncManager>>,
     localswarm_admission: Mutex<LocalSwarmAdmission>,
+    seed_preparations: Mutex<HashMap<String, seed_preparation::Preparation>>,
+    accepted_seed_preparations: Mutex<HashMap<Uuid, (String, tokio_util::sync::CancellationToken)>>,
     localswarm_sources: tokio::sync::Mutex<()>,
     pub(super) hotspot_use: tokio::sync::Mutex<()>,
     #[cfg(test)]
@@ -962,6 +965,8 @@ impl Service {
                 retirements: 0,
                 generation: 0,
             }),
+            seed_preparations: Mutex::new(HashMap::new()),
+            accepted_seed_preparations: Mutex::new(HashMap::new()),
             #[cfg(test)]
             localswarm_initialization_gate: Mutex::new(None),
             localswarm_sources: tokio::sync::Mutex::new(()),
@@ -1154,6 +1159,7 @@ impl Service {
     }
     #[cfg(mobile)]
     pub(crate) fn nearby_root_reload(self: &Arc<Self>) {
+        self.cancel_seed_preparation("main", None);
         let owners = self.nearby_cancel_window("main");
         let service = self.clone();
         tauri::async_runtime::spawn(async move {
@@ -1281,6 +1287,7 @@ impl Service {
             } else {
                 authority.accepting = false;
                 self.closed_windows.lock().map_err(|_| "Window state unavailable")?.insert("main".into());
+                self.cancel_seed_preparation("main", None);
                 self.retire_searches(Some("main"));
                 self.searches.lock().map_err(|_| "Search ownership unavailable")?.remove("main");
                 if let Some(manager) = self.sensors.lock().map_err(|_| "Sensor manager unavailable")?.get("main") {
@@ -1646,6 +1653,7 @@ impl Service {
             admission.generation += 1;
             admission.cancel.cancel();
         }
+        for (_, pending) in self.seed_preparations.lock().unwrap_or_else(|e| e.into_inner()).drain() { pending.cancel(); }
         if let Some(manager) = self.localswarm.get() { manager.interrupt(); }
         if let Some(client) = self.shared_library.get() { client.invalidate(); }
     }
@@ -1660,6 +1668,10 @@ impl Service {
         Ok(())
     }
     async fn localswarm_status(&self) -> Result<Value, String> {
+        // Capture before discovery: a Stop racing this snapshot must reject
+        // the resulting selection, not give a stale record the new generation.
+        let generation = self.localswarm_admission.lock()
+            .map_err(|_| "LocalSwarm admission unavailable")?.generation;
         let mut status = match self.localswarm.get() {
             Some(manager) => manager.status().await?,
             None => json!({"discovery":false,"peers":[],"seeds":[],"error":null}),
@@ -1672,6 +1684,7 @@ impl Service {
         if nearby.get("discovery").and_then(Value::as_bool) == Some(true) {
             status["discovery"] = json!(true);
         }
+        status["admissionGeneration"] = json!(generation);
         status["nearby"] = nearby;
         Ok(status)
     }
@@ -1684,7 +1697,7 @@ impl Service {
         if args.get("discoveryId").is_some() {
             let id = text(args, "discoveryId")?;
             let manager = self.localswarm.get().ok_or("The selected LocalSwarm peer is no longer discovered; start discovery and choose it again")?;
-            manager.peer_target(id, text(args, "swarmId")?, port, direct).await
+            manager.peer_target(id, text(args, "swarmId")?, port, direct, args.get("explicitOpenChoice") == Some(&Value::Bool(true))).await
         } else {
             Ok(ConnectionTarget::manual(host.to_string(), port).with_direct(direct))
         }
@@ -3265,6 +3278,15 @@ impl Service {
         }
         // Ownership-only cancellation must never queue behind a privacy writer
         // that is itself waiting for the cancelled search's read lease.
+        if matches!(command, "localswarm_cancel_seed_preparation" | "localswarm_stop_accepted_seed_preparation") {
+            let label = args.get("__windowLabel").and_then(Value::as_str).unwrap_or("main");
+            let id = seed_preparation::preparation_id(&args)?;
+            return if command == "localswarm_cancel_seed_preparation" {
+                Ok(Value::String(self.cancel_seed_preparation(label, Some(id)).into()))
+            } else {
+                Ok(Value::Bool(self.stop_accepted_seed_preparation(label, id)))
+            };
+        }
         if matches!(command, "search_session" | "search_owner" | "search_release" | "cancel_search") {
             let label = args.get("__windowLabel").and_then(Value::as_str).unwrap_or("main");
             return self.search_control(label, command, &args);
@@ -3297,6 +3319,7 @@ impl Service {
                 closed.insert(label.into());
             }
             self.cancel_pdf_jobs(Some(label));
+            self.cancel_seed_preparation(label, None);
             self.retire_searches(Some(label));
             self.searches.lock().map_err(|_| "Search ownership unavailable")?.remove(label);
             #[cfg(desktop)]
@@ -3323,6 +3346,24 @@ impl Service {
         ) {
             self.ensure_window_active(label)?;
         }
+        if command == "save_settings" {
+            // Refuse an invalid save before retiring any live share.
+            self.ensure_running()?;
+            self.validate_settings_patch(&args)?;
+        }
+        let retire_localswarm = command == "localswarm_stop" ||
+            (command == "save_settings" && args.get("settings").is_some_and(|settings| {
+                settings.get("privateMode") == Some(&Value::Bool(true))
+                    || settings.get("readOnly") == Some(&Value::Bool(true))
+            }));
+        // A mobile download/resume can own transfer_gate while waiting for
+        // a peer. Signal its admission token before waiting for any gate,
+        // including a queued updater or settings writer. Keep admission closed
+        // through the serialized cleanup and privacy transaction below.
+        if retire_localswarm { self.retire_localswarm(); }
+        let _localswarm_retirement = if command == "save_settings" || command == "localswarm_stop" {
+            Some(LocalSwarmRetirement { service: self.as_ref(), retired: retire_localswarm })
+        } else { None };
         // Update installation admission is not taken here. The updater
         // downloads under only the privacy read lease (see
         // `update::install`), then drops it before acquiring the install
@@ -3366,13 +3407,6 @@ impl Service {
         // waits own no writable resource: deactivation retires their requests, so
         // they must not block a writer (or cancellation queued behind that writer).
         // Never nest read guards behind Tokio's fair RwLock.
-        // Retire cancellable LocalSwarm setup before waiting for its accepted
-        // operation's read lease. The writer below joins all resulting work.
-        if command == "save_settings" {
-            // Refuse an invalid save before retiring anything below.
-            self.ensure_running()?;
-            self.validate_settings_patch(&args)?;
-        }
         let presentation_save = command == "save_settings"
             && args.get("settings").and_then(Value::as_object)
                 .is_some_and(presentation_settings_only);
@@ -3384,11 +3418,6 @@ impl Service {
         } else {
             None
         };
-        let retire_localswarm = command == "localswarm_stop" ||
-            (command == "save_settings" && args.get("settings").is_some_and(|settings| {
-                settings.get("privateMode") == Some(&Value::Bool(true))
-                    || settings.get("readOnly") == Some(&Value::Bool(true))
-            }));
         let (retire_private_work, retire_searches) = if command == "save_settings" {
             let previous = self.store.settings()?;
             if let Some(settings) = args.get("settings") {
@@ -3401,7 +3430,6 @@ impl Service {
                 (policy, policy || snippets)
             } else { (false, false) }
         } else { (false, false) };
-        if retire_localswarm { self.retire_localswarm(); }
         #[cfg(target_os = "ios")]
         if retire_localswarm {
             if let Err(error) = self.mobile_call("localTransferState", json!({"active": false})).await {
@@ -3416,9 +3444,6 @@ impl Service {
         if retire_private_work { self.retire_private_sync(); }
         if retire_private_work { self.integrity.retire().await; }
         if retire_private_work { self.cancel_pdf_jobs(None); }
-        let _localswarm_retirement = if command == "save_settings" || command == "localswarm_stop" {
-            Some(LocalSwarmRetirement { service: self.as_ref(), retired: retire_localswarm })
-        } else { None };
         if retire_localswarm { self.nearby_retire().await?; }
         let _mode_writer = if matches!(command, "localswarm_stop" | "kokoro_delete")
             || (command == "save_settings" && !presentation_save)
@@ -4192,7 +4217,9 @@ impl Service {
         self.cancel_imports();
         #[cfg(desktop)]
         self.agent_connector_stop();
-        self.retire_private_sync();
+        // Cancel admitted share-code attempts before joining Nearby or the
+        // mobile transfer gate that a foreground attempt may still hold.
+        self.retire_localswarm();
         self.editions.retire_authorizations();
         if let Err(error) = self.nearby_retire().await { errors.push(error); }
         #[cfg(desktop)]
@@ -4227,7 +4254,6 @@ impl Service {
         let _mobile_serial = self.mobile.serial.lock().await;
         #[cfg(mobile)]
         let _mobile_transfer = self.mobile.transfer_gate.lock().await;
-        self.retire_localswarm();
         let _mode_guard = self.privacy_gate.write().await;
         self.kokoro.drain_download().await;
         if let Err(error) = self.integrity.cancel_and_wait(true).await {
@@ -4398,6 +4424,7 @@ fn mutation_command(command: &str) -> bool {
             | "localswarm_inspect"
             | "localswarm_download"
             | "localswarm_seed"
+            | "localswarm_begin_seed_preparation" | "localswarm_acknowledge_seed_preparation"
             | "localswarm_stop_seed"
             | "localswarm_stop"
             | "torrent_seeding"

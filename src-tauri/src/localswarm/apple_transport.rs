@@ -50,6 +50,9 @@ unsafe extern "C" {
     safe fn kiwix_swarm_connect(instance: BonjourInstance, peer_to_peer: bool, isolated_transport: bool, required_index: u32) -> u64;
     safe fn kiwix_swarm_interface_index(id: u64) -> u32;
     safe fn kiwix_swarm_local_address(id: u64) -> AddressValue;
+    safe fn kiwix_swarm_remote_endpoint(id: u64, ip: &mut AddressValue, port: &mut u16, scope: &mut u32) -> bool;
+    safe fn kiwix_swarm_share_code_exporter(id: u64, output: &mut [u8; 32]) -> bool;
+    safe fn kiwix_swarm_remote_auth_reason(id: u64) -> u8;
     safe fn kiwix_swarm_interface_has_address(index: u32, address: AddressValue) -> bool;
     fn kiwix_swarm_start(id: u64, callback: &Completion);
     safe fn kiwix_swarm_read(id: u64, maximum: usize, request: u64, callback: extern "C" fn(u64, i32, Option<&dispatch2::DispatchData>));
@@ -243,7 +246,11 @@ impl Connection {
                     return Ok((connection, if peer_to_peer { "peer-to-peer" } else { "infrastructure" }));
                 }
                 Err(error) => {
+                    let auth_error = if owns_transport { None } else {
+                        connection.remote_auth_reason().and_then(super::network::auth_reason_message)
+                    };
                     connection.shutdown().await;
+                    if let Some(message) = auth_error { return Err(message.into()); }
                     last_error = error;
                 }
             }
@@ -257,6 +264,35 @@ impl Connection {
     }
     pub(super) fn local_address(&self) -> Result<IpAddr, String> {
         kiwix_swarm_local_address(self.0.id.get()).ip().ok_or_else(|| "Native QUIC has no live effective local address".into())
+    }
+    pub(super) fn remote_endpoint(&self) -> Result<std::net::SocketAddr, String> {
+        let mut ip = AddressValue { length: 0, bytes: [0; 16] };
+        let (mut port, mut scope) = (0, 0);
+        if !kiwix_swarm_remote_endpoint(self.0.id.get(), &mut ip, &mut port, &mut scope) {
+            return Err("LocalSwarm verified remote endpoint unavailable".into());
+        }
+        match ip.ip() {
+            Some(IpAddr::V6(ip)) => Ok(std::net::SocketAddrV6::new(ip, port, 0, scope).into()),
+            Some(ip) => Ok(std::net::SocketAddr::new(ip, port)),
+            None => Err("Invalid LocalSwarm remote endpoint".into()),
+        }
+    }
+    pub(super) fn share_code_exporter(&self) -> Result<[u8; 32], String> {
+        let mut bytes = [0; 32];
+        kiwix_swarm_share_code_exporter(self.0.id.get(), &mut bytes)
+            .then_some(bytes).ok_or_else(|| "LocalSwarm TLS exporter unavailable".into())
+    }
+    /// Native retains only the allowlisted reason number, never a peer string.
+    pub(super) fn remote_auth_reason(&self) -> Option<&'static [u8]> {
+        match kiwix_swarm_remote_auth_reason(self.0.id.get()) {
+            1 => Some(b"wrong-pin"),
+            2 => Some(b"pin-required"),
+            3 => Some(b"not-pin-protected"),
+            4 => Some(b"auth-throttled"),
+            5 => Some(b"busy"),
+            6 => Some(b"code-retired"),
+            _ => None,
+        }
     }
     /// Bounded description of the live Network.framework path, for the job
     /// receipt. The native side reports the interface name plus its local
@@ -395,6 +431,8 @@ mod tests {
     #[test]
     fn missing_handles_return_initialized_empty_values() {
         let route = kiwix_swarm_route(0);
+        assert!(!kiwix_swarm_share_code_exporter(0, &mut [0; 32]));
+        assert_eq!(kiwix_swarm_remote_auth_reason(0), 0);
         assert_eq!(route.length, 0);
         assert_eq!(route.bytes, [0; 255]);
         let address = kiwix_swarm_local_address(0);

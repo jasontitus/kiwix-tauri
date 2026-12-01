@@ -2064,6 +2064,9 @@ pub fn parse_range(header: &str, size: u64) -> Result<(u64, u64), String> {
 }
 
 #[cfg(any(desktop, test))]
+mod preview_seeds;
+
+#[cfg(any(desktop, test))]
 #[derive(rust_embed::RustEmbed)]
 #[folder = "../dist/"]
 struct Frontend;
@@ -2071,7 +2074,7 @@ struct Frontend;
 #[cfg(any(desktop, test))]
 #[derive(Clone)]
 struct PreviewState {
-    service: Arc<crate::service::Service>,
+    seeds: Arc<preview_seeds::PreviewSeeds>,
     token: String,
     host: String,
     origin: String,
@@ -2092,8 +2095,9 @@ pub async fn start_preview(
     let origin = format!("http://{host}");
     let token = Uuid::new_v4().simple().to_string();
     service.allow_shell_origin(origin.clone())?;
+    let seeds = preview_seeds::PreviewSeeds::new(service);
     let state = PreviewState {
-        service,
+        seeds: seeds.clone(),
         token: token.clone(),
         host,
         origin: origin.clone(),
@@ -2103,8 +2107,11 @@ pub async fn start_preview(
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024))
         .with_state(state);
     tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, router).await {
-            eprintln!("Preview server: {e}");
+        tokio::select! {
+            result = async { axum::serve(listener, router).await } => {
+                if let Err(e) = result { eprintln!("Preview server: {e}"); }
+            }
+            _ = seeds.watch() => {},
         }
     });
     Ok(format!("{origin}/#token={token}"))
@@ -2174,13 +2181,8 @@ async fn preview_request(
                 }
             }
         }
-        return match state
-            .service
-            .clone()
-            .dispatch(command, args)
-            .await
-        {
-            Ok(result) => axum::Json(json!({"result":result})).into_response(),
+        return match state.seeds.dispatch(command, args).await {
+            Ok(result) => ([("Cache-Control", "no-store")], axum::Json(json!({"result":result}))).into_response(),
             Err(message) => (
                 StatusCode::BAD_REQUEST,
                 axum::Json(json!({"error":crate::user_error::plain(&message)})),

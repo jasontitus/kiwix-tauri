@@ -63,6 +63,7 @@ import IntegrityPanel, { IntegrityBadge, useIntegritySnapshot } from "./Integrit
 import KokoroDownloadPrompt from "./KokoroDownloadPrompt";
 import { SwipeRow } from "./SwipeRow";
 import SelectedStorageActions from "./SelectedStorageActions";
+import ShareBookDialog from "./ShareBookDialog";
 import {
   ArchiveTags,
   BookCover,
@@ -155,6 +156,8 @@ export default function Library({
   const removalPending = useRef(false);
   const removalCancel = useRef<HTMLButtonElement>(null);
   const [sharing, setSharing] = useState<DownloadJob | null>(null);
+  const [nearbyInstallation, setNearbyInstallation] = useState<string | null>(null);
+  const nearbyBook = nearbyInstallation ? books.find((book) => book.installationId === nearbyInstallation && book.available) : undefined;
   const [shareBusy, setShareBusy] = useState(false);
   const [shareError, setShareError] = useState("");
   const [shareCopied, setShareCopied] = useState(false);
@@ -171,10 +174,17 @@ export default function Library({
   useEffect(() => {
     shareRequest.current++;
     setSharing(null);
+    setNearbyInstallation(null);
     setShareError("");
     setShareCopied(false);
     setShareBusy(false);
   }, [settings.privateMode, settings.readOnly]);
+  useEffect(() => {
+    if (nearbyInstallation && !nearbyBook) {
+      setNearbyInstallation(null);
+      setDetail(null);
+    }
+  }, [nearbyInstallation, nearbyBook]);
   useEffect(() => {
     if (removal) removalCancel.current?.focus({ preventScroll: true });
   }, [removal]);
@@ -584,22 +594,6 @@ export default function Library({
     } finally {
       removalPending.current = false;
       if (alive.current) setRemovalBusy(false);
-    }
-  }
-  async function shareNearby(book: Book) {
-    const privacy = capturePrivacyContext();
-    if (!privacy || privacy.privateMode || privacy.readOnly || shareBusy) return;
-    const request = ++shareRequest.current;
-    setShareBusy(true);
-    try {
-      await api("localswarm_seed", { bookId: book.id, privacyGeneration: privacy.generation });
-      if (!alive.current || request !== shareRequest.current || !isPrivacyContextCurrent(privacy)) return;
-      setDetail(null);
-      onNearby();
-    } catch (value) {
-      if (alive.current && request === shareRequest.current && isPrivacyContextCurrent(privacy)) onError(value);
-    } finally {
-      if (alive.current && request === shareRequest.current) setShareBusy(false);
     }
   }
   async function shareBook(book: Book) {
@@ -1627,7 +1621,9 @@ export default function Library({
             </section>
         </Modal>
       )}
-      {detail && !removal && (
+      {nearbyBook && !settings.privateMode && !settings.readOnly &&
+        <ShareBookDialog key={nearbyBook.installationId} book={nearbyBook} onCancel={() => setNearbyInstallation(null)} onShared={() => { setNearbyInstallation(null); setDetail(null); onRefresh(); onNearby(); }} />}
+      {detail && !removal && !nearbyBook && (
         <Modal title={detail.title} onClose={() => { if (!removalPending.current) setDetail(null); }}>
           {removalError && <ErrorNotice message={removalError} />}
           {removalBusy && <Loading label={t("In progress")} />}
@@ -1642,7 +1638,7 @@ export default function Library({
               </button>
             )}
             <button disabled={removalBusy || shareBusy || settings.privateMode || settings.readOnly || !detail.available}
-              onClick={() => void shareNearby(detail)}>
+              onClick={() => setNearbyInstallation(detail.installationId)}>
               <Share2 size={16} />{shareBusy ? t("Working…") : t("Share")}
             </button>
             <button disabled={removalBusy || (settings.readOnly && detail.sourceReference?.persistent !== false)}

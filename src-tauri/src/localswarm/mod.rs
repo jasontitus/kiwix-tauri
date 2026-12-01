@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Explicit opt-in, receive-only acquisition and selected-library-book offers.
 pub(crate) mod discovery;
+mod admission;
 mod network;
 pub(crate) mod library;
 mod library_wire;
@@ -27,7 +28,7 @@ pub(crate) use network::{host_switch_addresses, lan_addresses, InterfaceCandidat
 use protocol::{Manifest, SwarmFile};
 use storage::{err, Directory, OpenSet, OwnedSet, Stamp};
 pub use sources::ConnectionTarget;
-use sources::{connect_target, source_candidates, SourceDialer};
+use sources::{connect_target, source_candidates, ReceiveCode, SourceDialer};
 use cap_std::fs::Metadata;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -141,7 +142,9 @@ pub struct DownloadJob {
     pub id: String, pub url: String, pub file_name: String, pub destination: String,
     pub status: String, pub downloaded: u64, pub total: Option<u64>, pub error: Option<String>,
     pub speed: u64, pub eta_seconds: Option<u64>, pub created_at: String, pub updated_at: String,
-    pub completed_paths: Vec<String>, pub requires_pin: bool, pub transport: String,
+    pub completed_paths: Vec<String>,
+    #[serde(alias = "requiresPin")]
+    pub requires_share_code: bool, pub transport: String,
     /// Bounded evidence of the route used, e.g. the AWDL interface and local
     /// address. Absent until a payload session is established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -152,6 +155,10 @@ pub struct DownloadJob {
 struct StoredJob {
     job: DownloadJob, manifest: Arc<Manifest>, host: String, port: u16, owned: OwnedSet,
     verified: Vec<bool>, publishing: bool,
+    /// Routing hints only. A resumed job must authenticate every connection
+    /// with the newly entered code; persisted state never grants an exemption.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    source_hints: Vec<admission::SourceHint>,
     /// Apple-only Nearby preference captured when this transfer was admitted.
     #[serde(default)]
     direct: bool,
@@ -199,6 +206,16 @@ struct InspectedFile { path: String, size_bytes: u64 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Seed { id: String, book_id: String, name: String, swarm_id: String, total_bytes: u64, chunk_count: usize, port: u16, locked: bool, uploaded: u64, upload_speed: u64, peer_count: usize, addresses: Vec<String> }
+/// One-shot response to the person who started the offer. The code is not
+/// part of Seed, so listing active offers cannot expose it to another window.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartedSeed {
+    #[serde(flatten)]
+    seed: Seed,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    share_code: Option<network::SeedCode>,
+}
 struct Offer {
     row: Seed,
     source: Arc<SourceSet>,
@@ -218,7 +235,11 @@ struct LibraryOffer {
 /// Shown in the share card, so it must say what to do next.
 const LIBRARY_STOPPED: &str = "Nearby sharing stopped because an archive in your library changed or the connection ended. Choose Share all to start again.";
 struct ReceiveProgress { downloaded: u64, speed: u64, updated_at: String }
-struct Running { cancel: CancellationToken, task: tokio::task::JoinHandle<()>, progress: Option<ReceiveProgress> }
+struct Running {
+    cancel: CancellationToken, task: tokio::task::JoinHandle<()>, progress: Option<ReceiveProgress>,
+    /// Only while an issued disk warning awaits a decision; never serialized.
+    confirmation: Option<DiskConsent>,
+}
 struct State { jobs: BTreeMap<String, StoredJob>, running: HashMap<String, Running> }
 /// Orders durable job-map writes. `next` is assigned under the state lock, so a
 /// snapshot's sequence follows the mutation it contains; `written` is the newest
@@ -226,7 +247,65 @@ struct State { jobs: BTreeMap<String, StoredJob>, running: HashMap<String, Runni
 /// never allowed to overwrite a newer one, even though the encode and fsync run
 /// outside the state lock.
 struct PersistOrder { next: u64, written: u64 }
-type StartManifest = (String, Option<String>, Arc<Manifest>);
+struct StartManifest { request: String, receipt: String, consent: DiskConsent }
+const DISK_CONSENT_LIFETIME: Duration = Duration::from_secs(5 * 60);
+struct ConsentExpiry(tokio::task::AbortHandle);
+impl Drop for ConsentExpiry { fn drop(&mut self) { self.0.abort(); } }
+
+/// An abandoned disk warning must not retain the share code. Only an
+/// in-memory keyed binding and its original attempt ledger await consent.
+/// Neither the binding nor the manager's random key is serialized.
+struct DiskConsent {
+    scope: String,
+    expires: tokio::time::Instant,
+    _expiry: ConsentExpiry,
+    protected: Option<(zeroize::Zeroizing<[u8; 32]>, Arc<admission::ReceiverAttempts>)>,
+}
+impl DiskConsent {
+    fn binding(key: &[u8; 32], scope: &str, code: &str) -> zeroize::Zeroizing<[u8; 32]> {
+        use hmac::{Hmac, KeyInit, Mac};
+        let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts a 32-byte key");
+        mac.update(scope.as_bytes());
+        mac.update(&[0]);
+        mac.update(code.as_bytes());
+        zeroize::Zeroizing::new(mac.finalize().into_bytes().into())
+    }
+    fn new(manager: &LocalSwarmManager, scope: String, code: Option<&ReceiveCode>, job: Option<&str>) -> Self {
+        Self::until(manager, scope, code, job, tokio::time::Instant::now() + DISK_CONSENT_LIFETIME)
+    }
+    fn until(manager: &LocalSwarmManager, scope: String, code: Option<&ReceiveCode>, job: Option<&str>, expires: tokio::time::Instant) -> Self {
+        let protected = code.map(|c| (Self::binding(&manager.inner.consent_key, &scope, &c.code), c.attempt.clone()));
+        // Never keep the manager/profile alive to service an abandoned prompt.
+        // Eviction, consumption and stop also cancel this receipt's one timer.
+        let inner = Arc::downgrade(&manager.inner);
+        let issued = scope.clone();
+        let job = job.map(str::to_owned);
+        let timer = tokio::spawn(async move {
+            tokio::time::sleep_until(expires).await;
+            let Some(inner) = inner.upgrade() else { return };
+            if let Some(id) = job {
+                let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                let removed = state.running.get_mut(&id).and_then(|r| r.confirmation.take_if(|p| p.scope == issued)).is_some();
+                if removed { if let Some(saved) = state.jobs.get_mut(&id) { expire_disk_warning(saved); } }
+            } else {
+                inner.start_manifests.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| p.consent.scope != issued);
+            }
+        });
+        Self { scope, protected, expires, _expiry: ConsentExpiry(timer.abort_handle()) }
+    }
+    fn matches(&self, key: &[u8; 32], code: Option<&str>) -> bool {
+        use subtle::ConstantTimeEq;
+        if tokio::time::Instant::now() >= self.expires { return false; }
+        match (&self.protected, code) {
+            (Some((tag, _)), Some(code)) => bool::from(tag[..].ct_eq(&Self::binding(key, &self.scope, code)[..])),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+    fn continue_with(self, input: Option<zeroize::Zeroizing<String>>) -> (String, Option<Arc<ReceiveCode>>) {
+        (self.scope, ReceiveCode::enter(input, self.protected.map(|(_, attempt)| attempt)))
+    }
+}
 
 struct Inner {
     store: Arc<Store>, directory: Directory, peer_id: String, _process_lock: File,
@@ -249,7 +328,8 @@ struct Inner {
     error: Mutex<Option<String>>,
     // The pending request nonce survives confirmation retries but is consumed
     // on staging admission, so an approval cannot authorize another job.
-    last_start_manifest: Mutex<Option<StartManifest>>,
+    start_manifests: Mutex<VecDeque<StartManifest>>,
+    consent_key: zeroize::Zeroizing<[u8; 32]>,
     persist_order: Mutex<PersistOrder>,
     /// Publication digests proven for an exact inode state, so the cleanup
     /// preview and its confirmation do not each re-read a multi-gigabyte
@@ -416,11 +496,17 @@ async fn incoming_archive_id(session: &mut Session) -> Result<Option<String>, St
     }
     Ok(None)
 }
+fn disk_receipt(error: &str) -> Option<String> {
+    serde_json::from_str::<crate::disk_warning::SpaceWarning>(error.strip_prefix(crate::disk_warning::WARNING_PREFIX)?)
+        .ok().map(|warning| warning.acknowledgement)
+}
 fn validate_stored(id: &str, saved: &StoredJob) -> Result<(), String> {
     let suffix = id.strip_prefix("localswarm:").ok_or("Invalid LocalSwarm job ID")?;
     if Uuid::parse_str(suffix).map_err(err)?.to_string() != suffix || saved.job.id != id { return Err("Invalid LocalSwarm job identity".into()); }
     supported(&saved.manifest)?;
     if saved.verified.len() != saved.manifest.chunk_hashes.len() || saved.host.is_empty() || saved.host.len() > 253 || saved.port == 0
+        || saved.source_hints.len() > admission::MAX_HINTS || saved.source_hints.iter().any(|h| !h.valid())
+        || (!saved.job.requires_share_code && !saved.source_hints.is_empty())
         || saved.owned.staging != format!(".kiwix-localswarm-{suffix}.part")
         || saved.owned.destination != format!("localswarm-{}-{suffix}", &saved.manifest.swarm_id[..12])
         || saved.job.destination != saved.owned.final_path(&saved.manifest.files[0].path).to_string_lossy()
@@ -466,6 +552,17 @@ fn load(directory: &Directory, _store: &Store) -> Result<BTreeMap<String, Stored
 #[cfg(test)]
 thread_local! { static HISTORY_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+fn expire_disk_warning(saved: &mut StoredJob) {
+    if saved.job.error.as_deref().is_some_and(|e| e.starts_with(crate::disk_warning::WARNING_PREFIX)) {
+        saved.job.error = None;
+        // A dismissed entry or pending deletion still owns retained files
+        // under terminal-state cleanup invariants; expiry cannot resurrect it.
+        if saved.job.status == "failed" && !saved.history_dismissed && saved.cleanup.is_none() {
+            saved.job.status = "paused".into(); saved.job.speed = 0; saved.job.eta_seconds = None;
+        }
+    }
+}
+
 /// Parse the saved job map. A pending profile relocation is the only thing that
 /// can rewrite a saved record, so the bytes are parsed once and the relocation
 /// is applied to the record itself; the record is never rebuilt as a JSON tree
@@ -477,7 +574,15 @@ fn decode_jobs(bytes: &[u8], _store: &Store) -> Result<BTreeMap<String, StoredJo
     let mut jobs: BTreeMap<String, StoredJob> = serde_json::from_slice(bytes).map_err(invalid)?;
     if cfg!(mobile) || _store.portable_mode() { rebase_saved_paths(_store, &mut jobs)?; }
     if jobs.len() > MAX_JOBS { return Err("Too many saved LocalSwarm jobs".into()); }
-    for (id, saved) in &mut jobs { validate_stored(id, saved)?; if matches!(saved.job.status.as_str(), "queued" | "downloading" | "verifying") { saved.job.status = "paused".into(); saved.job.speed = 0; saved.job.eta_seconds = None; } }
+    for (id, saved) in &mut jobs {
+        validate_stored(id, saved)?;
+        // Relaunch discarded the live warning binding. Downloads should offer
+        // a new Resume, not reconstruct an approval that can never succeed.
+        expire_disk_warning(saved);
+        if matches!(saved.job.status.as_str(), "queued" | "downloading" | "verifying") {
+            saved.job.status = "paused".into(); saved.job.speed = 0; saved.job.eta_seconds = None;
+        }
+    }
     Ok(jobs)
 }
 
@@ -628,7 +733,9 @@ impl LocalSwarmManager {
         let discovery = Discovery::new(peer_id.clone())?;
         let lifetime = admission.child_token();
         let sharing_lifetime = lifetime.child_token();
-        Ok(Self { inner: Arc::new(Inner { #[cfg(target_os = "ios")] sharing_admission: std::sync::atomic::AtomicBool::new(true), #[cfg(target_os = "ios")] receive_work: std::sync::atomic::AtomicUsize::new(0), store, directory, peer_id, _process_lock: process_lock, state: Mutex::new(State { jobs, running: HashMap::new() }), discovery: tokio::sync::Mutex::new(discovery), offers: tokio::sync::Mutex::new(HashMap::new()), library: tokio::sync::Mutex::new(None), library_retirement: Mutex::new(None), library_stopped: Mutex::new(None), operation: tokio::sync::Mutex::new(()), lifetime: Mutex::new(lifetime), sharing_lifetime: Mutex::new(sharing_lifetime), seed_setup_gate: tokio::sync::RwLock::new(()), receive_setup_gate: tokio::sync::RwLock::new(()), download_budget: Arc::new(RateBudget::new(settings.download_limit)), upload_budget: Arc::new(RateBudget::new(settings.upload_limit)), slots: tokio::sync::Semaphore::new(3), receive_activity: Arc::new(network::ReceiveActivity::default()), error: Mutex::new(None), last_start_manifest: Mutex::new(None), persist_order: Mutex::new(PersistOrder { next: 0, written: 0 }), cleanup_digests: Mutex::new(HashMap::new()) }) })
+        let mut consent_key = zeroize::Zeroizing::new([0; 32]);
+        getrandom::fill(&mut consent_key[..]).map_err(|_| "Could not securely bind LocalSwarm confirmations")?;
+        Ok(Self { inner: Arc::new(Inner { #[cfg(target_os = "ios")] sharing_admission: std::sync::atomic::AtomicBool::new(true), #[cfg(target_os = "ios")] receive_work: std::sync::atomic::AtomicUsize::new(0), store, directory, peer_id, _process_lock: process_lock, state: Mutex::new(State { jobs, running: HashMap::new() }), discovery: tokio::sync::Mutex::new(discovery), offers: tokio::sync::Mutex::new(HashMap::new()), library: tokio::sync::Mutex::new(None), library_retirement: Mutex::new(None), library_stopped: Mutex::new(None), operation: tokio::sync::Mutex::new(()), lifetime: Mutex::new(lifetime), sharing_lifetime: Mutex::new(sharing_lifetime), seed_setup_gate: tokio::sync::RwLock::new(()), receive_setup_gate: tokio::sync::RwLock::new(()), download_budget: Arc::new(RateBudget::new(settings.download_limit)), upload_budget: Arc::new(RateBudget::new(settings.upload_limit)), slots: tokio::sync::Semaphore::new(3), receive_activity: Arc::new(network::ReceiveActivity::default()), error: Mutex::new(None), start_manifests: Mutex::new(VecDeque::new()), consent_key, persist_order: Mutex::new(PersistOrder { next: 0, written: 0 }), cleanup_digests: Mutex::new(HashMap::new()) }) })
     }
     fn allowed(&self) -> Result<(), String> { if self.inner.store.private_mode()? || self.inner.store.read_only()? { Err("LocalSwarm is disabled in private/read-only mode".into()) } else { Ok(()) } }
     /// Clone the job map for a durable write. Callers hold the state lock for
@@ -665,7 +772,7 @@ impl LocalSwarmManager {
         self.write_staged(sequence, &jobs)
     }
     fn cancel_token(&self) -> CancellationToken { self.inner.lifetime.lock().unwrap_or_else(|e| e.into_inner()).child_token() }
-    fn sharing_cancel_token(&self) -> CancellationToken { self.inner.sharing_lifetime.lock().unwrap_or_else(|e| e.into_inner()).child_token() }
+    pub(crate) fn sharing_cancel_token(&self) -> CancellationToken { self.inner.sharing_lifetime.lock().unwrap_or_else(|e| e.into_inner()).child_token() }
     /// Cancels long accepted setup before Service waits for its mode writer.
     pub fn interrupt(&self) { self.inner.lifetime.lock().unwrap_or_else(|e| e.into_inner()).cancel(); }
     pub fn activate(&self, admission: &CancellationToken) -> Result<(), String> {
@@ -924,24 +1031,54 @@ impl LocalSwarmManager {
         discovery.selected_library_peer(id)
     }
     async fn session(
-        &self, target: &ConnectionTarget, sid: &str, pin: Option<&str>, cancel: &CancellationToken,
+        &self, selected: &ConnectionTarget, preferred: Option<&ConnectionTarget>, sid: &str, code: Option<&ReceiveCode>, cancel: &CancellationToken,
     ) -> Result<(String, Session), String> {
-        connect_target(target, sid, pin.filter(|pin| !pin.is_empty()), &self.inner.peer_id,
-            cancel, self.inner.download_budget.clone(), &mut HashSet::new()).await
+        let target = preferred.unwrap_or(selected);
+        target.validate_mode(code.is_some())?;
+        let mut attempted = HashSet::new();
+        let budget = &self.inner.download_budget;
+        let mut error = match connect_target(target, sid, code, &self.inner.peer_id, cancel, budget.clone(), &mut attempted).await {
+            Ok((host, session)) => return Ok((target.saved_route(selected, host), session)),
+            Err(error) => error,
+        };
+        // A Get may have selected an impostor or a stale record. Try other
+        // locked records for this swarm under the very same manifest budget.
+        if let Some(code) = code {
+            check_cancel(cancel)?;
+            let mut peers = self.inner.discovery.lock().await.peers();
+            if error == admission::ENDPOINT_CHANGED { target.prefer_current_record(&mut peers); }
+            let mut others = VecDeque::new();
+            if let Some(preferred) = preferred.filter(|_| !network::auth_refusal(&error)) {
+                others.extend(preferred.fresh_selection(selected, &attempted));
+            }
+            sources::enqueue_discovered_sources(sid, peers, &attempted, &HashSet::new(), &mut others, target.direct(), true);
+            for other in others {
+                check_cancel(cancel)?;
+                if attempted.len() >= sources::MAX_SOURCE_ATTEMPTS || code.attempt.exhausted() { break; }
+                match connect_target(&other, sid, Some(code), &self.inner.peer_id, cancel, budget.clone(), &mut attempted).await {
+                    Ok(source) => return Ok(source),
+                    Err(next) => sources::retain_dial_error(&mut error, next),
+                }
+            }
+            check_cancel(cancel)?;
+            if code.attempt.exhausted() { return Err(admission::LIMIT.into()); }
+        }
+        Err(error)
     }
-    pub async fn peer_target(&self, id: &str, sid: &str, port: u16, direct: bool) -> Result<ConnectionTarget, String> {
+    pub async fn peer_target(&self, id: &str, sid: &str, port: u16, direct: bool, explicit_open: bool) -> Result<ConnectionTarget, String> {
         self.allowed()?;
         let peers = self.inner.discovery.lock().await.peers();
-        sources::selected_peer_target(&peers, id, sid, port, direct)
+        sources::selected_peer_target(&peers, id, sid, port, direct, explicit_open)
     }
     /// Inspect is in-memory only: no profile identity, lock, state or discovery.
     pub async fn inspect(
-        target: ConnectionTarget, sid: &str, pin: Option<&str>,
+        target: ConnectionTarget, sid: &str, share_code: Option<&str>,
         cancel: CancellationToken, download_limit: u64, check_identity: bool,
     ) -> Result<Inspection, String> {
         check_cancel(&cancel)?;
         let peer_id = Uuid::new_v4().to_string();
-        let (connected_host, mut session) = connect_target(&target, sid, pin.filter(|pin| !pin.is_empty()), &peer_id,
+        if share_code.is_some() { return Err("Use Get to check a protected share code".into()); }
+        let (connected_host, mut session) = connect_target(&target, sid, None, &peer_id,
             &cancel, Arc::new(RateBudget::new(download_limit)), &mut HashSet::new()).await?;
         let reason = supported(session.manifest()).err();
         let archive_id = if check_identity && reason.is_none() { incoming_archive_id(&mut session).await? } else { None };
@@ -951,14 +1088,21 @@ impl LocalSwarmManager {
         session.shutdown().await; check_cancel(&cancel)?; Ok(row)
     }
     pub async fn start(
-        &self, target: ConnectionTarget, sid: String, pin: Option<String>, directory: PathBuf, acknowledgement: Option<String>,
+        &self, target: ConnectionTarget, sid: String, share_code: Option<String>, directory: PathBuf, acknowledgement: Option<String>,
     ) -> Result<DownloadJob, String> {
         self.allowed()?;
-        let pin = pin.filter(|pin| !pin.is_empty());
+        let input = ReceiveCode::normalize(share_code)?;
+        let request = serde_json::to_string(&(sid.as_str(), target.confirmation_key(), &directory)).map_err(err)?;
+        let (nonce, code) = if let Some(receipt) = &acknowledgement {
+            let mut pending = self.inner.start_manifests.lock().unwrap_or_else(|e| e.into_inner());
+            let index = pending.iter().position(|p| p.request == request && p.receipt == *receipt
+                && p.consent.matches(&self.inner.consent_key, input.as_deref().map(String::as_str)))
+                .ok_or("This download confirmation expired. Choose Get again.")?;
+            pending.remove(index).unwrap().consent.continue_with(input)
+        } else { (Uuid::new_v4().to_string(), ReceiveCode::enter(input, None)) };
         if self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.len() >= MAX_JOBS { return Err("Delete retained LocalSwarm downloads and their files before starting another transfer (64 retained jobs maximum)".into()); }
-        let port = target.port();
         let direct = target.direct();
-        let (cancel, host, initial_route, manifest) = {
+        let (cancel, host, port, initial_route, manifest) = {
             let _setup = self.inner.receive_setup_gate.read().await;
             let cancel = self.cancel_token();
             check_cancel(&cancel)?;
@@ -966,7 +1110,9 @@ impl LocalSwarmManager {
             // `operation` so a slow/unreachable peer cannot freeze unrelated
             // LocalSwarm controls (pause, resume, stop, discovery, cleanup),
             // while `receive_setup_gate` still lets `stop()` fence in-flight dials.
-            let (host, mut session) = self.session(&target, &sid, pin.as_deref(), &cancel).await?;
+            let retry_target = acknowledgement.as_ref().and_then(|_| code.as_ref())
+                .and_then(|c| c.attempt.first_hint().map(|h| ConnectionTarget::from_hint(&h, direct)));
+            let (host, mut session) = self.session(&target, retry_target.as_ref(), &sid, code.as_deref(), &cancel).await?;
             supported(session.manifest())?;
             // No incoming UUID can collide with an empty library. Avoid reading a
             // payload chunk (and waiting on its bandwidth budget) just to prove that.
@@ -974,6 +1120,7 @@ impl LocalSwarmManager {
                 if let Some(id) = incoming_archive_id(&mut session).await? {
                     if let Some(existing) = self.inner.store.book(&id)? {
                         session.shutdown().await;
+                        if code.is_some() { return Err(format!("[localswarm.alreadyInstalled] {id}")); }
                         return Err(if existing.available {
                             "This archive is already in your library. Open the existing copy instead."
                         } else {
@@ -983,9 +1130,10 @@ impl LocalSwarmManager {
                 }
             }
             let initial_route = session.route().map(str::to_owned);
+            let port = session.retry_target().map_or(target.port(), |(_, port)| port);
             let manifest = session.into_manifest().await;
             check_cancel(&cancel)?;
-            (cancel, host, initial_route, manifest)
+            (cancel, host, port, initial_route, manifest)
         };
         let _operation = self.inner.operation.lock().await;
         self.allowed()?;
@@ -993,18 +1141,12 @@ impl LocalSwarmManager {
         if self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.len() >= MAX_JOBS {
             return Err("Delete retained LocalSwarm downloads and their files before starting another transfer (64 retained jobs maximum)".into());
         }
-        let request = serde_json::to_string(&(sid.as_str(), format!("{target:?}"), &directory)).map_err(err)?;
-        let nonce = self.inner.last_start_manifest.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
-            .filter(|(key, _, _)| key == &request).map(|(_, nonce, _)| {
-                nonce.get_or_insert_with(|| Uuid::new_v4().to_string()).clone()
-            }).unwrap_or_else(|| Uuid::new_v4().to_string());
         let identity = serde_json::to_string(&(request.as_str(), nonce.as_str())).map_err(err)?;
         let directory = blocking(move || {
             crate::fs_ext::create_private_dir_all(&directory).map_err(err)?;
             let directory = std::fs::canonicalize(&directory).map_err(err)?;
             Directory::open(&directory)
         }).await?;
-        *self.inner.last_start_manifest.lock().unwrap_or_else(|e| e.into_inner()) = Some((request, Some(nonce), manifest.clone()));
         let space_identity = identity.clone(); let space_acknowledgement = acknowledgement.clone();
         let suffix = Uuid::new_v4().to_string(); let id = format!("localswarm:{suffix}");
         let create_manifest = manifest.clone(); let create_suffix = suffix;
@@ -1013,14 +1155,27 @@ impl LocalSwarmManager {
             OwnedSet::check_space(&parent, &create_manifest, create_manifest.total_bytes, &space_identity, space_acknowledgement.as_deref())?;
             let (owned, open) = OwnedSet::create(parent, &create_manifest, &create_suffix)?;
             drop(open); Ok(owned)
-        }).await?;
-        if let Some((_, nonce, _)) = self.inner.last_start_manifest.lock().unwrap_or_else(|e| e.into_inner()).as_mut() { nonce.take(); }
+        }).await;
+        let owned = match owned {
+            Ok(owned) => owned,
+            Err(e) => {
+                if let Some(receipt) = disk_receipt(&e) {
+                    let consent = DiskConsent::new(self, nonce, code.as_deref(), None);
+                    let mut pending = self.inner.start_manifests.lock().unwrap_or_else(|p| p.into_inner());
+                    if pending.len() == MAX_JOBS { pending.pop_front(); }
+                    pending.push_back(StartManifest { request, receipt, consent });
+                }
+                return Err(e);
+            },
+        };
         let timestamp = now();
-        let job = DownloadJob { id: id.clone(), url: format!("localswarm:{}", manifest.swarm_id), file_name: manifest.files[0].path.clone(), destination: owned.final_path(&manifest.files[0].path).to_string_lossy().into_owned(), status: "queued".into(), downloaded: 0, total: Some(manifest.total_bytes), error: None, speed: 0, eta_seconds: None, created_at: timestamp.clone(), updated_at: timestamp, completed_paths: Vec::new(), requires_pin: pin.is_some(), transport: "localswarm".into(), route: initial_route };
+        let job = DownloadJob { id: id.clone(), url: format!("localswarm:{}", manifest.swarm_id), file_name: manifest.files[0].path.clone(), destination: owned.final_path(&manifest.files[0].path).to_string_lossy().into_owned(), status: "queued".into(), downloaded: 0, total: Some(manifest.total_bytes), error: None, speed: 0, eta_seconds: None, created_at: timestamp.clone(), updated_at: timestamp, completed_paths: Vec::new(), requires_share_code: code.is_some(), transport: "localswarm".into(), route: initial_route };
         {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             let staging = owned.parent.join(&owned.staging);
-            state.jobs.insert(id.clone(), StoredJob { job: job.clone(), verified: vec![false; manifest.chunk_hashes.len()], manifest, host, port, owned, publishing: false, direct, history_dismissed: false, cleanup: None });
+            let mut source_hints = Vec::new();
+            if let Some(code) = &code { code.attempt.remember(&mut source_hints); }
+            state.jobs.insert(id.clone(), StoredJob { job: job.clone(), verified: vec![false; manifest.chunk_hashes.len()], manifest, host, port, owned, publishing: false, direct, source_hints, history_dismissed: false, cleanup: None });
             if let Err(error) = self.persist(&state) {
                 if error.committed {
                     let retained = state.jobs.get_mut(&id).unwrap();
@@ -1032,9 +1187,9 @@ impl LocalSwarmManager {
                 return Err(format!("{}; staged files retained at {}", error.message, staging.display()));
             }
         }
-        self.spawn(&id, pin, cancel, identity, acknowledgement)?; Ok(job)
+        self.spawn(&id, code, cancel, identity, acknowledgement)?; Ok(job)
     }
-    fn spawn(&self, id: &str, pin: Option<String>, cancel: CancellationToken, space_identity: String, acknowledgement: Option<String>) -> Result<(), String> {
+    fn spawn(&self, id: &str, code: Option<Arc<ReceiveCode>>, cancel: CancellationToken, space_identity: String, acknowledgement: Option<String>) -> Result<(), String> {
         let manager = self.clone(); let task_id = id.to_string(); let token = cancel.clone();
         // Register the running handle before the receiver can open any staging
         // file. Otherwise a pause that wins the scheduling race finds no handle,
@@ -1043,9 +1198,14 @@ impl LocalSwarmManager {
         let (start, started) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
             let _ = started.await;
-            let result = manager.receive(&task_id, pin, token.clone(), space_identity, acknowledgement).await;
+            let result = manager.receive(&task_id, code.clone(), token.clone(), space_identity.clone(), acknowledgement).await;
             if let Err(error) = result {
                 let mut state = manager.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !token.is_cancelled() && error.starts_with(crate::disk_warning::WARNING_PREFIX) {
+                    if let Some(running) = state.running.get_mut(&task_id) {
+                        running.confirmation = Some(DiskConsent::new(&manager, space_identity, code.as_deref(), Some(&task_id)));
+                    }
+                }
                 if let Some(saved) = state.jobs.get_mut(&task_id) {
                     if saved.job.status != "complete" {
                         let cancelled = token.is_cancelled();
@@ -1059,7 +1219,7 @@ impl LocalSwarmManager {
                 if let Err(e) = manager.persist(&state) { eprintln!("Saving LocalSwarm transfer: {e}"); }
             }
         });
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).running.insert(id.to_string(), Running { cancel, task, progress: None });
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).running.insert(id.to_string(), Running { cancel, task, progress: None, confirmation: None });
         let _ = start.send(());
         Ok(())
     }
@@ -1070,36 +1230,55 @@ impl LocalSwarmManager {
         let running = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).running.remove(id);
         if let Some(running) = running { running.cancel.cancel(); running.task.await.map_err(|e| format!("Joining LocalSwarm transfer: {e}"))?; }
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()); let saved = state.jobs.get_mut(id).ok_or("LocalSwarm job not found")?;
-        if saved.job.status != "complete" && (cancelled || !matches!(saved.job.status.as_str(), "failed" | "cancelled")) { saved.job.status = if cancelled { "cancelled" } else { "paused" }.into(); saved.job.speed = 0; saved.job.eta_seconds = None; saved.job.error = None; saved.job.updated_at = now(); }
+        expire_disk_warning(saved);
+        if !saved.history_dismissed && saved.cleanup.is_none() && saved.job.status != "complete" && (cancelled || !matches!(saved.job.status.as_str(), "failed" | "cancelled")) { saved.job.status = if cancelled { "cancelled" } else { "paused" }.into(); saved.job.speed = 0; saved.job.eta_seconds = None; saved.job.error = None; saved.job.updated_at = now(); }
         self.persist(&state).map_err(Into::into)
     }
-    pub async fn resume(&self, id: &str, pin: Option<String>, acknowledgement: Option<String>) -> Result<(), String> {
+    pub async fn resume(&self, id: &str, share_code: Option<String>, acknowledgement: Option<String>) -> Result<(), String> {
         self.allowed()?; let _operation = self.inner.operation.lock().await;
-        if self.inner.state.lock().map_err(|_| "LocalSwarm state unavailable")?.jobs.get(id)
-            .is_some_and(|saved| saved.cleanup.is_some() || saved.history_dismissed) {
-            return Err("This LocalSwarm transfer was dismissed or entered file cleanup and cannot be resumed".into());
-        }
-        let pin = pin.filter(|pin| !pin.is_empty());
+        let input = ReceiveCode::normalize(share_code)?;
+        let (identity, code) = {
+            let mut state = self.inner.state.lock().map_err(|_| "LocalSwarm state unavailable")?;
+            let saved = state.jobs.get(id).ok_or("LocalSwarm job not found")?;
+            if saved.cleanup.is_some() || saved.history_dismissed {
+                return Err("This LocalSwarm transfer was dismissed or entered file cleanup and cannot be resumed".into());
+            }
+            if saved.job.status == "complete" { return Ok(()); }
+            if saved.job.requires_share_code != input.is_some() {
+                return Err(if saved.job.requires_share_code { "Enter the sender's share code again to resume" }
+                    else { "This download is an open share; try without a code" }.into());
+            }
+            if let Some(receipt) = &acknowledgement {
+                if !saved.job.error.as_deref().and_then(disk_receipt).is_some_and(|r| r == *receipt) {
+                    return Err("This download confirmation expired. Choose Resume again.".into());
+                }
+                // A confirmation follows the original Get/Resume, including
+                // any failed manifest guesses. A stale or replayed receipt
+                // may not start new exchanges under an empty budget.
+                state.running.get_mut(id).and_then(|r| r.confirmation.take_if(|prior|
+                    prior.matches(&self.inner.consent_key, input.as_deref().map(String::as_str))))
+                    .ok_or("This download confirmation expired. Choose Resume again.")?.continue_with(input)
+            } else { (format!("{id}:{}", Uuid::new_v4()), ReceiveCode::enter(input, None)) }
+        };
         self.pause_locked(id, false).await?;
-        let saved = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.get(id).cloned().ok_or("LocalSwarm job not found")?;
-        if saved.job.status == "complete" { return Ok(()); }
-        if saved.job.requires_pin && pin.as_deref().is_none_or(str::is_empty) { return Err("Enter this protected swarm's PIN again to resume".into()); }
         // receive() owns the one retained-prefix rehash under its admitted-work
         // assertion. Do not rehash here while the command's transfer gate hides
         // that work from the native idle-timer reconciler.
         let cancel = self.cancel_token();
         { let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()); let saved = state.jobs.get_mut(id).ok_or("LocalSwarm job not found")?;
-          if pin.is_some() { saved.job.requires_pin = true; } saved.job.status = "queued".into(); saved.job.error = None; self.persist(&state)?; }
-        self.spawn(id, pin, cancel, id.to_string(), acknowledgement)
+          // Publication may have won the race while pause_locked joined the receiver.
+          if saved.job.status == "complete" { return Ok(()); }
+          saved.job.status = "queued".into(); saved.job.error = None; self.persist(&state)?; }
+        self.spawn(id, code, cancel, identity, acknowledgement)
     }
-    async fn candidates(&self, host: String, port: u16, sid: &str, direct: bool) -> VecDeque<ConnectionTarget> {
+    async fn candidates(&self, host: String, port: u16, sid: &str, direct: bool, hints: Option<&[admission::SourceHint]>) -> VecDeque<ConnectionTarget> {
         let peers = self.inner.discovery.lock().await.peers();
-        source_candidates(host, port, sid, peers, direct)
+        source_candidates(host, port, sid, peers, direct, hints)
     }
     async fn refresh_candidates(&self, dialer: &mut SourceDialer) -> bool {
         dialer.add_discovered(self.inner.discovery.lock().await.peers())
     }
-    async fn receive(&self, id: &str, pin: Option<String>, cancel: CancellationToken, space_identity: String, acknowledgement: Option<String>) -> Result<(), String> {
+    async fn receive(&self, id: &str, code: Option<Arc<ReceiveCode>>, cancel: CancellationToken, space_identity: String, acknowledgement: Option<String>) -> Result<(), String> {
         let _slot = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err("LocalSwarm transfer stopped while queued".into()),
@@ -1117,7 +1296,7 @@ impl LocalSwarmManager {
         // Dropped on completion, error, cancellation and shutdown.
         let _power = crate::power_activity::Guard::acquire("Receiving a LocalSwarm transfer");
         let saved = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.get(id).cloned().ok_or("LocalSwarm job not found")?;
-        let StoredJob { manifest, owned, host, port, publishing, direct, mut verified, .. } = saved;
+        let StoredJob { manifest, owned, host, port, publishing, direct, mut verified, source_hints, .. } = saved;
         let owned = Arc::new(owned); let open_manifest = manifest.clone(); let open_owned = owned.clone(); let recheck_cancel = cancel.clone();
         let donor_store = self.inner.store.clone();
         let (open, checked) = blocking(move || {
@@ -1162,8 +1341,8 @@ impl LocalSwarmManager {
                 profile::record(6, bytes, measured);
                 Ok(())
             };
-            let candidates = self.candidates(host, port, &manifest.swarm_id, direct).await;
-            let mut dialer = SourceDialer::new(candidates, manifest.swarm_id.clone(), pin,
+            let candidates = self.candidates(host, port, &manifest.swarm_id, direct, code.as_ref().map(|_| source_hints.as_slice())).await;
+            let mut dialer = SourceDialer::new(candidates, manifest.swarm_id.clone(), code.clone(),
                 self.inner.peer_id.clone(), cancel.clone(), self.inner.download_budget.clone(), self.inner.receive_activity.clone()).with_direct(direct);
             let transfer: Result<(), String> = async {
                 let started = Instant::now(); let initial = verified_bytes(&manifest, &verified)?;
@@ -1303,6 +1482,11 @@ impl LocalSwarmManager {
                                 }
                             }
                             session = dialer.next(), if dialer.has_dials() => {
+                                if let Some(code) = &code {
+                                    if let Some(saved) = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).jobs.get_mut(id) {
+                                        code.attempt.remember(&mut saved.source_hints);
+                                    }
+                                }
                                 if let Some(session) = session {
                                     if let Some(route) = session.route() { self.record_route(id, route); }
                                     let worker = start_pipeline(next_source, session, &sender, &prefetch, &mut joins);
@@ -1381,6 +1565,7 @@ impl LocalSwarmManager {
             })
         }).await?;
         let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()); let saved = state.jobs.get_mut(id).ok_or("LocalSwarm job not found")?;
+        saved.source_hints.clear();
         saved.job.status = "complete".into(); saved.job.downloaded = manifest.total_bytes; saved.job.speed = 0; saved.job.eta_seconds = None; saved.job.error = None; saved.job.completed_paths = vec![saved.job.destination.clone()]; saved.job.updated_at = now(); self.persist(&state).map_err(Into::into)
     }
     /// In-flight progress belongs to this worker, never to the persisted job
@@ -1418,23 +1603,21 @@ impl LocalSwarmManager {
         };
         self.write_staged(sequence, &jobs).map_err(Into::into)
     }
-    pub async fn seed(&self, book_id: &str, pin: Option<String>) -> Result<Seed, String> {
+    pub(crate) async fn seed(&self, book: Book, protected: bool, cancel: CancellationToken) -> Result<StartedSeed, String> {
         self.allowed()?;
-        let pin = pin.filter(|pin| !pin.is_empty());
         if self.inner.offers.lock().await.len() >= MAX_SEEDS { return Err("Stop an active LocalSwarm offer before adding another".into()); }
-        let book = self.inner.store.book(book_id)?.filter(|b| b.available).ok_or("Select an available library archive")?;
+        let book_id = book.metadata.id.clone();
         let settings = self.inner.store.settings()?;
         // Verify and hash the manifest before taking `operation` so preparing a
         // multi-GB offer never blocks pause, resume, discovery, or cleanup,
         // while `seed_setup_gate` + `sharing_lifetime` still let `stop()` and
         // Android `stop_sharing()` cancel and drain in-flight preparation.
-        let (cancel, manifest, source) = {
+        let (manifest, source) = {
             let _setup = self.inner.seed_setup_gate.read().await;
-            let cancel = self.sharing_cancel_token();
             check_cancel(&cancel)?;
             let (manifest, source) = SourceSet::prepare(self.inner.store.clone(), book, cancel.clone()).await?;
             check_cancel(&cancel)?;
-            (cancel, manifest, source)
+            (manifest, source)
         };
         let _operation = self.inner.operation.lock().await;
         self.allowed()?;
@@ -1451,13 +1634,14 @@ impl LocalSwarmManager {
             *reader_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.to_owned());
             reader_cancel.cancel();
         });
-        let server = network::seed(manifest.clone(), self.inner.peer_id.clone(), pin.clone(), reader,
+        let share_code = protected.then(network::SeedCode::generate).transpose()?;
+        let server = network::seed(manifest.clone(), self.inner.peer_id.clone(), share_code.clone(), reader,
             self.inner.upload_budget.clone(), cancel.clone(), Some(retire)).await?;
         if let Err(error) = source.unchanged().and_then(|_| check_cancel(&cancel)) { server.shutdown().await; return Err(error); }
         #[cfg(target_os = "ios")]
         server.stats.set_accepting(self.inner.sharing_admission.load(std::sync::atomic::Ordering::SeqCst));
-        let advertisement = match self.inner.discovery.lock().await.advertise_addresses(&manifest, server.port, pin.is_some(), &server.addresses, crate::publisher::name(&settings)).await { Ok(id) => id, Err(e) => { server.shutdown().await; return Err(e); } };
-        let row = Seed { id: format!("localswarm-seed:{}", Uuid::new_v4()), book_id: book_id.into(), name: manifest.name.clone(), swarm_id: manifest.swarm_id.clone(), total_bytes: manifest.total_bytes, chunk_count: manifest.chunk_hashes.len(), port: server.port, locked: pin.is_some(), uploaded: 0, upload_speed: 0, peer_count: 0, addresses: server.addresses.clone() };
+        let advertisement = match self.inner.discovery.lock().await.advertise_addresses(&manifest, server.port, protected, &server.addresses, crate::publisher::name(&settings)).await { Ok(id) => id, Err(e) => { server.shutdown().await; return Err(e); } };
+        let row = Seed { id: format!("localswarm-seed:{}", Uuid::new_v4()), book_id, name: manifest.name.clone(), swarm_id: manifest.swarm_id.clone(), total_bytes: manifest.total_bytes, chunk_count: manifest.chunk_hashes.len(), port: server.port, locked: protected, uploaded: 0, upload_speed: 0, peer_count: 0, addresses: server.addresses.clone() };
         let stats = server.stats.clone(); let offer_id = row.id.clone();
         let weak = Arc::downgrade(&self.inner); let supervisor_source = source.clone();
         let (start, started) = tokio::sync::oneshot::channel();
@@ -1475,7 +1659,7 @@ impl LocalSwarmManager {
         });
         drop(offers);
         let _ = start.send(());
-        Ok(row)
+        Ok(StartedSeed { seed: row, share_code })
     }
     async fn supervise_offer(
         weak: std::sync::Weak<Inner>, id: String, source: Arc<SourceSet>,
@@ -1589,6 +1773,7 @@ impl LocalSwarmManager {
         let _seed_fence = self.inner.seed_setup_gate.write().await;
         let _receive_fence = self.inner.receive_setup_gate.write().await;
         let _operation = self.inner.operation.lock().await;
+        self.inner.start_manifests.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let mut errors: Vec<_> = self.stop_library_locked().await.err().into_iter().collect();
         *self.inner.library_stopped.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let ids: Vec<_> = self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).running.keys().cloned().collect();
@@ -1933,12 +2118,12 @@ mod monitored_claim_tests {
             destination: primary.to_str().unwrap().into(), status: "verifying".into(),
             downloaded: manifest.total_bytes, total: Some(manifest.total_bytes), error: None,
             speed: 0, eta_seconds: None, created_at: now(), updated_at: now(),
-            completed_paths: Vec::new(), requires_pin: false, transport: "localswarm".into(), route: None,
+            completed_paths: Vec::new(), requires_share_code: false, transport: "localswarm".into(), route: None,
         };
         let saved = StoredJob {
             job, manifest: manifest.clone(), host: "127.0.0.1".into(), port: 1,
             owned: owned.clone(), verified: vec![true; manifest.chunk_hashes.len()], publishing: true,
-            direct: false, history_dismissed: false, cleanup: None,
+            direct: false, source_hints: Vec::new(), history_dismissed: false, cleanup: None,
         };
         validate_stored(&id, &saved).unwrap();
         let history = Directory::open(store.data_dir()).unwrap().child("localswarm", true).unwrap();

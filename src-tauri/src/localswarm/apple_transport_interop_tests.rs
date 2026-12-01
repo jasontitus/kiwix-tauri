@@ -3,6 +3,137 @@
 use super::*;
 use crate::localswarm::{library, library_wire as wire, network::{self, RecvStream, SendStream}};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Uses a real Quinn client and an Apple swarm listener on an active physical LAN"]
+async fn share_code_exporter_matches_quinn_only_on_the_same_transport() {
+    let cancel = CancellationToken::new();
+    let mut listener = Listener::new(&cancel).await.unwrap();
+    let ip = network::reachable_addresses().unwrap().into_iter().find(IpAddr::is_ipv4).unwrap();
+    let mut endpoint = quinn::Endpoint::client(std::net::SocketAddr::new(ip, 0)).unwrap();
+    endpoint.set_default_client_config(network::client_config().unwrap());
+    let address = std::net::SocketAddr::new(ip, listener.port);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut previous = None;
+        for _ in 0..2 {
+            let quinn = endpoint.connect(address, "localswarm.local").unwrap().await.unwrap();
+            let (mut send, _recv) = quinn.open_bi().await.unwrap();
+            send.write_all(b"x").await.unwrap();
+            let (native, ready) = listener.accept().await.unwrap();
+            ready.await.unwrap().unwrap();
+            assert_eq!(native.remote_endpoint().unwrap(), endpoint.local_addr().unwrap());
+            let actual = native.share_code_exporter().unwrap();
+            let mut expected = [0; 32];
+            quinn.export_keying_material(&mut expected, b"EXPORTER-LocalSwarm-share-code", b"").unwrap();
+            assert!(actual == expected, "TLS exporters differed on the same transport");
+            assert!(previous.replace(actual) != Some(expected), "TLS exporter reused across transports");
+            quinn.close(0u32.into(), b"done");
+            native.shutdown().await;
+            assert!(native.share_code_exporter().is_err());
+        }
+    }).await.unwrap();
+    listener.shutdown().await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Uses native Bonjour discovery and two Quinn listeners on an active physical LAN"]
+async fn native_outgoing_share_code_exporter_and_close_reason_are_connection_bound() {
+    use std::process::{Command, Stdio};
+    use crate::localswarm::protocol::Message;
+    async fn control(recv: &mut quinn::RecvStream) -> Message {
+        let mut header = [0; 4];
+        recv.read_exact(&mut header).await.unwrap();
+        let len = u32::from_be_bytes(header) as usize;
+        let mut body = [0; 256];
+        recv.read_exact(&mut body[..len]).await.unwrap();
+        Message::decode(&body[..len]).unwrap()
+    }
+    struct Registration(std::process::Child);
+    impl Drop for Registration {
+        fn drop(&mut self) { let _ = self.0.kill(); let _ = self.0.wait(); }
+    }
+    let reachable = network::reachable_addresses().unwrap();
+    let interface = if_addrs::get_if_addrs().unwrap().into_iter()
+        .find(|interface| interface.ip().is_ipv4() && reachable.contains(&interface.ip())).unwrap();
+    let ip = interface.ip();
+    let bind = || quinn::Endpoint::server(network::server_config().unwrap(), std::net::SocketAddr::new(ip, 0)).unwrap();
+    let servers = [bind(), bind()];
+    assert_ne!(servers[0].local_addr().unwrap().port(), servers[1].local_addr().unwrap().port());
+    let cancel = CancellationToken::new();
+    let mut previous = None;
+    for (endpoint, reason, expected_reason) in [
+        (&servers[0], b"code-retired".as_slice(), Some(b"code-retired".as_slice())),
+        (&servers[1], b"unknown private peer detail".as_slice(), None),
+    ] {
+        let address = endpoint.local_addr().unwrap();
+        // Pin the test SRV and A records to the interface owning the listener:
+        // multihomed macOS hosts can have two NICs on the same subnet. Use
+        // the OS registration client, not a test route or a mock native dial.
+        let instance = format!("swarm-test-{}", uuid::Uuid::new_v4().simple());
+        let hostname = format!("{instance}.local.");
+        let _publication = Registration(Command::new("/usr/bin/dns-sd")
+            .args(["-i", &interface.name, "-P", &instance, "_localswarm._tcp", "local.",
+                &address.port().to_string(), &hostname, &ip.to_string()])
+            .stdout(Stdio::null()).spawn().unwrap());
+        let host = service_host(&instance, false);
+        let exchange = tokio::time::timeout(Duration::from_secs(15), async {
+            let ((native, _), quinn) = tokio::try_join!(Connection::connect(&host, &cancel, false), async {
+                endpoint.accept().await.ok_or("Quinn listener stopped")?.await.map_err(|e| e.to_string())
+            })?;
+            if native.remote_endpoint()? != address {
+                return Err("Native dial reached a different listener".into());
+            }
+            if native.remote_auth_reason().is_some() { return Err("Unexpected close reason on a new transport".into()); }
+            let actual = native.share_code_exporter()?;
+            let mut expected = [0; 32];
+            quinn.export_keying_material(&mut expected, b"EXPORTER-LocalSwarm-share-code", b"")
+                .map_err(|_| "Quinn TLS exporter unavailable")?;
+            if actual != expected { return Err("TLS exporters differed on the same outgoing transport".into()); }
+            if previous.replace(actual) == Some(expected) { return Err("TLS exporter reused across listeners".into()); }
+            native.write_all(b"x").await?;
+            let (_send, mut recv) = quinn.accept_bi().await.map_err(|e| e.to_string())?;
+            let mut marker = [0];
+            recv.read_exact(&mut marker).await.map_err(|e| e.to_string())?;
+            if marker != *b"x" { return Err("Wrong native stream".into()); }
+            quinn.close(0u32.into(), reason);
+            if matches!(native.read(&mut marker).await, Ok(Some(_))) { return Err("Unexpected trailing data".into()); }
+            let before = native.remote_auth_reason();
+            native.shutdown().await;
+            let after = native.remote_auth_reason();
+            // Network.framework may omit the peer's CONNECTION_CLOSE text.
+            // A recognized reason must be exact and retained; never leak an unknown one.
+            if before.is_some() && after != before || after.is_some() && after != expected_reason {
+                return Err("Unexpected native auth reason across shutdown".into());
+            }
+            if native.share_code_exporter().is_ok() { return Err("Retired transport still exported".into()); }
+            Ok::<_, String>(())
+        }).await;
+        exchange.expect("Outgoing native/Quinn handshake or close timed out").unwrap();
+
+        // Now drive the real protected client until the seeder observes its
+        // first CPace frame. Refusing then must never yield a manifest or a retry.
+        let sid = "ab".repeat(32);
+        let peer = async {
+            let connection = endpoint.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            assert!(matches!(control(&mut recv).await, Message::Handshake { swarm_id, .. } if swarm_id == sid));
+            let hello = Message::Handshake { peer_id: "fixture".into(), swarm_id: sid.clone() };
+            send.write_all(&hello.encode().unwrap()).await.unwrap();
+            assert!(matches!(control(&mut recv).await, Message::PakeInit { swarm_id, .. } if swarm_id == sid));
+            connection.close(0u32.into(), reason);
+        };
+        let client = network::connect(&host, address.port(), &sid, Some("123456"), "native-client",
+            cancel.clone(), Arc::new(network::RateBudget::new(0)));
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async { tokio::join!(client, peer) })
+            .await.expect("Protected native client failed to stop on refusal");
+        let error = result.err().expect("Refusal unexpectedly authenticated");
+        let specific = expected_reason.and_then(network::auth_reason_message);
+        let generic = "The sender did not answer the share-code check. It may be limiting attempts (try again in a minute), or the share may not be protected.";
+        assert!(error == generic || specific == Some(error.as_str()), "Unexpected refusal: {error}");
+        assert!(network::auth_refusal(&error), "The scheduler would retry the rejected share");
+    }
+}
+
 struct TestDirectory(std::path::PathBuf);
 impl Drop for TestDirectory {
     fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }

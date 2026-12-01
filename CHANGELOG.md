@@ -8,6 +8,7 @@ This changelog records source changes, not release certification. [v0.1.0](https
 - **Imports and downloads:** Reopening a mutable archive explicitly rechecks its checksum rather than trusting file timestamps. Mobile intake preserves unrecognized files on failure. Unsupported torrent layouts are rejected before transfer, and verification responds to cancellation between reads.
 - **Reader:** Changing the other tab while a restriction is being saved no longer applies the change to the replacement document. Cancelling a search no longer starts it again. Local reader updates preserve the visible scroll position.
 - **Crash records:** Rust, Swift and Kotlin use shared regression cases for credential redaction, including credentials next to another header or a diagnostic message.
+- **Nearby → Share a book:** Protected offers use the eight-digit share codes supported by current LocalSwarm. Upgrade both peers for protected transfers; there is no fallback to the old PIN exchange. Open selected-book transfers and **Share all** are separate and do not require a code.
 
 ## Unreleased — 0.1.0 implementation
 

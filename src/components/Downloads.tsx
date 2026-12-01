@@ -17,6 +17,8 @@ import type { Book, DownloadAdmission, DownloadJob, DownloadNotificationAction, 
 import { isUserCancelledError, type ErrorSeverity } from "../error-visibility";
 import { cleanupDownloadBooks, downloadLiveSummary, downloadNotificationPhase, downloadStatusDecision, mapDownloadConfiguration, rankJobs, readyDownloadBooks, remainingTime } from "../download-state";
 import { displayPath } from "../display-path";
+import { protectedShareCode } from "../share-code";
+import ShareCodeField from "./ShareCodeField";
 import { SwipeRow } from "./SwipeRow";
 import { MapBlockProgress, MapRecoveryPaths, MapTransferRate } from "./MapBlockProgress";
 import { DownloadCleanupDialog } from "./DownloadCleanupDialog";
@@ -161,7 +163,11 @@ export default function Downloads({
   const request = useRef(0);
   const [resumeRequest, setResumeRequest] = useState<{ job: DownloadJob; privacy: PrivacyContext } | null>(null);
   const resumeJob = resumeRequest?.job ?? null;
-  const [resumePin, setResumePin] = useState("");
+  const [discardableResumeWarning, setDiscardableResumeWarning] = useState(false);
+  const resumeDialogRevision = useRef(0);
+  const [resumeCode, setResumeCode] = useState("");
+  const validResumeCode = protectedShareCode(resumeCode);
+  const resumeCodeInput = useRef<HTMLInputElement>(null);
   const [resumeError, setResumeError] = useState("");
   const actionPending = useRef(false);
   const [cancellation, setCancellation] = useState<(
@@ -368,7 +374,7 @@ export default function Downloads({
   }, [load]);
   useEffect(() => {
     setResumeRequest(null);
-    setResumePin("");
+    setResumeCode("");
     setResumeError("");
     setCleanup(null);
     setCleanupError("");
@@ -503,7 +509,7 @@ export default function Downloads({
         if (!eligible || !job) { finishNotificationAction(requestId, true); return; }
         const outcome = await action(job, requested === "pause" ? "pause_download" :
           requested === "cancel" ? "cancel_download" : "resume_download",
-          { notificationRequestId: requestId, notificationPhase: notificationAction.phase, resumePrivacy: privacy });
+          { notificationRequestId: requestId, notificationPhase: notificationAction.phase, notificationPrivacy: privacy });
         if (outcome !== "confirmation") finishNotificationAction(requestId, outcome === "complete");
       } catch (error) {
         const current = alive.current && notificationInteractiveRef.current && isPrivacyContextCurrent(privacy);
@@ -514,13 +520,15 @@ export default function Downloads({
   }, [notificationAction, notificationInteractive, notificationInteractionRevision, loading, working, jobs,
       cancellation, resumeRequest, cleanup, onBeginNotificationAction, onFinishNotificationAction]);
   function closeResume() {
+    resumeDialogRevision.current++;
+    setDiscardableResumeWarning(false);
     setResumeRequest(null);
-    setResumePin("");
+    setResumeCode("");
     setResumeError("");
   }
-  async function action(job: DownloadJob, command: string, options: { pin?: string; receipt?: string; cancellationPrivacy?: PrivacyContext; resumePrivacy?: PrivacyContext; notificationRequestId?: string; notificationPhase?: DownloadNotificationAction["phase"] } = {}): Promise<"complete" | "confirmation" | "deferred"> {
-    const { pin } = options;
-    const context = options.resumePrivacy ?? options.cancellationPrivacy ?? capturePrivacyContext();
+  async function action(job: DownloadJob, command: string, options: { shareCode?: string; freshSpaceCheck?: boolean; receipt?: string; cancellationPrivacy?: PrivacyContext; resumePrivacy?: PrivacyContext; notificationPrivacy?: PrivacyContext; notificationRequestId?: string; notificationPhase?: DownloadNotificationAction["phase"] } = {}): Promise<"complete" | "confirmation" | "deferred"> {
+    const shareCode = options.shareCode === undefined ? undefined : protectedShareCode(options.shareCode);
+    const context = options.resumePrivacy ?? options.cancellationPrivacy ?? options.notificationPrivacy ?? capturePrivacyContext();
     if (
       actionPending.current ||
       cleanupPending.current ||
@@ -529,9 +537,12 @@ export default function Downloads({
       (job.transport === "localswarm" && (localBlockedRef.current || context.privateMode)) ||
       (!!options.notificationRequestId && (context.privateMode || !notificationInteractiveRef.current))
     ) return "deferred";
-    if (command === "resume_download" && job.transport === "localswarm" && job.requiresPin && pin === undefined) {
+    const savedSpaceWarning = command === "resume_download" ? parseDiskSpaceWarning(job.error) : null;
+    if (command === "resume_download" && job.transport === "localswarm" &&
+        (job.requiresShareCode || options.shareCode !== undefined) && !shareCode) {
       if (!context || !isPrivacyContextCurrent(context)) return "deferred";
-      setResumePin("");
+      setDiscardableResumeWarning(!!savedSpaceWarning);
+      setResumeCode("");
       setResumeError("");
       setResumeRequest({ job, privacy: context });
       return "confirmation";
@@ -548,11 +559,15 @@ export default function Downloads({
         return "confirmation";
       }
     }
-    const spaceWarning = command === "resume_download" ? parseDiskSpaceWarning(job.error) : null;
+    // Start over never sends the saved receipt. Native must measure space and
+    // the API must obtain fresh consent before replaying a warning it returns.
+    const spaceWarning = options.freshSpaceCheck && options.resumePrivacy && job.transport === "localswarm" ? null : savedSpaceWarning;
+    const resumeRevision = resumeDialogRevision.current;
     const target = targetRef.current;
     const currentConfiguration = configurationRef.current;
     const current = () => alive.current && !settingsRef.current.readOnly &&
       isPrivacyContextCurrent(context) &&
+      (!options.resumePrivacy || resumeDialogRevision.current === resumeRevision) &&
       (job.transport !== "localswarm" || !localBlockedRef.current) &&
       (!options.notificationRequestId || notificationInteractiveRef.current);
     if (!current()) return "deferred";
@@ -579,21 +594,25 @@ export default function Downloads({
       }
       await api(command, command === "retry_import"
         ? { receipt: options.receipt }
-        : { id: job.id, ...(pin !== undefined ? { pin } : {}), ...(spaceWarning ? { diskSpaceAcknowledgement: spaceWarning.acknowledgement } : {}),
+        : { id: job.id, ...(shareCode !== undefined ? { shareCode } : {}), ...(spaceWarning ? { diskSpaceAcknowledgement: spaceWarning.acknowledgement } : {}),
             ...(command === "resume_download" && job.transport === "localswarm"
-              ? { admissionGeneration: job.admissionGeneration, privacyGeneration: context?.generation } : {}) });
+              ? { admissionGeneration: job.admissionGeneration, privacyGeneration: context?.generation } : {}) },
+        options.resumePrivacy || options.notificationPrivacy ? current : undefined);
       // Record completion even if the view retires while the accepted command
       // returns: native ack retries must never submit the same command again.
       if (options.notificationRequestId) finishNotificationAction(options.notificationRequestId, true);
       if (command === "resume_download") restartedJobs.current.set(job.id, Date.now());
       if (current()) {
-        if (pin !== undefined) closeResume();
+        if (options.resumePrivacy) closeResume();
         onRefresh();
         await load();
       }
     } catch (e) {
       if (current()) {
-        if (pin !== undefined) setResumeError(errorText(e));
+        if (options.resumePrivacy) {
+          if (isUserCancelledError(e) || parseDiskSpaceWarning(e)) setDiscardableResumeWarning(true);
+          if (!isUserCancelledError(e)) setResumeError(errorText(e));
+        }
         else onError(e);
       }
       return current() ? "complete" : "deferred";
@@ -602,6 +621,13 @@ export default function Downloads({
       if (alive.current) setWorking(null);
     }
     return "complete";
+  }
+  function submitNearbyResume(freshSpaceCheck = false) {
+    if (!resumeRequest || (resumeRequest.job.requiresShareCode && !validResumeCode)) return;
+    const code = resumeRequest.job.requiresShareCode ? resumeCode : undefined;
+    setResumeCode("");
+    setResumeError("");
+    void action(resumeRequest.job, "resume_download", { shareCode: code, resumePrivacy: resumeRequest.privacy, freshSpaceCheck });
   }
   function closeCancellation() {
     if (cancellation?.notificationRequestId) finishNotificationAction(cancellation.notificationRequestId, true);
@@ -1757,22 +1783,22 @@ export default function Downloads({
         </Modal>
       )}
       {resumeRequest && resumeJob && !localBlocked && (
-        <Modal title={t("Resume “{name}”", { name: resumeJob.fileName })} onClose={closeResume}>
+        <Modal title={t("Resume “{name}”", { name: resumeJob.fileName })} initialFocus={resumeCodeInput} onClose={closeResume}>
           <form onSubmit={(event) => {
             event.preventDefault();
-            const pin = resumePin;
-            setResumePin("");
-            void action(resumeJob, "resume_download", { pin, resumePrivacy: resumeRequest.privacy });
+            submitNearbyResume();
           }}>
-            <p>{t("This protected share needs its PIN again. PINs are never saved between sessions.")}</p>
-            <label className="field">
-              {t("Share PIN")}
-              <input type="password" autoComplete="off" spellCheck={false} required value={resumePin} disabled={working === resumeJob.id} onChange={(event) => setResumePin(event.target.value)} />
-            </label>
+            {resumeJob.requiresShareCode && <>
+              <p>{t("Ask the sender for the share code again. Codes are not saved between sessions.")}</p>
+              <ShareCodeField value={resumeCode} onChange={setResumeCode} disabled={working === resumeJob.id} inputRef={resumeCodeInput} />
+            </>}
+            {discardableResumeWarning && <p>{t("Resume reviews the previous storage warning. Start over to check free space again without using that warning.")}</p>}
             {resumeError && <p className="inline-error" role="alert">{resumeError}</p>}
             <div className="modal-actions">
               <button type="button" onClick={closeResume}>{t("Cancel")}</button>
-              <button type="submit" className="primary" disabled={working === resumeJob.id || !resumePin}>
+              {discardableResumeWarning && <button type="button" disabled={working === resumeJob.id || (resumeJob.requiresShareCode && !validResumeCode)}
+                onClick={() => submitNearbyResume(true)}>{t("Start over and check free space")}</button>}
+              <button type="submit" className="primary" disabled={working === resumeJob.id || (resumeJob.requiresShareCode && !validResumeCode)}>
                 <Play size={16} />{t("Resume")}
               </button>
             </div>

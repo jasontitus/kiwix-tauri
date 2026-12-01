@@ -1435,6 +1435,14 @@ fn run_application(options: Options) -> Result<(), String> {
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     let app = builder
+        .on_page_load(|webview, payload| {
+            let label = webview.label();
+            if quit::shell_label(label) && payload.event() == tauri::webview::PageLoadEvent::Started {
+                if let Some(service) = webview.try_state::<Arc<Service>>() {
+                    service.cancel_seed_preparation(label, None);
+                }
+            }
+        })
         .on_permission_request(|webview, kind| {
             let label = webview.label();
             // The camera window may use the camera, and only during a capture

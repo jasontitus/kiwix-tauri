@@ -662,12 +662,12 @@ mod tests {
             total: Some(manifest.total_bytes), error: (status == "failed").then(|| "Peer disconnected".into()),
             speed: 0, eta_seconds: None, created_at: now(), updated_at: now(),
             completed_paths: if status == "complete" { vec![destination] } else { Vec::new() },
-            requires_pin: false, transport: "localswarm".into(), route: None,
+            requires_share_code: false, transport: "localswarm".into(), route: None,
         };
         let saved = StoredJob {
             job, manifest, host: "127.0.0.1".into(), port: 12345, owned,
             verified: vec![published; chunks], publishing: published, direct: false,
-            history_dismissed: false, cleanup: None,
+            source_hints: Vec::new(), history_dismissed: false, cleanup: None,
         };
         validate_stored(&id, &saved).unwrap();
         let store = Arc::new(Store::new(root.join("profile")).unwrap());
@@ -682,6 +682,22 @@ mod tests {
 
     fn saved(manager: &LocalSwarmManager, id: &str) -> StoredJob {
         manager.inner.state.lock().unwrap().jobs[id].clone()
+    }
+
+    #[test]
+    fn dismissed_disk_warning_preserves_terminal_ownership_across_relaunch() {
+        let root = Temp::new();
+        let (manager, id) = fixture(&root.0, 2, false, "failed");
+        let warning = crate::disk_warning::check_with_available(&root.0, Some(8), &id, None, Some(8)).unwrap_err();
+        manager.inner.state.lock().unwrap().jobs.get_mut(&id).unwrap().job.error = Some(warning);
+        manager.remove_terminal(&id).unwrap();
+        drop(manager);
+        let store = Arc::new(Store::new(root.0.join("profile")).unwrap());
+        let retained = LocalSwarmManager::saved_retained_jobs(&store).unwrap();
+        assert_eq!(retained[0].status, "failed");
+        assert!(retained[0].error.is_none());
+        let reopened = LocalSwarmManager::new(store, CancellationToken::new()).unwrap();
+        validate_stored(&id, &saved(&reopened, &id)).unwrap();
     }
 
     fn retained_import(saved: &StoredJob) -> crate::archive_source::RetainedSource {
@@ -1084,7 +1100,7 @@ mod tests {
             assert!(worker_staging.join("book.zim").exists());
             exited.send(()).unwrap();
         });
-        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel: cancel.clone(), task, progress: None });
+        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel: cancel.clone(), task, progress: None, confirmation: None });
         assert!(manager.delete_terminal(&id).await.unwrap_err().contains("worker"));
         assert!(staging.exists());
         cancel.cancel();
@@ -1106,7 +1122,7 @@ mod tests {
             let task = tokio::spawn(async {});
             manager.inner.state.lock().unwrap().running.insert(
                 id.to_string(),
-                Running { cancel: CancellationToken::new(), task, progress: None },
+                Running { cancel: CancellationToken::new(), task, progress: None, confirmation: None },
             );
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -1278,7 +1294,7 @@ mod tests {
         cancel.cancel();
         let (release, released) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move { released.await.unwrap(); });
-        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel, task, progress: None });
+        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel, task, progress: None, confirmation: None });
         let deleting = manager.clone();
         let deleting_id = id.clone();
         let caller = tokio::spawn(async move { deleting.delete_terminal(&deleting_id).await });

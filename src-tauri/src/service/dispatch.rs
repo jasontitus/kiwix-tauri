@@ -48,6 +48,7 @@ impl Service {
                 | "localswarm_inspect"
                 | "localswarm_download"
                 | "localswarm_seed"
+                | "localswarm_begin_seed_preparation" | "localswarm_acknowledge_seed_preparation"
                 | "localswarm_share_all"
                 | "edition_prepare" | "edition_download" | "edition_status"
                 | "edition_commit" | "edition_cancel" | "edition_rollback"
@@ -2199,11 +2200,16 @@ impl Service {
                 value(job)
             }
             "localswarm_inspect" => {
-                let (generation, admission) = self.localswarm_admission_token(None)?;
+                let share_code = selected_share_code(&args)?;
+                let expected = if args.get("discoveryId").is_some() {
+                    Some(args.get("admissionGeneration").and_then(Value::as_u64)
+                        .ok_or("This window's session has expired. Reopen the window to continue")?)
+                } else { None };
+                let (generation, admission) = self.localswarm_admission_token(expected)?;
                 let mut inspection = value(LocalSwarmManager::inspect(
                     self.localswarm_target(&args).await?,
                     text(&args, "swarmId")?,
-                    args.get("pin").and_then(Value::as_str),
+                    share_code,
                     admission,
                     self.store.settings()?.download_limit,
                     self.store.has_books()?,
@@ -2212,18 +2218,25 @@ impl Service {
                 Ok(inspection)
             }
             "localswarm_download" => {
+                let share_code = selected_share_code(&args)?;
                 let generation = args.get("admissionGeneration").and_then(Value::as_u64)
                     .ok_or("This window's session has expired. Reopen the window to continue")?;
                 let directory = args.get("directory").and_then(Value::as_str)
                     .map(str::to_owned).unwrap_or(self.store.settings()?.download_directory);
                 self.store.validate_portable_directory(Path::new(&directory))?;
-                value(self.localswarm_manager(Some(generation)).await?.start(
+                match self.localswarm_manager(Some(generation)).await?.start(
                     self.localswarm_target(&args).await?,
                     text(&args, "swarmId")?.to_string(),
-                    args.get("pin").and_then(Value::as_str).map(str::to_owned),
+                    share_code.map(str::to_owned),
                     PathBuf::from(directory),
                     args.get("diskSpaceAcknowledgement").and_then(Value::as_str).map(str::to_owned),
-                ).await?)
+                ).await {
+                    Ok(job) => value(job),
+                    Err(error) => match error.strip_prefix("[localswarm.alreadyInstalled] ") {
+                        Some(id) if share_code.is_some() => Ok(json!({ "existingArchiveId": id })),
+                        _ => Err(error),
+                    },
+                }
             }
             "localswarm_share_all" => {
                 crate::nearby_log!("[nearby] share all begin hotspot={:?}", args.get("hotspot"));
@@ -2295,12 +2308,29 @@ impl Service {
                 self.nearby_release_hotspot_if_unused().await?;
                 self.localswarm_status().await
             }
+            "localswarm_begin_seed_preparation" => value(self.begin_seed_preparation(&label)?),
+            "localswarm_acknowledge_seed_preparation" => {
+                value(self.accept_seed_preparation(&label, seed_preparation::preparation_id(&args)?))
+            }
             "localswarm_seed" => {
+                if args.get("pin").is_some() || args.get("shareCode").is_some() {
+                    return Err("This app generates share codes. Choose whether to require one.".into());
+                }
+                let protected = args.get("protected").and_then(Value::as_bool)
+                    .ok_or("Choose whether this book requires a share code")?;
                 let _sources = self.localswarm_sources.lock().await;
-                value(self.localswarm_manager(None).await?.seed(
-                    text(&args, "bookId")?,
-                    args.get("pin").and_then(Value::as_str).map(str::to_owned),
-                ).await?)
+                if args.get("privacyGeneration").is_some() { self.ensure_generation(&args)?; }
+                let book_id = text(&args, "bookId")?;
+                let installation = text(&args, "installationId")?;
+                let book = self.store.book(book_id)?.filter(|book| book.available && book.installation_id == installation)
+                    .ok_or("The selected library archive changed. Choose the book again.")?;
+                let id = seed_preparation::preparation_id(&args)?;
+                let manager = self.localswarm_manager(None).await?;
+                let cancel = self.claim_seed_preparation(&label, id, &manager)?;
+                match manager.seed(book, protected, cancel).await {
+                    Ok(offer) => { self.seed_prepared(&label, id)?; value(offer) }
+                    Err(error) => { self.cancel_seed_preparation(&label, Some(id)); Err(error) }
+                }
             }
             "localswarm_stop_seed" => {
                 if let Some(manager) = self.localswarm.get() {
@@ -2393,7 +2423,7 @@ impl Service {
                     let manager = self.localswarm_manager(generation).await?;
                     match command {
                         "pause_download" => manager.pause(id, false).await?,
-                        "resume_download" => manager.resume(id, args.get("pin").and_then(Value::as_str).map(str::to_owned), args.get("diskSpaceAcknowledgement").and_then(Value::as_str).map(str::to_owned)).await?,
+                        "resume_download" => manager.resume(id, selected_share_code(&args)?.map(str::to_owned), args.get("diskSpaceAcknowledgement").and_then(Value::as_str).map(str::to_owned)).await?,
                         _ => manager.pause(id, true).await?,
                     }
                 } else if id.starts_with("torrent:") {
@@ -3246,6 +3276,16 @@ impl Service {
             _ => Err(format!("Unknown application command: {command}")),
         }
     }
+}
+
+// Only omission selects an open transfer. A malformed credential (or a
+// request for the removed PIN protocol) must never select open by accident.
+fn selected_share_code(args: &Value) -> Result<Option<&str>, String> {
+    if args.get("pin").is_some() {
+        return Err("This version requires share codes for protected books. Update both devices.".into());
+    }
+    args.get("shareCode").map(|value| value.as_str().filter(|code| !code.is_empty())
+        .ok_or_else(|| "Enter the sender's share code".to_owned())).transpose()
 }
 
 /// Resolve a map catalog command's URL against the configured catalog. The

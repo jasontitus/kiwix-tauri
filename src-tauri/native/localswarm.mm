@@ -397,6 +397,8 @@ struct RouteQuery {
 
 struct Connection {
     nw_connection_t value;
+    nw_connection_group_t transportGroup = nil; // Accepted streams borrow TLS from this exact transport.
+    nw_protocol_metadata_t outgoingQUIC = nil; // Retain through failure: metadata cannot be copied after cancellation.
     nw_browser_t browser;
     nw_interface_t interface;
     std::array<nw_interface_t, 32> routes {};
@@ -406,6 +408,7 @@ struct Connection {
     RouteQuery resolve, addresses;
     std::string instance;
     bool peerToPeer = false, stopping = false, connectionStopped = false, browserStopped = true;
+    uint8_t remoteAuthReason = 0; // Only a recognized protocol enum survives metadata teardown.
     bool isolatedTransport = false;
     // Library streams own one admitted transport. Only an explicit Rust close
     // after serving has drained may retire it; stream failure alone cannot.
@@ -490,6 +493,40 @@ static bool selected_path(const SwarmConnectionHandle &handle, nw_path_t path) {
     const auto remote = copy_endpoint_address(nw_path_copy_effective_remote_endpoint(path));
     return on_link_interface(path, remote, handle->interface, handle->requiredIndex) != nil;
 }
+static nw_protocol_metadata_t quic_metadata(const SwarmConnectionHandle &handle) {
+    auto quic = nw_protocol_copy_quic_definition();
+    return handle->transportGroup ? nw_connection_group_copy_protocol_metadata(handle->transportGroup, quic)
+        : handle->value ? nw_connection_copy_protocol_metadata(handle->value, quic) : nil;
+}
+static uint8_t auth_reason(const char *reason) {
+    if (!reason) return 0;
+    // These six wire values are the entire FFI contract. Never store or log
+    // the sender's string, and never scan an unbounded close description.
+    static constexpr const char *known[] = {
+        "wrong-pin", "pin-required", "not-pin-protected", "auth-throttled", "busy", "code-retired"
+    };
+    for (uint8_t i = 0; i < std::size(known); ++i) {
+        if (!strncmp(reason, known[i], strlen(known[i]) + 1)) return i + 1;
+    }
+    return 0;
+}
+static void capture_auth_reason(const SwarmConnectionHandle &handle, nw_content_context_t context = nil) {
+    // Only outgoing swarm dials need diagnostics. The pointer is borrowed
+    // from this exact transport's metadata and never leaves the queue.
+    if (handle->remoteAuthReason || handle->instance.empty() || handle->isolatedTransport) return;
+    if (context) {
+        __attribute__((objc_precise_lifetime)) nw_protocol_metadata_t metadata =
+            nw_content_context_copy_protocol_metadata(context, nw_protocol_copy_quic_definition());
+        if (metadata) handle->remoteAuthReason = auth_reason(nw_quic_get_application_error_reason(metadata));
+        if (handle->remoteAuthReason) return;
+    }
+    if (handle->outgoingQUIC) {
+        handle->remoteAuthReason = auth_reason(nw_quic_get_application_error_reason(handle->outgoingQUIC));
+        if (handle->remoteAuthReason) return;
+    }
+    __attribute__((objc_precise_lifetime)) nw_protocol_metadata_t metadata = quic_metadata(handle);
+    if (metadata) handle->remoteAuthReason = auth_reason(nw_quic_get_application_error_reason(metadata));
+}
 static void start_connection(SwarmConnectionHandle handle) {
     handle->connectionStopped = false;
     nw_connection_set_queue(handle->value, queue());
@@ -500,16 +537,21 @@ static void start_connection(SwarmConnectionHandle handle) {
         if (state == nw_connection_state_ready) {
             handle->ready = !handle->stopping && selected_path(handle, nw_connection_copy_current_path(handle->value));
             if (!handle->ready) { cancel_connection(handle); return; }
+            if (!handle->instance.empty() && !handle->isolatedTransport) handle->outgoingQUIC = quic_metadata(handle);
             if (handle->completion) {
                 auto callback = handle->completion; handle->completion = nullptr;
                 callback(0, 0);
             }
         } else if (state == nw_connection_state_failed) {
+            capture_auth_reason(handle);
             cancel_connection(handle);
         } else if (state == nw_connection_state_cancelled) {
+            capture_auth_reason(handle);
+            handle->outgoingQUIC = nil;
             handle->connectionStopped = true;
             nw_connection_set_path_changed_handler(handle->value, nil);
             nw_connection_set_state_changed_handler(handle->value, nil);
+            handle->transportGroup = nil;
             handle->value = nil; // Break the connection/handler ownership cycle after its final callback.
             cancel_connection(handle);
         }
@@ -658,6 +700,58 @@ extern "C" AddressValue kiwix_swarm_local_address(uint64_t id) {
     });
     return address;
 }
+extern "C" bool kiwix_swarm_remote_endpoint(uint64_t id, AddressValue *ip, uint16_t *port, uint32_t *scope) {
+    auto handle = connections.get(id);
+    if (!handle) return false;
+    __block bool ok = false;
+    dispatch_sync(queue(), ^{
+        if (!handle->ready || handle->stopping || !handle->value) return;
+        auto path = nw_connection_copy_current_path(handle->value);
+        if (!path) return;
+        const auto local = copy_endpoint_address(nw_path_copy_effective_local_endpoint(path));
+        const auto remote = copy_endpoint_address(nw_path_copy_effective_remote_endpoint(path));
+        auto interface = on_link_interface(path, remote, handle->interface, handle->requiredIndex, &local);
+        if (!interface || local.family() == AF_UNSPEC || remote.family() != local.family()) return;
+        *port = ntohs(remote.v4() ? remote.v4()->sin_port : remote.v6()->sin6_port);
+        *scope = remote.v6() && IN6_IS_ADDR_LINKLOCAL(&remote.v6()->sin6_addr) ? nw_interface_get_index(interface) : 0;
+        ip->length = static_cast<uint8_t>(copy_ip_identity(remote, ip->bytes));
+        ok = *port != 0;
+    });
+    return ok;
+}
+extern "C" uint8_t kiwix_swarm_remote_auth_reason(uint64_t id) {
+    auto handle = connections.get(id);
+    if (!handle) return 0;
+    __block uint8_t reason = 0;
+    dispatch_sync(queue(), ^{
+        capture_auth_reason(handle);
+        reason = handle->remoteAuthReason;
+    });
+    return reason;
+}
+extern "C" bool kiwix_swarm_share_code_exporter(uint64_t id, uint8_t *output) {
+    auto handle = connections.get(id);
+    if (!handle) return false;
+    __block bool ok = false;
+    dispatch_sync(queue(), ^{
+        if (!handle->ready || handle->stopping || !handle->value ||
+            !selected_path(handle, nw_connection_copy_current_path(handle->value))) return;
+        auto metadata = quic_metadata(handle);
+        if (!metadata) return;
+        auto tls = nw_quic_copy_sec_protocol_metadata(metadata);
+        if (!tls) return;
+        static constexpr char label[] = "EXPORTER-LocalSwarm-share-code";
+        auto secret = sec_protocol_metadata_create_secret(tls, sizeof(label) - 1, label, 32);
+        if (!secret || dispatch_data_get_size(secret) != 32) return;
+        const void *bytes = nullptr;
+        size_t length = 0;
+        __attribute__((objc_precise_lifetime)) dispatch_data_t mapped = dispatch_data_create_map(secret, &bytes, &length);
+        if (!mapped || !bytes || length != 32) return;
+        memcpy(output, bytes, length);
+        ok = true;
+    });
+    return ok;
+}
 extern "C" bool kiwix_swarm_interface_has_address(uint32_t index, AddressValue address) {
     const auto length = address.length;
     if (!index || (length != 4 && length != 16)) return false;
@@ -737,6 +831,7 @@ extern "C" void kiwix_swarm_read(uint64_t id, size_t maximum, uint64_t request, 
         if (!handle->ready) { completion(request, -1, nil); return; }
         if (handle->readEnded) { completion(request, 0, nil); return; }
         nw_connection_receive(handle->value, 1, (uint32_t)maximum, ^(dispatch_data_t data, nw_content_context_t context, bool complete, nw_error_t error) {
+            if (error || (complete && context && nw_content_context_get_is_final(context))) capture_auth_reason(handle, context);
             if (!handle->ready) { completion(request, -1, nil); return; }
             const bool empty = !data || dispatch_data_get_size(data) == 0;
             if (error) {
@@ -878,6 +973,7 @@ extern "C" uint64_t kiwix_swarm_listen(Accepted accept, Completion ready, bool o
                 nw_connection_cancel(incoming); return;
             }
             auto request = std::make_shared<Connection>(incoming);
+            if (!listener->oneRequest) request->transportGroup = listener->groups[slot];
             const auto id = connections.insert(request);
             if (!id) {
                 nw_connection_cancel(incoming);

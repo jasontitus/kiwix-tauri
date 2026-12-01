@@ -244,6 +244,63 @@ export function errorText(error: unknown): string {
   // wrong shape across a boundary.
   if (["data", "error", "undefined", "null", "object", "[object object]"].includes(message.trim().toLowerCase()))
     return t("That action did not finish. Try again.");
+  // Only translate known authentication outcomes; do not echo a peer's
+  // diagnostics, endpoint, or any credential into these instructions.
+  switch (message) {
+    case "Share code confirmation failed":
+    case "The share code did not match; check the code and sender.":
+      return t("The share code did not match. Check the code and the sender before trying again.");
+    case "A normalized share code is required":
+    case "Enter the sender's share code":
+    case "Enter the sender's share code again to resume":
+    case "Use Get to check a protected share":
+    case "This sender requires a share code.":
+      return t("This sender requires a share code. Ask them for the code and choose their protected share.");
+    case "This book also has a protected sender. Choose Try without a code to use an open sender.":
+      return t("This book also has a protected sender. Choose Try without a code to use an open sender.");
+    case "This download is an open share; try without a code":
+    case "This source advertises an open share; try without a code":
+    case "This sender is not sharing with a code.":
+      return t("This sender is not sharing with a code. Check which share you selected.");
+    case "Stopped checking unproven senders. Check the share code with the sender and try again.":
+      return t("Stopped checking unproven senders. Check the share code with the sender and try again.");
+    case "Share code is too long":
+    case "A share code can have at most 256 letters or digits":
+    case "Share codes accept only ASCII letters, digits, spaces and hyphens":
+    case "A protected share code needs at least six letters or digits":
+      return t("Enter the sender’s code. Spaces and hyphens are optional. Use 6–256 English letters or digits.");
+    case "Invalid share-code exchange point":
+    case "Invalid share-code swarm id":
+      return t("The sender could not be verified. Check the sender and choose the share again.");
+    case "This download confirmation expired. Choose Resume again.":
+      return t("The previous storage confirmation has expired. Start over to check free space again.");
+    case "Could not securely generate a share code":
+      return t("This device could not generate a secure share code. No book was shared.");
+    case "Cannot generate a secure LocalSwarm exchange secret":
+      return t("This device could not start a secure share-code exchange. Try again.");
+    case "This download confirmation expired. Choose Get again.":
+      return t("This download confirmation expired. Choose the share again.");
+    case "The sender is limiting share-code attempts. Try again in a minute.":
+      return t("The sender is limiting share-code attempts. Try again in a minute.");
+    case "The sender is busy checking share codes. Try again in a minute.":
+      return t("The sender is busy checking share codes. Try again in a minute.");
+    case "The share code was retired. Ask the sender to share again with a new code.":
+      return t("The share code was retired. Ask the sender to share again with a new code.");
+    case "This share code has retired after too many failed attempts. Share again to generate a new code.":
+      return t("This share code has retired after too many failed attempts. Share again to generate a new code.");
+    case "The sender did not answer the share-code check. It may be limiting attempts (try again in a minute), or the share may not be protected.":
+      return t("The sender did not answer the share-code check. It may be limiting attempts (try again in a minute), or the share may not be protected.");
+    case "The sender's endpoint changed. Choose the sender again.":
+    case "Invalid LocalSwarm remote endpoint":
+    case "LocalSwarm verified remote endpoint unavailable":
+      return t("The sender’s network address could not be verified. Choose the sender again.");
+    case "LocalSwarm TLS exporter unavailable":
+      return t("This connection cannot verify a share code. Update both apps and try again.");
+    case "This version requires share codes for protected books. Update both devices.":
+      return t("This version requires share codes for protected books. Update both devices.");
+    case "The selected library archive changed. Choose the book again.":
+      return t("The selected library archive changed. Choose the book again.");
+  }
   const native = nativeCodeText(message.trim());
   if (native !== null) return native;
   if (senderVerificationFailure.test(message))

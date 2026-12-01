@@ -632,9 +632,19 @@ static bool route_query_exhaustion_stops_creation() {
     return !start_query(handle, handle->resolve, create) && creations == 1 && queryOwners.empty();
 }
 
+static bool bounded_auth_reasons() {
+    return auth_reason(nullptr) == 0 && auth_reason("") == 0 && auth_reason("wrong-pin") == 1 &&
+        auth_reason("pin-required") == 2 && auth_reason("not-pin-protected") == 3 &&
+        auth_reason("auth-throttled") == 4 && auth_reason("busy") == 5 && auth_reason("code-retired") == 6 &&
+        auth_reason("wrong-pin ") == 0 && auth_reason("code-retired: private detail") == 0;
+}
+
 int main() {
     @autoreleasepool {
         bool passed = true;
+        const bool reasons_ok = bounded_auth_reasons();
+        std::printf("{\"allowlistedAuthReasons\":%s}\n", reasons_ok ? "true" : "false");
+        passed &= reasons_ok;
         for (size_t length : {size_t(81), size_t(16 * 1024)}) {
             for (bool before : {false, true}) {
                 bool ok = retained_content_is_owned(length, before);

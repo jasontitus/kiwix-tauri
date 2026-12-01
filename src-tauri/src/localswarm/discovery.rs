@@ -47,6 +47,43 @@ pub struct Peer {
     pub library_count: Option<usize>,
 }
 
+/// `lk` and TXT names are unauthenticated. Never let a second (supposedly
+/// open) record supply the displayed title for a known protected swarm.
+fn visible_peers<'a>(peers: impl Iterator<Item = &'a Peer> + Clone) -> Vec<Peer> {
+    let protected: std::collections::HashSet<_> = peers.clone().filter(|p| p.transport == "quic" && p.locked)
+        .map(|p| p.swarm_id.as_str()).collect();
+    peers.map(|p| {
+        let mut row = p.clone();
+        if row.transport == "quic" && protected.contains(row.swarm_id.as_str()) {
+            row.name.clear(); row.name.push_str("Protected share");
+            row.publisher_name = None;
+        }
+        row
+    }).collect()
+}
+
+#[cfg(test)]
+#[test]
+fn untrusted_names_never_label_a_protected_swarm_or_its_open_impostor() {
+    let protected = Peer {
+        id: "sender".into(), peer_id: String::new(), swarm_id: "same-swarm".into(),
+        name: "Spoofed title".into(), publisher_name: Some("Spoofed sender".into()),
+        total_bytes: 8, chunk_count: 2, host: "192.0.2.2".into(), port: 1000,
+        locked: true, transport: "quic".into(), addresses: Vec::new(), library_session_id: None,
+        library_generation: None, library_count: None,
+    };
+    let open = Peer { id: "fake-open".into(), locked: false, ..protected.clone() };
+    let unrelated = Peer { swarm_id: "other".into(), name: "Open title".into(), ..open.clone() };
+    let library = Peer { transport: "library".into(), name: "Nearby library".into(), ..open.clone() };
+    let ads = [open, protected, unrelated, library];
+    let visible = visible_peers(ads.iter());
+    for p in &visible[..2] { assert_eq!(p.name, "Protected share"); assert!(p.publisher_name.is_none()); }
+    assert!(!visible[0].locked && visible[1].locked);
+    assert_eq!(visible[2].name, ads[2].name);
+    assert_eq!(visible[3].publisher_name, ads[3].publisher_name);
+    assert_eq!(visible[3].name, ads[3].name);
+}
+
 pub(super) fn valid_library_session_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
@@ -157,7 +194,7 @@ impl Discovery {
     }
     pub fn error(&self) -> Option<String> { self.error.lock().unwrap_or_else(|e| e.into_inner()).clone() }
     pub fn peers(&self) -> Vec<Peer> {
-        self.peers.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect()
+        visible_peers(self.peers.lock().unwrap_or_else(|e| e.into_inner()).values())
     }
     pub fn library_peer(&self, id: &str) -> Result<Peer, String> {
         if !self.is_browsing() { return Err("Find nearby before browsing a shared library".into()); }

@@ -76,13 +76,9 @@ readers. It uses unencrypted HTTP and visibly warns to use a trusted network.
 It is not the default app-to-app path and does not advertise a competing
 Nearby library.
 
-**Share a book instead** retains selected-archive LocalSwarm v1 interoperability.
-Its optional PIN is scoped to that compatibility offer, not ordinary library
-receiving. BitTorrent sharing remains a separate explicit action.
+**Share a book instead** offers one selected archive over LocalSwarm. For a protected offer, give the receiver the sender's eight-digit share code through a separate channel. Both peers must support current LocalSwarm share codes; older Kiwix PIN-based builds cannot send or receive protected offers with this build. Open offers, ordinary **Share all**, and BitTorrent do not use this code.
 
-The user-requested [LocalSwarm integration feedback](../../localswarm/docs/KIWIX_INTEGRATION_FEEDBACK.md)
-records protocol/API/platform boundaries and upstream capability proposals.
-That link requires the sibling checkout.
+Reference: [protected-share protocol](https://github.com/jasontitus/localswarm/blob/6963ddfbeef3ed5184a405c2316e679169fde43a/PROTOCOL.md#41-protected-shares-share-codes) and [upstream Kiwix backport inventory](https://github.com/jasontitus/localswarm/blob/6963ddfbeef3ed5184a405c2316e679169fde43a/docs/reviews/2026-11-27/kiwix-backport-inventory.md). Kiwix implements the protocol independently; updating the sibling checkout does not change the app.
 
 ### Download all
 
@@ -236,9 +232,28 @@ unknown key, so senders must not emit it to them.
 
 ## Protocol and transport
 
-The implementation follows the actual `../localswarm` Swift and Go engines, not only `PROTOCOL.md`. Protected shares require authentication before manifest/chunk access. This build's clients use message types **9–11**: the client sends a fresh nonce (type 9), the seeder answers with its own nonce and an HMAC-SHA-256 proof of the PIN over both nonces (type 10) *before* the client discloses anything PIN-derived, and the client then proves the PIN the same way (type 11). Nothing sent is the deterministic credential, so a captured frame cannot be replayed on another connection.
+Current LocalSwarm uses CPace255 (frames **12–14**) for protected offers. The two peers confirm the share code on the same QUIC connection before Kiwix exposes the manifest or serves chunks. Retired authentication frames **8–11** are not a fallback. Unprotected transfers continue to use frames **1–7**.
 
-The legacy message type **8** token — the lowercase hexadecimal SHA-256 of `swarmID + ":" + PIN` — is still accepted by this build's seeder for older clients and the reference engines, which send only that frame; it is never sent by this build's client because any peer that receives it can brute-force a short PIN offline. Consequently a PIN-protected transfer requires this build on the receiving side: an older seeder or a reference-engine seeder rejects types 9–11. A low-entropy PIN is still guessable offline by an active on-link peer that obtains one proof (any PIN-derived MAC has that property); closing it fully needs a PAKE and a negotiated protocol version. The documented message types 1–7 alone are insufficient.
+To exercise both directions against the unmodified Go reference on loopback, use a clean checkout of the pinned revision above. On a fresh Kiwix host checkout, first run `npm ci`, `npm run build`, and `npm run build:mcp` at the app root; the Rust tests need the generated frontend and host sidecar. With `source` set to the absolute path of the LocalSwarm checkout and `app` to this checkout:
+
+```sh
+(
+  set -eu
+  test "$(git -C "$source" rev-parse HEAD)" = 6963ddfbeef3ed5184a405c2316e679169fde43a
+  test -z "$(git -C "$source" status --porcelain -- peer-go)"
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  (cd "$source/peer-go" && GOWORK=off go build -mod=readonly -o "$tmp/peer" "$app/src-tauri/tests/fixtures/localswarm-reference/main.go")
+  cd "$app/src-tauri"
+  KIWIX_LOCALSWARM_REFERENCE_PEER="$tmp/peer" cargo test --locked --lib current_go_peer_open_and_protected_both_directions -- --ignored
+)
+```
+
+On 2026-12-01 this test passed on macOS against `6963ddf`: a 36,196-byte ZIM matched in both directions for open and protected offers. With a wrong code, Kiwix received no manifest and Go published no file. This covers Quinn and the reference Go engine, not Bonjour discovery, Apple’s native transport, or packaged mobile apps.
+
+The Go sender can attach a reason such as `code-retired` to a QUIC close. A separate macOS test used a Quinn sender to emit the same close (`0`, `code-retired`); Network.framework did not expose its text to the native receiver. Without a proof reply or a reason, the receiver cannot distinguish a rate limit from an unprotected offer. Try again in a minute, or ask the sender whether the offer requires a code. This is not a wrong-code verdict and does not permit falling back to an open transfer.
+
+On the macOS LAN, separate tests compared the native Network.framework exporter to Quinn for both incoming and outgoing connections. The peers obtained matching exporters on each connection, and independent connections produced different exporters. After shutdown, the native side could no longer export. The refusal test stopped after `pakeInit`. These are transport checks, not an iPhone or Android transfer result.
 
 The LocalSwarm chunk protocol uses **QUIC**: TLS 1.3, ALPN `localswarm-v1`, and exact reference shared-leaf DER pinning. Quinn uses a private Rustls provider; Apple Bonjour peers use Network.framework and the same pinned identity. macOS creates the identity in memory through public Security APIs rather than importing a key into the user's keychain. The shared identity is application gating, not individual-client authentication.
 
@@ -313,7 +328,7 @@ remains explicit.
 **Details → Share** explicitly offers one archive through the compatibility
 QUIC path; **Share as BitTorrent** remains separate.
 
-The common Downloads list exposes verified progress, errors, pause/resume/cancel and import state. `localswarm:` job IDs are distinct from swarm content addresses and archive UUIDs. Protected transfers require the PIN again after pause/restart; PINs are memory-only. Opening Nearby starts discovery; sharing, receiving, and offering still require explicit actions. Stop LocalSwarm stops discovery/offers and pauses transfers. Private and strict read-only transitions retire actual network/writer tasks before committing the mode change; they do not merely hide UI controls.
+The common Downloads list exposes verified progress, errors, pause/resume/cancel and import state. `localswarm:` job IDs are distinct from swarm content addresses and archive UUIDs. Protected transfers require the share code again after pause or restart; the code is not saved with the download. Opening Nearby starts discovery; sharing, receiving, and offering still require explicit actions. Stop LocalSwarm stops discovery/offers and pauses transfers. Private and strict read-only transitions retire actual network/writer tasks before committing the mode change.
 
 ### Discovery, sessions and temporary Wi-Fi
 
@@ -378,7 +393,7 @@ The vendored `mdns-sd` 0.17.2 fork bounds cache entries/owners/payload, reverse 
 
 ## Historical selected-file integration evidence
 
-These observations used the real app Rust service and actual reference engines, not mocked peer responses. The application was built on macOS arm64; the Linux peer was a real Alpine aarch64 QEMU VM, not a Linux build of the Tauri app.
+These observations predate the switch to CPace255. They used the real app Rust service and reference engines on macOS arm64 and an Alpine aarch64 QEMU VM. They are not evidence for the current share-code exchange or for a Linux build of the Tauri app.
 
 | Scenario | Archive bytes | Observed result |
 | --- | ---: | --- |
@@ -406,7 +421,7 @@ Final consumer/lifecycle evidence is sealed in `.native/localswarm-final-2026103
 
 ## Remaining acceptance gates
 
-- Finish broad producer/multihomed discovery acceptance. Native preflight now recovers from a wrong first interface; actual M5 success used a truthful proxy record. The reference Go hostname failure above is not counted as fixed, and preflight fallback is not post-handshake connection racing.
+- Finish broad producer/multihomed discovery acceptance. Native preflight recovered from a wrong first interface in the historical M5 run; success used a proxy record. That run did not exercise the current Go advertiser or post-handshake connection racing.
 - Packaged macOS/mobile peer flows, physical iPhone 5G and two-device routerless radio still need their own acceptance; browser/headless/native-harness evidence does not silently establish those surfaces.
 - Exercise genuine local-network OS permission denial where supported; do not treat an explicit app switch or a network timeout as OS permission evidence.
 - Windows still requires its trusted SDK and native runner. Actual Linux ARM64 GTK peer/PDF workflows passed on separately sealed binaries in `.native/linux-priority-final-20261030`; the newest consumer UI cutover has its own acceptance. Shared Rust code and Go peer interoperability are not substitutes for native execution.

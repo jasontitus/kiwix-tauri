@@ -15,7 +15,6 @@
   "Forward": "Magpadagos",
   "Title": "Titulo",
   " · {count} articles": {
-    "one": " · {count} artikulo",
     "other": " · {count} artikulo"
   },
   "0 means unlimited; otherwise use at least 16384 bytes/s.": "0 nangangahulugan na daing limitasyon; kun dai, gamiton an dai mababa sa 16384 bytes/s.",
@@ -204,11 +203,9 @@
   "Import reading list": "I-import an listahan nin babasahon",
   "Import your first archive": "I-import an saimong enot na archive",
   "Imported {count} library archives. Original files and missing-file references were preserved.": {
-    "one": "Nag-import nin {count} library archive. An mga orihinal na file asin mga reperensya kan mga nawawarang file napreserbar.",
     "other": "Nag-import nin {count} arkibo kan libreriya. An mga orihinal na file asin mga reperensya kan mga nawawarang file napreserbar."
   },
   "Imported {count} reading list entries.": {
-    "one": "Nag-importar nin {count} entry sa listahan nin babasahon.",
     "other": "Nag-importar nin {count} mga entry sa listahan nin pagbasa."
   },
   "Importing": "Pag-importar",
@@ -390,7 +387,6 @@
   "Search titles, notes and tags…": "Maghanap nin mga titulo, nota asin mga tag...",
   "Search your offline library": "Hanapon an saimong offline na libreriya",
   "Searching {count} selected archives": {
-    "one": "Naghahanap nin {count} piniling arkibo",
     "other": "Naghahanap nin {count} piniling archive"
   },
   "Searching…": "Naghahanap...",
@@ -405,7 +401,6 @@
   "Sharing is on": "An paghiras yaon sa",
   "Shortcuts": "Mga Shortcut",
   "Showing the first {count}": {
-    "one": "Ipinapahiling an enot na {count} resulta",
     "other": "Ipinapahiling an enot na {count} resulta"
   },
   "Size": "Sukol",
@@ -501,47 +496,36 @@
   "research, travel, favorites": "pagsiyasat, pagbiyahe, mga paborito",
   "{book}: {error}": "{book}: {error}",
   "{count} archives": {
-    "one": "{count} archive",
     "other": "{count} mga arkibo"
   },
   "{count} archives found": {
-    "one": "{count} archive an nakua",
     "other": "{count} arkibo an nakua"
   },
   "{count} archives on this page": {
-    "one": "{count} arkibo sa pahinang ini",
     "other": "{count} arkibo sa pahinang ini"
   },
   "{count} available": {
-    "one": "{count} libro an makukua",
     "other": "{count} libro an makukua"
   },
   "{count} characters selected": {
-    "one": "{count} karakter an pinili",
     "other": "{count} karakter an pinili"
   },
   "{count} hours remaining": {
-    "one": "{count} oras natatada",
     "other": "{count} oras na an natatada"
   },
   "{count} minutes remaining": {
-    "one": "{count} minuto na an natatada",
     "other": "{count} minutos na an natatada"
   },
   "{count} newer editions found": {
-    "one": "{count} mas bagong edisyon an nakua",
     "other": "{count} mas bagong edisyon an nakua"
   },
   "{count} results": {
-    "one": "{count} resulta",
     "other": "{count} resulta"
   },
   "{count} seconds remaining": {
-    "one": "{count} segundo an natatada",
     "other": "{count} segundo an natatada"
   },
   "{count} selected books": {
-    "one": "{count} piniling libro",
     "other": "{count} piniling libro"
   },
   "{downloaded} of {total}": "{downloaded} kan {total}",
@@ -784,11 +768,10 @@
   "Open share": "Buksan an paghiras",
   "Optional share PIN": "Opsyonal na PIN nin paghiras",
   "PIN protected": "Protektado kan PIN",
+  "Protected share": "Protektadong paghiras",
   "Resume “{name}”": "Ipadagos an “{name}”",
-  "Share PIN": "Ihiras an PIN",
   "Share “{name}”?": "Ihiras an “{name}”?",
   "Stopping…": "Nag-uuntok...",
-  "This protected share needs its PIN again. PINs are never saved between sessions.": "An protektadong share na ini nangangaipo giraray kan saiyang PIN. An mga PIN dai nanggad nai-save sa pag-ultanan kan mga sesyon.",
   "This share is not a supported ZIM archive or split archive.": "An paghiras na ini bakong suportadong ZIM archive o split archive.",
   "Working…": "Nagtatrabaho...",
   "Working… Large archives may take time to prepare.": "Nagtatrabaho... An darakulang arkibo tibaad kaipuhan nin panahon tanganing mag-andam.",
@@ -1279,23 +1262,18 @@
   "Turn on Wi-Fi and connect both devices to the same network, or create a hotspot. Internet access is not required.": "I-on an Wi-Fi asin ikonekta an duwang aparato sa parehong network, o maggibo nin hotspot. Dai kaipuhan an access sa internet.",
   "Waiting for network status. Try again when the connection is ready.": "Naghahalat kan estado kan network. Probaran giraray kun andam na an koneksyon.",
   "Showing {shown} of approximately {count} matches.": {
-    "one": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap.",
     "other": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap."
   },
   "Showing {shown} of approximately {count} matches by title prefix.": {
-    "one": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap sa paagi nin titulong prefix.",
     "other": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap sa paagi nin titulong prefix."
   },
   "About {count} results": {
-    "one": "Mga {count} resulta nin paghanap",
     "other": "Mga {count} resulta nin paghanap"
   },
   "{count} archives moved.": {
-    "one": "{count} archive file an ibinalyo.",
     "other": "{count} file kan archive an ibinalyo."
   },
   "{count} imported or unavailable archives left unchanged.": {
-    "one": "{count} inimportar o dai makukua na sagunson nin arkibo dai nabago.",
     "other": "{count} na inimportar o dai makukua na mga sagunson nin arkibo an dai nabago."
   }
 }

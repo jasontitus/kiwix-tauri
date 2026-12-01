@@ -1,0 +1,4 @@
+RustCrypto crypto-bigint 0.7.11 — Apache-2.0 OR MIT.
+Published source: https://crates.io/crates/crypto-bigint/0.7.11
+Upstream revision: https://github.com/RustCrypto/crypto-bigint/commit/6447487610c531bc0d956812fc6e1f6f3f3e3c64
+Published archive SHA-256: 914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82

@@ -1,11 +1,11 @@
 //! Private, exact-pinned QUIC transport. The shared identity is not publisher trust.
 #![forbid(unsafe_code)]
-use super::protocol::{self, Manifest, Message};
+use super::admission::{self, ReceiverAttempts, SeedLimiter};
+use super::protocol::{self, share_code, Manifest, Message};
 use crate::transfer_policy::{self, LocalBinding};
 use quinn::{Connection, Endpoint};
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, Mutex, atomic::{AtomicU64, AtomicUsize, Ordering}};
@@ -305,10 +305,11 @@ pub(super) fn transient_transport_failure(error: &str) -> bool {
 
 // The type is read before allocating, and payload receives are rate-limited in
 // small pieces. Waiting for our own bandwidth budget never consumes an I/O deadline.
+#[cfg(test)]
 async fn receive(recv: &mut RecvStream, cancel: &CancellationToken, budget: &RateBudget,
     expected_chunk: Option<(&Manifest, u32)>, allowed: &[u8]) -> Result<Message, String>
 {
-    let message = receive_frame(recv, cancel, budget, expected_chunk, allowed, true).await?;
+    let message = receive_frame(recv, cancel, budget, expected_chunk, allowed, true, &mut FrameControls::default()).await?;
     if let (Some((manifest, index)), Message::ChunkResponse { data, .. }) = (expected_chunk, &message) {
         let measured = super::profile::start();
         let matches = chunk_matches(data, &manifest.chunk_hashes[index as usize]);
@@ -318,11 +319,24 @@ async fn receive(recv: &mut RecvStream, cancel: &CancellationToken, budget: &Rat
     Ok(message)
 }
 
-// Framing only: a chunk payload is returned before its SHA-256 check, which
-// `receive` performs and which the receive loop runs on the blocking pool while
-// the next response is read.
-async fn receive_frame(recv: &mut RecvStream, cancel: &CancellationToken, budget: &RateBudget,
-    expected_chunk: Option<(&Manifest, u32)>, allowed: &[u8], header_deadline: bool) -> Result<Message, String>
+/// A future extension is not progress. Its count and byte allowance span
+/// intervening controls; the request dispatcher owns post-auth request time.
+#[derive(Default)]
+struct FrameControls {
+    count: usize,
+    discarded: usize,
+    discard_deadline: Option<tokio::time::Instant>,
+}
+impl FrameControls {
+    fn control(&mut self) -> Result<(), String> {
+        self.count += 1;
+        if self.count > MAX_CONTROLS { return Err("LocalSwarm control message flood".into()); }
+        Ok(())
+    }
+}
+
+async fn frame_header(recv: &mut RecvStream, cancel: &CancellationToken, header_deadline: bool)
+    -> Result<(usize, u8), String>
 {
     let mut length = [0; 4];
     if header_deadline { read_exact(recv, &mut length, cancel).await?; }
@@ -334,18 +348,65 @@ async fn receive_frame(recv: &mut RecvStream, cancel: &CancellationToken, budget
     }
     let length = u32::from_be_bytes(length) as usize;
     if length == 0 || length > protocol::MAX_FRAME { return Err("Invalid LocalSwarm frame length".into()); }
-    let mut kind = [0]; read_exact(recv, &mut kind, cancel).await?;
-    if length > protocol::body_cap(kind[0])? { return Err("LocalSwarm frame exceeds type limit".into()); }
-    if !allowed.contains(&kind[0]) { return Err("Unexpected LocalSwarm frame for this session phase".into()); }
-    if kind[0] == 3 {
-        let mut json_len = [0; 4]; read_exact(recv, &mut json_len, cancel).await?;
-        let count = u32::from_be_bytes(json_len) as usize;
-        if count > protocol::MAX_MANIFEST || length != 5 + count { return Err("Invalid manifest frame length".into()); }
-        let mut json = vec![0; count];
-        for piece in json.chunks_mut(PIECE) { read_exact(recv, piece, cancel).await?; }
-        return Ok(Message::ManifestResponse(json));
+    let mut kind = [0];
+    read_exact(recv, &mut kind, cancel).await?;
+    Ok((length, kind[0]))
+}
+
+async fn expected_header(recv: &mut RecvStream, cancel: &CancellationToken,
+    expected_chunk: Option<(&Manifest, u32)>, allowed: &[u8], header_deadline: bool,
+    controls: &mut FrameControls) -> Result<(usize, u8), String>
+{
+    loop {
+        let header = frame_header(recv, cancel, header_deadline);
+        let (length, kind) = if let Some(deadline) = controls.discard_deadline {
+            if tokio::time::Instant::now() >= deadline { return Err("LocalSwarm extension deadline exceeded".into()); }
+            tokio::time::timeout_at(deadline, header).await.map_err(|_| "LocalSwarm extension deadline exceeded")??
+        } else { header.await? };
+        // Retired authentication types return an error, never the unknown case.
+        if let Some(cap) = protocol::body_cap(kind)? {
+            if !allowed.contains(&kind) { return Err("Unexpected LocalSwarm frame for this session phase".into()); }
+            if length > cap { return Err("LocalSwarm frame exceeds type limit".into()); }
+            return Ok((length, kind));
+        }
+        controls.control()?;
+        // Never discard more bytes in total than one frame this phase needs;
+        // in particular never use the global 64 MiB ceiling for a hello.
+        let mut cap = 0;
+        for &ty in allowed {
+            let bound = if ty == 7 {
+                let (manifest, index) = expected_chunk.ok_or("Unsolicited chunk response")?;
+                77 + manifest.chunk_len(index)?
+            } else { protocol::body_cap(ty)?.ok_or("Invalid session frame type")? };
+            cap = cap.max(bound);
+        }
+        controls.discarded += length;
+        if controls.discarded > cap { return Err("LocalSwarm extension exceeds session limit".into()); }
+        // For normal responses, discarded extensions cannot renew the deadline.
+        // On a seeder's request channel the dispatcher instead owns a potentially
+        // chunk-sized allowance. Bound this extension body, not the next header.
+        let deadline = if header_deadline {
+            *controls.discard_deadline.get_or_insert_with(|| tokio::time::Instant::now() + IO_TIMEOUT)
+        } else { tokio::time::Instant::now() + IO_TIMEOUT };
+        tokio::time::timeout_at(deadline, async {
+            let mut scratch = [0; 1024];
+            let mut remaining = length - 1;
+            while remaining != 0 {
+                let count = remaining.min(scratch.len());
+                read_exact(recv, &mut scratch[..count], cancel).await?;
+                remaining -= count;
+            }
+            Ok::<_, String>(())
+        }).await.map_err(|_| "LocalSwarm extension deadline exceeded")??;
     }
-    if kind[0] == 7 {
+}
+
+// Framing only: the chunk consumer separately verifies its SHA-256.
+async fn receive_frame(recv: &mut RecvStream, cancel: &CancellationToken, budget: &RateBudget,
+    expected_chunk: Option<(&Manifest, u32)>, allowed: &[u8], header_deadline: bool, controls: &mut FrameControls) -> Result<Message, String>
+{
+    let (length, kind) = expected_header(recv, cancel, expected_chunk, allowed, header_deadline, controls).await?;
+    if kind == 7 {
         let (manifest, expected) = expected_chunk.ok_or("Unsolicited chunk response")?;
         let mut sid_len = [0; 4]; read_exact(recv, &mut sid_len, cancel).await?;
         if u32::from_be_bytes(sid_len) != 64 || length < 77 { return Err("Malformed chunk response".into()); }
@@ -371,7 +432,11 @@ async fn receive_frame(recv: &mut RecvStream, cancel: &CancellationToken, budget
         // never handed to the writer before that check passes.
         return Ok(Message::ChunkResponse { swarm_id: manifest.swarm_id.clone(), index, data });
     }
-    let mut body = vec![0; length]; body[0] = kind[0];
+    read_control(recv, cancel, length, kind).await
+}
+
+async fn read_control(recv: &mut RecvStream, cancel: &CancellationToken, length: usize, kind: u8) -> Result<Message, String> {
+    let mut body = vec![0; length]; body[0] = kind;
     read_exact(recv, &mut body[1..], cancel).await?;
     Message::decode(&body)
 }
@@ -538,7 +603,7 @@ impl Session {
         Ok(ChunkPipeline {
             session: self,
             outstanding: indices.iter().copied().collect(),
-            controls: 0,
+            controls: FrameControls::default(),
             heartbeat,
         })
     }
@@ -549,7 +614,7 @@ impl Drop for Session { fn drop(&mut self) { self.close(); } }
 pub(super) struct ChunkPipeline<'a> {
     session: &'a mut Session,
     outstanding: std::collections::VecDeque<u32>,
-    controls: usize,
+    controls: FrameControls,
     heartbeat: tokio::time::Interval,
 }
 impl ChunkPipeline<'_> {
@@ -581,12 +646,11 @@ impl ChunkPipeline<'_> {
     async fn read(&mut self) -> Result<Option<(u32, Vec<u8>)>, String> {
         let Some(&index) = self.outstanding.front() else { return Ok(None) };
         loop {
-            if self.controls >= MAX_CONTROLS { return Err("LocalSwarm control message flood".into()); }
             let measured = super::profile::start();
             let message = {
                 let session = &mut *self.session;
                 let pending = receive_frame(&mut session.recv, &session.cancel, &session.budget,
-                    Some((&session.manifest, index)), &[4, 5, 7], true);
+                    Some((&session.manifest, index)), &[4, 5, 7], true, &mut self.controls);
                 tokio::pin!(pending);
                 loop {
                     tokio::select! {
@@ -599,16 +663,16 @@ impl ChunkPipeline<'_> {
             match message {
                 Message::ChunkResponse { data, .. } => {
                     self.outstanding.pop_front();
-                    self.controls = 0;
+                    self.controls = FrameControls::default();
                     return Ok(Some((index, data)));
                 }
                 Message::Bitfield { swarm_id, bits } if swarm_id == self.session.manifest.swarm_id && bits.len() == self.session.available.len() => {
                     self.session.available = Arc::new(bits);
-                    self.controls += 1;
+                    self.controls.control()?;
                 }
                 Message::Have { swarm_id, index: have } if swarm_id == self.session.manifest.swarm_id && (have as usize) < self.session.available.len() => {
                     Arc::make_mut(&mut self.session.available)[have as usize] = true;
-                    self.controls += 1;
+                    self.controls.control()?;
                 }
                 _ => return Err("Unexpected LocalSwarm message while fetching chunk".into()),
             }
@@ -762,11 +826,25 @@ pub(super) async fn pipeline_task(source: usize, mut session: Session,
     session
 }
 
+/// A user action owns its attempt budget across dial targets, inspections and redials.
+#[derive(Clone, Copy)]
+pub(super) struct ClientAuth<'a> {
+    pub code: &'a str,
+    pub record: &'a str,
+    /// A proven-target dial must not acquire a new guess if its alias moved.
+    pub expected: Option<SocketAddr>,
+    pub attempt: &'a ReceiverAttempts,
+}
+
 #[cfg(test)]
 pub async fn connect(host: &str, port: u16, swarm_id: &str, pin: Option<&str>, peer_id: &str,
     cancel: CancellationToken, download_budget: Arc<RateBudget>) -> Result<Session, String>
 {
-    connect_with_route(host, port, swarm_id, pin, peer_id, cancel, download_budget, false).await
+    let attempt = ReceiverAttempts::default();
+    let normalized = pin.filter(|code| !code.is_empty()).map(share_code::normalize_seed_code)
+        .transpose()?.map(zeroize::Zeroizing::new);
+    let auth = normalized.as_ref().map(|code| ClientAuth { code, record: host, expected: None, attempt: &attempt });
+    connect_with_route(host, port, swarm_id, auth, peer_id, cancel, download_budget, false, None).await
 }
 
 /// `direct` is the Apple-only Nearby preference: try the AWDL/peer-to-peer
@@ -774,16 +852,16 @@ pub async fn connect(host: &str, port: u16, swarm_id: &str, pin: Option<&str>, p
 /// link policy, and non-Apple transports ignore it because they have no
 /// equivalent peer-to-peer route.
 #[expect(clippy::too_many_arguments, reason = "Transport boundary keeps endpoint, handshake credentials, cancellation, shared rate budget and Apple route preference explicit")]
-pub async fn connect_with_route(host: &str, port: u16, swarm_id: &str, pin: Option<&str>, peer_id: &str,
-    cancel: CancellationToken, download_budget: Arc<RateBudget>, direct: bool) -> Result<Session, String>
+pub(super) async fn connect_with_route(host: &str, port: u16, swarm_id: &str, auth: Option<ClientAuth<'_>>, peer_id: &str,
+    cancel: CancellationToken, download_budget: Arc<RateBudget>, direct: bool, connected: Option<&CancellationToken>) -> Result<Session, String>
 {
     if !protocol::valid_hash(swarm_id) || !protocol::valid_peer_id(peer_id) || port == 0
         || host.is_empty() || host.len() > 253 || host.chars().any(char::is_control)
-        || pin.is_some_and(|pin| pin.len() > 1024)
+        || auth.is_some_and(|auth| auth.code.len() > 1024)
     { return Err("Invalid LocalSwarm connection details".into()); }
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if host.starts_with("bonjour:") || host.starts_with("bonjour-lan:") {
-        return connect_apple(host, port, swarm_id, pin, peer_id, cancel, download_budget, direct).await;
+        return connect_apple(host, port, swarm_id, auth, peer_id, cancel, download_budget, direct, connected).await;
     }
     let _ = direct;
     let target = (host.to_string(), port);
@@ -811,10 +889,14 @@ pub async fn connect_with_route(host: &str, port: u16, swarm_id: &str, pin: Opti
             }) => result?,
         }
     };
-    let (endpoint, connection, binding) = connect_addresses(&addresses, &cancel, client_config()?, policy_revision, local_revision).await?;
+    let (endpoint, connection, binding) = dial_addresses(&addresses, &cancel, client_config()?, policy_revision, local_revision, true).await?;
+    if let Some(connected) = connected { connected.cancel(); }
     let result = peer_guarded(binding, connection.remote_address().ip(), policy_revision, local_revision, async {
-        let (send, recv) = guarded(&cancel, async { connection.open_bi().await.map_err(|e| e.to_string()) }).await?;
-        handshake(SendStream::Quinn(send), RecvStream::Quinn(recv), swarm_id, pin, peer_id, &cancel, &download_budget).await
+        let (send, recv) = guarded(&cancel, async { connection.open_bi().await.map_err(|e| {
+            quinn_auth_error(&e).map_or_else(|| format!("LocalSwarm stream open failed: {e}"), str::to_owned)
+        }) }).await?;
+        handshake(SendStream::Quinn(send), RecvStream::Quinn(recv), Channel::Quinn(&connection),
+            swarm_id, auth.map(|auth| (auth, target.0.as_str())), peer_id, &cancel, &download_budget).await
     }).await;
     match result {
         Ok((send, recv, manifest, available, heartbeat)) => {
@@ -849,6 +931,7 @@ pub async fn connect_with_route(host: &str, port: u16, swarm_id: &str, pin: Opti
                 target: Some(target), route })
         },
         Err(error) => {
+            let error = Channel::Quinn(&connection).classify_io(error);
             connection.close(0u32.into(), b"protocol error"); endpoint.close(0u32.into(), b"protocol error");
             endpoint.wait_idle().await;
             Err(error)
@@ -856,75 +939,203 @@ pub async fn connect_with_route(host: &str, port: u16, swarm_id: &str, pin: Opti
     }
 }
 
-async fn handshake(mut send: SendStream, mut recv: RecvStream, swarm_id: &str, pin: Option<&str>, peer_id: &str,
-    cancel: &CancellationToken, download_budget: &RateBudget)
+/// The exporter and peer address must come from the same ready connection as
+/// the two streams. Never use discovery fields or the unvalidated QUIC Initial.
+#[derive(Clone, Copy)]
+enum Channel<'a> {
+    Quinn(&'a Connection),
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    Apple(&'a super::apple_transport::Connection),
+}
+impl Channel<'_> {
+    fn remote(self) -> Result<SocketAddr, String> {
+        match self {
+            Self::Quinn(connection) => Ok(connection.remote_address()),
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Apple(connection) => connection.remote_endpoint(),
+        }
+    }
+    fn exporter(self) -> Result<[u8; 32], String> {
+        match self {
+            Self::Quinn(connection) => {
+                let mut exporter = [0; 32];
+                connection.export_keying_material(&mut exporter, share_code::EXPORTER_LABEL, b"")
+                    .map_err(|_| "LocalSwarm TLS exporter unavailable")?;
+                Ok(exporter)
+            }
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Apple(connection) => connection.share_code_exporter(),
+        }
+    }
+    fn remote_auth_error(self) -> Option<&'static str> {
+        match self {
+            Self::Quinn(connection) => quinn_auth_error(&connection.close_reason()?),
+            #[cfg(any(target_os = "ios", target_os = "macos"))]
+            Self::Apple(connection) => auth_reason_message(connection.remote_auth_reason()?),
+        }
+    }
+    fn classify_io(self, error: String) -> String {
+        if transient_transport_failure(&error) || error == "LocalSwarm peer made no progress"
+            || error == NO_PROOF_REPLY || error.starts_with("LocalSwarm stream open failed: ") {
+            self.remote_auth_error().map_or(error, str::to_owned)
+        } else { error }
+    }
+}
+
+fn quinn_auth_error(error: &quinn::ConnectionError) -> Option<&'static str> {
+    match error {
+        quinn::ConnectionError::ApplicationClosed(close) => auth_reason_message(&close.reason),
+        _ => None,
+    }
+}
+
+const AUTH_REASONS: &[(&[u8], &str)] = &[
+    (b"wrong-pin", "The share code did not match; check the code and sender."),
+    (b"pin-required", "This sender requires a share code."),
+    (b"not-pin-protected", "This sender is not sharing with a code."),
+    (b"auth-throttled", "The sender is limiting share-code attempts. Try again in a minute."),
+    (b"busy", "The sender is busy checking share codes. Try again in a minute."),
+    (b"code-retired", "The share code was retired. Ask the sender to share again with a new code."),
+];
+const NO_PROOF_REPLY: &str = "The sender did not answer the share-code check. It may be limiting attempts (try again in a minute), or the share may not be protected.";
+
+pub(super) fn auth_reason_message(reason: &[u8]) -> Option<&'static str> {
+    AUTH_REASONS.iter().find(|&&(wire, _)| wire == reason).map(|&(_, message)| message)
+}
+
+pub(super) fn auth_refusal(error: &str) -> bool {
+    matches!(error, "Share code confirmation failed" | NO_PROOF_REPLY) || AUTH_REASONS.iter().any(|&(_, message)| message == error)
+}
+
+#[derive(Default)]
+struct InitialAvailability {
+    bits: Option<Vec<bool>>,
+    haves: Vec<u32>,
+}
+impl InitialAvailability {
+    /// Availability may precede a proof or manifest; it is never itself
+    /// evidence of a correct code, a matching manifest, or download progress.
+    fn observe(&mut self, message: Message, sid: &str) -> Result<(), String> {
+        match message {
+            Message::Bitfield { swarm_id, bits } if swarm_id == sid && self.bits.is_none() => self.bits = Some(bits),
+            Message::Have { swarm_id, index } if swarm_id == sid => self.haves.push(index),
+            _ => return Err("Unexpected LocalSwarm availability before manifest".into()),
+        }
+        Ok(())
+    }
+}
+
+async fn auth_until<T>(deadline: tokio::time::Instant, operation: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    if tokio::time::Instant::now() >= deadline { return Err("LocalSwarm peer made no progress".into()); }
+    tokio::time::timeout_at(deadline, operation).await.map_err(|_| "LocalSwarm peer made no progress")?
+}
+
+async fn receive_manifest(recv: &mut RecvStream, cancel: &CancellationToken, sid: &str,
+    availability: &mut InitialAvailability, deadline: tokio::time::Instant) -> Result<Manifest, String>
+{
+    let count = auth_until(deadline, async {
+        let mut controls = FrameControls::default();
+        loop {
+            let (length, kind) = expected_header(recv, cancel, None, &[3, 4, 5], true, &mut controls).await?;
+            if kind == 3 {
+                let mut count = [0; 4];
+                read_exact(recv, &mut count, cancel).await?;
+                let count = u32::from_be_bytes(count) as usize;
+                if count > protocol::MAX_MANIFEST || length != 5 + count { return Err("Invalid manifest frame length".to_owned()); }
+                return Ok(count);
+            }
+            controls.control()?;
+            availability.observe(read_control(recv, cancel, length, kind).await?, sid)?;
+        }
+    }).await?;
+    // The bounded body can be large. A timely length-checked header ends
+    // authentication; each piece now has its own progress timeout.
+    let mut json = vec![0; count];
+    for piece in json.chunks_mut(PIECE) { read_exact(recv, piece, cancel).await?; }
+    let manifest = Manifest::from_json(&json)?;
+    if manifest.swarm_id != sid { return Err("LocalSwarm manifest swarm mismatch".into()); }
+    Ok(manifest)
+}
+
+#[expect(clippy::too_many_arguments, reason = "The ready connection supplies the exporter and authenticated remote endpoint of these streams")]
+async fn handshake(mut send: SendStream, mut recv: RecvStream, channel: Channel<'_>, swarm_id: &str,
+    auth: Option<(ClientAuth<'_>, &str)>, peer_id: &str, cancel: &CancellationToken, download_budget: &RateBudget)
     -> Result<(SendStream, RecvStream, Manifest, Vec<bool>, Vec<u8>), String>
 {
-    send_message(&mut send, &Message::Handshake { peer_id: peer_id.into(), swarm_id: swarm_id.into() }, cancel).await?;
-    match receive(&mut recv, cancel, download_budget, None, &[1]).await? {
+    // One deadline across controls, ignored extensions and the handshake.
+    let deadline = tokio::time::Instant::now() + IO_TIMEOUT;
+    auth_until(deadline, send_message(&mut send, &Message::Handshake { peer_id: peer_id.into(), swarm_id: swarm_id.into() }, cancel)).await?;
+    match auth_until(deadline, receive_frame(&mut recv, cancel, download_budget, None, &[1], true, &mut FrameControls::default())).await? {
         Message::Handshake { swarm_id: sid, peer_id } if sid == swarm_id && protocol::valid_peer_id(&peer_id) => {},
         _ => return Err("LocalSwarm peer did not handshake for the requested swarm".into()),
     }
-    let mut availability = None;
-    let mut early_haves = Vec::new();
-    if let Some(pin) = pin.filter(|value| !value.is_empty()) {
-        // The seeder proves the PIN before this client discloses anything
-        // derived from it, so an endpoint that impersonates the dialed address
-        // learns nothing it can verify offline. Both proofs are bound to fresh
-        // per-connection nonces and cannot be replayed.
-        let client_nonce = protocol::auth_nonce()?;
-        send_message(&mut send, &Message::AuthChallenge { swarm_id: swarm_id.into(), nonce: client_nonce }, cancel).await?;
-        // The seeder advertises its availability before it reads the challenge,
-        // so those controls are collected here rather than rejected.
-        let mut proof = None;
-        for _ in 0..MAX_CONTROLS {
-            match receive(&mut recv, cancel, download_budget, None, &[4, 5, 10]).await? {
-                Message::AuthProof { swarm_id: sid, nonce, proof: value } if sid == swarm_id => { proof = Some((nonce, value)); break; }
-                Message::Bitfield { swarm_id: sid, bits } if sid == swarm_id && availability.is_none() => availability = Some(bits),
-                Message::Have { swarm_id: sid, index } if sid == swarm_id => early_haves.push(index),
-                _ => return Err("Unexpected LocalSwarm message before the PIN proof".into()),
+    let mut availability = InitialAvailability::default();
+    let heartbeat = if let Some((auth, dial_host)) = auth {
+        let exporter = channel.exporter()?;
+        let endpoint = admission::canonical(channel.remote()?);
+        if auth.expected.is_some_and(|expected| admission::canonical(expected) != endpoint) {
+            return Err(admission::ENDPOINT_CHANGED.into());
+        }
+        // Acquire before exposing even Ya. Each reconnect and each actual
+        // endpoint in an address race needs its own online guess admission.
+        let lease = auth.attempt.begin_at(auth.record, endpoint, dial_host)?;
+        let (exchange, session_id, share) = share_code::ClientExchange::start(auth.code, swarm_id, &exporter)?;
+        auth_until(deadline, send_message(&mut send, &Message::PakeInit { swarm_id: swarm_id.into(), session_id, share }, cancel)).await?;
+        let mut controls = FrameControls::default();
+        let (share, tag) = loop {
+            let message = tokio::select! {
+                biased;
+                _ = lease.revoked() => return Err(admission::LIMIT.into()),
+                result = auth_until(deadline,
+                    receive_frame(&mut recv, cancel, download_budget, None, &[4, 5, 13], true, &mut controls)) => result,
             }
-        }
-        let (server_nonce, proof) = proof.ok_or("LocalSwarm peer did not prove the shared PIN")?;
-        if !constant_time_eq(&proof, &protocol::pin_proof(pin, "server", swarm_id, &client_nonce, &server_nonce)) {
-            return Err("LocalSwarm peer did not prove the shared PIN".into());
-        }
-        send_message(&mut send, &Message::AuthResponse {
-            swarm_id: swarm_id.into(),
-            proof: protocol::pin_proof(pin, "client", swarm_id, &client_nonce, &server_nonce),
-        }, cancel).await?;
-    }
-    send_message(&mut send, &Message::ManifestRequest { swarm_id: swarm_id.into() }, cancel).await?;
-    let mut manifest = None;
-    for _ in 0..MAX_CONTROLS {
-        match receive(&mut recv, cancel, download_budget, None, &[3, 4, 5]).await? {
-            Message::ManifestResponse(json) => {
-                let value = Manifest::from_json(&json)?;
-                if value.swarm_id != swarm_id { return Err("LocalSwarm manifest swarm mismatch".into()); }
-                manifest = Some(value); break;
+                .map_err(|error| {
+                    if transient_transport_failure(&error) || error == "LocalSwarm peer made no progress" {
+                        NO_PROOF_REPLY.to_owned()
+                    } else { error }
+                })?;
+            if let Message::PakeReply { swarm_id: sid, share, tag } = message {
+                if sid != swarm_id { return Err("Cross-swarm LocalSwarm exchange".into()); }
+                break (share, tag);
             }
-            Message::Bitfield { swarm_id: sid, bits } if sid == swarm_id && availability.is_none() => availability = Some(bits),
-            Message::Have { swarm_id: sid, index } if sid == swarm_id => early_haves.push(index),
-            _ => return Err("Unexpected LocalSwarm message before manifest".into()),
-        }
-    }
-    let manifest = manifest.ok_or("LocalSwarm control message flood before manifest")?;
-    let mut available = availability.unwrap_or_else(|| vec![false; manifest.chunk_hashes.len()]);
+            controls.control()?;
+            availability.observe(message, swarm_id)?;
+        };
+        let tag = lease.verify(|| exchange.finish(&share, &tag))?;
+        // Protected seeders advertise their bit count before their reply. Use
+        // it to report an empty local bitfield without asking for private
+        // metadata first; validate the count against the verified manifest.
+        let count = availability.bits.as_ref().ok_or("Protected sender did not advertise its bitfield")?.len();
+        auth_until(deadline, send_message(&mut send, &Message::PakeConfirm { swarm_id: swarm_id.into(), tag }, cancel)).await?;
+        let heartbeat = Message::Bitfield { swarm_id: swarm_id.into(), bits: vec![false; count] }.encode()?;
+        auth_until(deadline, write_all(&mut send, &heartbeat, cancel)).await?;
+        Some(heartbeat)
+    } else { None };
+    auth_until(deadline, send_message(&mut send, &Message::ManifestRequest { swarm_id: swarm_id.into() }, cancel)).await?;
+    let manifest = receive_manifest(&mut recv, cancel, swarm_id, &mut availability, deadline).await?;
+    let mut available = availability.bits.unwrap_or_else(|| vec![false; manifest.chunk_hashes.len()]);
     if available.len() != manifest.chunk_hashes.len() { return Err("LocalSwarm bitfield count does not match manifest".into()); }
-    for index in early_haves { *available.get_mut(index as usize).ok_or("Out-of-range LocalSwarm have")? = true; }
-    let heartbeat = Message::Bitfield { swarm_id: swarm_id.into(), bits: vec![false; manifest.chunk_hashes.len()] }.encode()?;
-    write_all(&mut send, &heartbeat, cancel).await?;
+    for index in availability.haves { *available.get_mut(index as usize).ok_or("Out-of-range LocalSwarm have")? = true; }
+    let heartbeat = match heartbeat {
+        Some(heartbeat) => heartbeat,
+        None => {
+            let frame = Message::Bitfield { swarm_id: swarm_id.into(), bits: vec![false; manifest.chunk_hashes.len()] }.encode()?;
+            write_all(&mut send, &frame, cancel).await?;
+            frame
+        }
+    };
     Ok((send, recv, manifest, available, heartbeat))
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 #[expect(clippy::too_many_arguments, reason = "Apple transport dispatch preserves the cross-platform endpoint, authentication, cancellation, budget and route-preference contract")]
-async fn connect_apple(host: &str, port: u16, swarm_id: &str, pin: Option<&str>, peer_id: &str,
-    cancel: CancellationToken, download_budget: Arc<RateBudget>, direct: bool) -> Result<Session, String>
+async fn connect_apple(host: &str, port: u16, swarm_id: &str, auth: Option<ClientAuth<'_>>, peer_id: &str,
+    cancel: CancellationToken, download_budget: Arc<RateBudget>, direct: bool, connected: Option<&CancellationToken>) -> Result<Session, String>
 {
     let (connection, route) = super::apple_transport::Connection::connect(host, &cancel, direct).await?;
+    if let Some(connected) = connected { connected.cancel(); }
     let result = handshake(SendStream::Apple(connection.clone()), RecvStream::Apple(connection.clone()),
-        swarm_id, pin, peer_id, &cancel, &download_budget).await;
+        Channel::Apple(&connection), swarm_id, auth.map(|auth| (auth, host)), peer_id, &cancel, &download_budget).await;
     match result {
         Ok((send, recv, manifest, available, heartbeat)) => {
             let policy_cancel = CancellationToken::new();
@@ -944,11 +1155,21 @@ async fn connect_apple(host: &str, port: u16, swarm_id: &str, pin: Option<&str>,
                 binding: None, policy_revision: 0, local_revision: 0, policy_cancel, policy_task: Mutex::new(Some(task)),
                 target: Some((host.to_string(), port)), route })
         }
-        Err(error) => { connection.shutdown().await; Err(error) }
+        Err(error) => {
+            let error = Channel::Apple(&connection).classify_io(error);
+            connection.shutdown().await;
+            Err(error)
+        }
     }
 }
 
 pub(super) async fn connect_addresses(addresses: &[SocketAddr], cancel: &CancellationToken, config: quinn::ClientConfig, revision: u64, local_revision: u64)
+    -> Result<(Endpoint, Connection, LocalBinding), String>
+{
+    dial_addresses(addresses, cancel, config, revision, local_revision, false).await
+}
+
+async fn dial_addresses(addresses: &[SocketAddr], cancel: &CancellationToken, config: quinn::ClientConfig, revision: u64, local_revision: u64, swarm: bool)
     -> Result<(Endpoint, Connection, LocalBinding), String>
 {
     let mut last_error = "LocalSwarm host has no usable address".to_string();
@@ -1002,7 +1223,10 @@ pub(super) async fn connect_addresses(addresses: &[SocketAddr], cancel: &Cancell
             _ = cancel.cancelled() => Err("LocalSwarm operation cancelled".to_string()),
             value = tokio::time::timeout(Duration::from_secs(8), attempt) => value
                 .map_err(|_| "LocalSwarm connect timed out".to_string())
-                .and_then(|v| v.map_err(|e| format!("LocalSwarm QUIC connection failed: {e}"))),
+                .and_then(|v| v.map_err(|e| {
+                    swarm.then(|| quinn_auth_error(&e)).flatten()
+                        .map_or_else(|| format!("LocalSwarm QUIC connection failed: {e}"), str::to_owned)
+                })),
         };
         match result {
             Ok(connection) => {
@@ -1022,6 +1246,7 @@ pub(super) async fn connect_addresses(addresses: &[SocketAddr], cancel: &Cancell
             Err(error) => {
                 crate::nearby_log!("[nearby] {address} failed: {error}");
                 endpoint.close(0u32.into(), b"failed"); endpoint.wait_idle().await;
+                if swarm && auth_refusal(&error) { return Err(error); }
                 if first_error.is_none() { first_error = Some(error.clone()); }
                 last_error = error;
             }
@@ -1204,14 +1429,11 @@ pub fn usable_address(address: IpAddr) -> bool {
     }
 }
 
-/// One immutable authenticated publication, shared by every accepted peer.
-/// Keeping the identity and PIN here avoids cloning them per dial. The PIN is
-/// memory-only, exactly like the legacy token it replaces; the nonce-bound
-/// exchange needs the secret itself, not a deterministic hash of it.
+/// One publication owns the memory-only share code and its admission budget.
 struct SeedPublication {
     manifest: Arc<Manifest>,
     peer_id: String,
-    pin: Option<String>,
+    protected: Option<ProtectedShare>,
     reader: ChunkReader,
     on_source_failure: Option<SeedSourceFailure>,
     budget: Arc<RateBudget>,
@@ -1219,22 +1441,25 @@ struct SeedPublication {
     stats: Arc<SeedStats>,
 }
 
-pub(super) async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>, reader: ChunkReader,
+pub(super) async fn seed(manifest: Arc<Manifest>, peer_id: String, code: Option<SeedCode>, reader: ChunkReader,
     upload_budget: Arc<RateBudget>, cancel: CancellationToken, on_source_failure: Option<SeedSourceFailure>) -> Result<SeedServer, String>
 {
     if cancel.is_cancelled() { return Err("LocalSwarm operation cancelled".into()); }
     manifest.validate()?;
-    if !protocol::valid_peer_id(&peer_id) || pin.as_ref().is_some_and(|pin| pin.len() > 1024) {
+    if !protocol::valid_peer_id(&peer_id) {
         return Err("Invalid LocalSwarm seed credentials".into());
     }
     let json = serde_json::to_vec(manifest.as_ref()).map_err(|e| e.to_string())?;
     if json.len() > protocol::MAX_MANIFEST { return Err("Manifest JSON too large".into()); }
     let manifest_frame = Arc::new(Message::ManifestResponse(json).encode()?);
     #[cfg(all(any(target_os = "ios", target_os = "macos"), not(test)))]
-    return seed_apple(manifest, peer_id, pin, reader, upload_budget, cancel, manifest_frame, on_source_failure).await;
+    return seed_apple(manifest, peer_id, code, reader, upload_budget, cancel, manifest_frame, on_source_failure).await;
     #[cfg(any(not(any(target_os = "ios", target_os = "macos")), test))]
     {
-    let config = server_config()?;
+    let protected = code.map(|code| ProtectedShare::new(code, on_source_failure.clone()));
+    let mut config = server_config()?;
+    // Admission is keyed by the validated remote host for the exchange.
+    if protected.is_some() { config.migration(false); }
     // Explicit dual-stack binding: advertise both families only when this socket
     // actually accepts both. Never claim IPv6 reachability for an IPv4 fallback.
     let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
@@ -1256,9 +1481,8 @@ pub(super) async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<S
     let task_cancel = cancel.child_token();
     let server_cancel = task_cancel.clone();
     let task_stats = stats.clone();
-    let pin = pin.filter(|pin| !pin.is_empty());
     let publication = Arc::new(SeedPublication {
-        manifest, peer_id, pin, reader, on_source_failure, budget: upload_budget, frame: manifest_frame, stats: stats.clone(),
+        manifest, peer_id, protected, reader, on_source_failure, budget: upload_budget, frame: manifest_frame, stats: stats.clone(),
     });
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
@@ -1326,10 +1550,11 @@ pub(super) async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<S
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn seed_apple(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>, reader: ChunkReader,
+pub(super) async fn seed_apple(manifest: Arc<Manifest>, peer_id: String, code: Option<SeedCode>, reader: ChunkReader,
     upload_budget: Arc<RateBudget>, cancel: CancellationToken, frame: Arc<Vec<u8>>,
     on_source_failure: Option<SeedSourceFailure>) -> Result<SeedServer, String>
 {
+    let protected = code.map(|code| ProtectedShare::new(code, on_source_failure.clone()));
     let mut listener = super::apple_transport::Listener::new(&cancel).await?;
     let port = listener.port;
     // These are display-only hints. Bonjour advertises the system hostname and
@@ -1338,9 +1563,8 @@ pub(super) async fn seed_apple(manifest: Arc<Manifest>, peer_id: String, pin: Op
     let stats = Arc::new(SeedStats::default());
     let task_stats = stats.clone();
     let task_cancel = cancel.child_token(); let server_cancel = task_cancel.clone();
-    let pin = pin.filter(|pin| !pin.is_empty());
     let publication = Arc::new(SeedPublication {
-        manifest, peer_id, pin, reader, on_source_failure, budget: upload_budget, frame, stats: stats.clone(),
+        manifest, peer_id, protected, reader, on_source_failure, budget: upload_budget, frame, stats: stats.clone(),
     });
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
@@ -1360,7 +1584,7 @@ pub(super) async fn seed_apple(manifest: Arc<Manifest>, peer_id: String, pin: Op
                             let stats = &publication.stats;
                             stats.peers.fetch_add(1, Ordering::Relaxed);
                             let _ = serve_streams(SendStream::Apple(connection.clone()), RecvStream::Apple(connection.clone()),
-                                &publication, &cancel).await;
+                                Channel::Apple(&connection), &publication, &cancel).await;
                             stats.peers.fetch_sub(1, Ordering::Relaxed);
                         }
                         connection.shutdown().await;
@@ -1375,8 +1599,28 @@ pub(super) async fn seed_apple(manifest: Arc<Manifest>, peer_id: String, pin: Op
     Ok(SeedServer { port, addresses, stats, cancel: server_cancel, endpoint: None, task: Some(task) })
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    bool::from(a.ct_eq(b))
+/// One allocation shared by the one-shot UI response and the publication.
+#[derive(Clone, serde::Serialize)]
+#[serde(transparent)]
+pub(super) struct SeedCode(Arc<zeroize::Zeroizing<String>>);
+impl SeedCode {
+    pub(super) fn generate() -> Result<Self, String> {
+        Ok(Self(Arc::new(zeroize::Zeroizing::new(admission::generate_code()?))))
+    }
+    #[cfg(test)]
+    pub(super) fn fixture(raw: &str) -> Self {
+        Self(Arc::new(zeroize::Zeroizing::new(share_code::normalize_seed_code(raw).unwrap())))
+    }
+}
+
+struct ProtectedShare {
+    code: SeedCode,
+    limiter: SeedLimiter,
+}
+impl ProtectedShare {
+    fn new(code: SeedCode, retire: Option<SeedSourceFailure>) -> Self {
+        Self { code, limiter: SeedLimiter::new(retire) }
+    }
 }
 
 fn chunk_matches(data: &[u8], expected: &str) -> bool {
@@ -1389,10 +1633,18 @@ fn chunk_matches(data: &[u8], expected: &str) -> bool {
 async fn serve_connection(connection: &Connection, publication: &SeedPublication, cancel: &CancellationToken) -> Result<(), String>
 {
     let (send, recv) = guarded(cancel, async { connection.accept_bi().await.map_err(|e| e.to_string()) }).await?;
-    serve_streams(SendStream::Quinn(send), RecvStream::Quinn(recv), publication, cancel).await
+    let result = serve_streams(SendStream::Quinn(send), RecvStream::Quinn(recv), Channel::Quinn(connection), publication, cancel).await;
+    if let Err(error) = &result {
+        let reason = match error.as_str() {
+            "pin-required" | "not-pin-protected" | "wrong-pin" | "auth-throttled" | "busy" | "code-retired" => error.as_bytes(),
+            _ => b"protocol-error",
+        };
+        connection.close(0u32.into(), reason);
+    }
+    result
 }
 
-async fn serve_streams(mut send: SendStream, mut recv: RecvStream, publication: &SeedPublication,
+async fn serve_streams(mut send: SendStream, mut recv: RecvStream, channel: Channel<'_>, publication: &SeedPublication,
     cancel: &CancellationToken) -> Result<(), String>
 {
     let manifest = &publication.manifest;
@@ -1400,10 +1652,28 @@ async fn serve_streams(mut send: SendStream, mut recv: RecvStream, publication: 
     let budget = &publication.budget;
     send_message(&mut send, &Message::Handshake { peer_id: peer_id.clone(), swarm_id: manifest.swarm_id.clone() }, cancel).await?;
     send_message(&mut send, &Message::Bitfield { swarm_id: manifest.swarm_id.clone(), bits: vec![true; manifest.chunk_hashes.len()] }, cancel).await?;
-    match receive(&mut recv, cancel, budget, None, &[1]).await? {
-        Message::Handshake { peer_id, swarm_id } if swarm_id == manifest.swarm_id && protocol::valid_peer_id(&peer_id) => {},
-        _ => return Err("Missing LocalSwarm handshake".into()),
-    }
+    guarded(cancel, async {
+        match receive_frame(&mut recv, cancel, budget, None, &[1], true, &mut FrameControls::default()).await? {
+            Message::Handshake { peer_id, swarm_id } if swarm_id == manifest.swarm_id && protocol::valid_peer_id(&peer_id) => {},
+            _ => return Err("Missing LocalSwarm handshake".into()),
+        }
+        if let Some(protected) = &publication.protected {
+            let sid = &manifest.swarm_id;
+            let init = receive_frame(&mut recv, cancel, budget, None, &[12, 2, 6], true, &mut FrameControls::default()).await?;
+            if init.swarm_id() != Some(sid) { return Err("Cross-swarm LocalSwarm exchange".into()); }
+            let Message::PakeInit { session_id, share, .. } = init else { return Err("pin-required".into()) };
+            let lease = protected.limiter.begin(channel.remote()?)?;
+            let (exchange, share, tag) = share_code::ServerExchange::reply(&protected.code.0, sid,
+                &channel.exporter()?, &session_id, &share)?;
+            send_message(&mut send, &Message::PakeReply { swarm_id: sid.clone(), share, tag }, cancel).await?;
+            let confirm = receive_frame(&mut recv, cancel, budget, None, &[14, 2, 6], true, &mut FrameControls::default()).await?;
+            if confirm.swarm_id() != Some(sid) { return Err("Cross-swarm LocalSwarm exchange".into()); }
+            let Message::PakeConfirm { tag, .. } = confirm else { return Err("pin-required".into()) };
+            if !exchange.confirm(&tag) { return Err("wrong-pin".into()); }
+            lease.prove();
+        }
+        Ok(())
+    }).await?;
     // A single reader owns framing for the connection's entire lifetime.
     // Cancelling mpsc::Receiver::recv does not discard partially read wire data.
     let reader_cancel = cancel.child_token();
@@ -1412,12 +1682,16 @@ async fn serve_streams(mut send: SendStream, mut recv: RecvStream, publication: 
     let chunk_count = manifest.chunk_hashes.len();
     let swarm_id = manifest.swarm_id.clone();
     let (sender, messages) = tokio::sync::mpsc::channel(64);
+    let open = publication.protected.is_none();
     let read_task = tokio::spawn(async move {
         let mut limits = ClientFrameLimits::new(chunk_count);
+        let mut controls = FrameControls::default();
         loop {
-            let result = receive_frame(&mut recv, &task_cancel, &reader_budget, None, &[2, 4, 5, 6, 8, 9, 11], false)
+            let result = receive_frame(&mut recv, &task_cancel, &reader_budget, None, &[2, 4, 5, 6, 12], false, &mut controls)
                 .await.and_then(|message| {
                     if message.swarm_id() != Some(swarm_id.as_str()) { return Err("Cross-swarm LocalSwarm frame".into()); }
+                    if matches!(message, Message::PakeInit { .. }) && open { return Err("not-pin-protected".into()); }
+                    if matches!(message, Message::ChunkRequest { .. } | Message::ManifestRequest { .. }) { controls = FrameControls::default(); }
                     limits.observe(&message)?; Ok(message)
                 });
             let finished = result.is_err();
@@ -1532,18 +1806,11 @@ async fn serve_window(send: &mut SendStream, messages: &mut tokio::sync::mpsc::R
     reads: &mut std::collections::VecDeque<PendingRead>) -> Result<(), String>
 {
     let manifest = &publication.manifest;
-    let pin = publication.pin.as_deref();
     let reader = &publication.reader;
     let budget = &publication.budget;
     let frame = &publication.frame;
     let stats = &publication.stats;
-    let mut authed = pin.is_none();
-    let mut auth_seen = false;
     let mut manifest_sent = false;
-    // Nonce-bound PIN exchange state. The client challenge is answered with this
-    // seeder's proof before the client discloses anything derived from the PIN.
-    let mut challenge: Option<[u8; 32]> = None;
-    let mut challenge_reply: Option<[u8; 32]> = None;
     // Keep ownership across inter-chunk disk/checkpoint/request gaps. An idle
     // inspection is not an active transfer and cannot claim background time.
     let mut active_transfer = None;
@@ -1582,38 +1849,7 @@ async fn serve_window(send: &mut SendStream, messages: &mut tokio::sync::mpsc::R
             };
             if message.swarm_id() != Some(manifest.swarm_id.as_str()) { return Err("Cross-swarm LocalSwarm frame".into()); }
             match message {
-                Message::Auth { token: supplied, .. } if !auth_seen && !manifest_sent && challenge.is_none() => {
-                    // Legacy clients still send the deterministic token. Accept
-                    // it so older builds and the reference engines interoperate,
-                    // but never let a peer mix it with the nonce exchange.
-                    auth_seen = true;
-                    let matches = pin.is_none_or(|pin| constant_time_eq(
-                        supplied.as_bytes(), protocol::auth_token(manifest.swarm_id.as_str(), pin).as_bytes()));
-                    if !protocol::valid_hash(&supplied) || !matches {
-                        return Err("LocalSwarm authentication failed".into());
-                    }
-                    authed = true;
-                }
-                Message::AuthChallenge { nonce, .. } if !auth_seen && !manifest_sent && challenge.is_none() => {
-                    let Some(pin) = pin else { return Err("Unexpected LocalSwarm client message or authentication required".into()); };
-                    let reply = protocol::auth_nonce()?;
-                    let proof = protocol::pin_proof(pin, "server", manifest.swarm_id.as_str(), &nonce, &reply);
-                    challenge = Some(nonce);
-                    challenge_reply = Some(reply);
-                    let frame = Message::AuthProof { swarm_id: manifest.swarm_id.clone(), nonce: reply, proof }.encode()?;
-                    write_all(send, &frame, cancel).await?;
-                }
-                Message::AuthResponse { proof, .. } if challenge.is_some() && !authed => {
-                    let Some(pin) = pin else { return Err("Unexpected LocalSwarm client message or authentication required".into()); };
-                    let (Some(client_nonce), Some(reply)) = (challenge, challenge_reply) else {
-                        return Err("LocalSwarm authentication failed".into());
-                    };
-                    if !constant_time_eq(&proof, &protocol::pin_proof(pin, "client", manifest.swarm_id.as_str(), &client_nonce, &reply)) {
-                        return Err("LocalSwarm authentication failed".into());
-                    }
-                    authed = true;
-                }
-                message @ Message::ManifestRequest { .. } if authed && !manifest_sent => {
+                message @ Message::ManifestRequest { .. } if !manifest_sent => {
                     // Earlier requests keep their place: serve admitted reads
                     // and pipelined responses before the manifest frame.
                     if !reads.is_empty() || !sending.is_empty() {
@@ -1622,7 +1858,7 @@ async fn serve_window(send: &mut SendStream, messages: &mut tokio::sync::mpsc::R
                     }
                     write_all(send, frame, cancel).await?; manifest_sent = true;
                 }
-                message @ Message::ChunkRequest { index, .. } if authed => {
+                message @ Message::ChunkRequest { index, .. } => {
                     let len = manifest.chunk_len(index)?;
                     // A request that does not fit the byte window waits for a
                     // transport completion instead of allocating past the cap.
@@ -1719,7 +1955,7 @@ impl ClientFrameLimits {
                 if bits.len() != self.seen_have.len() { return Err("Inconsistent LocalSwarm bitfield count".into()); }
                 if !self.bitfield_seen { self.bitfield_seen = true; return Ok(()); }
             }
-            Message::Auth { .. } | Message::AuthChallenge { .. } | Message::AuthResponse { .. } | Message::ManifestRequest { .. } => return Ok(()),
+            Message::ManifestRequest { .. } => return Ok(()),
             _ => return Err("Unexpected LocalSwarm client frame".into()),
         }
         // Repeated availability controls make no new chunk progress.
@@ -1767,6 +2003,10 @@ async fn queue_chunk(send: &mut SendStream, header: &[u8], data: &[u8], budget: 
         }
     }
 }
+
+#[cfg(test)]
+#[path = "reference_peer_tests.rs"]
+mod reference_peer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1997,6 +2237,260 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn protected_sessions_reject_unconfirmed_data_and_repeated_exchanges() {
+        let manifest = transfer_fixture_with_size(16);
+        let code = SeedCode::fixture("8732-8415");
+        let publication = ProtectedShare::new(code.clone(), None);
+        assert!(Arc::ptr_eq(&code.0, &publication.code.0));
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        let server = seed(manifest.clone(), "protected-seeder".into(), Some(code),
+            Arc::new(move |_| { observed.fetch_add(1, Ordering::Relaxed); Ok(vec![0x5a; 16]) }),
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
+        server.stats.set_accepting(true);
+        let budget = Arc::new(RateBudget::new(0));
+        let dial = |code| connect("127.0.0.1", server.port, &manifest.swarm_id, code, "receiver",
+            CancellationToken::new(), budget.clone());
+        assert!(dial(None).await.is_err(), "no manifest without a code");
+        assert!(dial(Some("12345678")).await.is_err(), "no manifest for a mismatched code");
+
+        // An attempt remembers the verified endpoint, not just the discovery
+        // record. A second port using the same record must prove its own code;
+        // after two mismatches only the original responder may reconnect.
+        let attempt = ReceiverAttempts::default();
+        let with_attempt = |port, code| connect_with_route("127.0.0.1", port, &manifest.swarm_id,
+            Some(ClientAuth { record: "same-record", code, expected: None, attempt: &attempt }), "receiver",
+            CancellationToken::new(), budget.clone(), false, None);
+        with_attempt(server.port, "87328415").await.unwrap().shutdown().await;
+        let moved = connect_with_route("127.0.0.1", server.port, &manifest.swarm_id,
+            Some(ClientAuth { code: "87328415", record: "same-record", attempt: &attempt,
+                expected: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))) }), "receiver",
+            CancellationToken::new(), budget.clone(), false, None).await;
+        assert_eq!(moved.err().as_deref(), Some(admission::ENDPOINT_CHANGED));
+        let other = seed(manifest.clone(), "protected-seeder".into(), Some(SeedCode::fixture("98214376")),
+            Arc::new(|_| Ok(vec![0x5a; 16])), Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
+        other.stats.set_accepting(true);
+        assert!(with_attempt(other.port, "87328415").await.is_err());
+        assert!(with_attempt(other.port, "87328415").await.is_err());
+        assert!(with_attempt(other.port, "98214376").await.is_err(), "must not check a third unproven reply");
+        with_attempt(server.port, "87328415").await.unwrap().shutdown().await;
+        other.shutdown().await;
+
+        // A previously confirmed session is no authority on another stream.
+        let mut good = dial(Some("87328415")).await.unwrap();
+        assert_eq!(good.manifest.swarm_id, manifest.swarm_id);
+        let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
+        let connection = client.connect_with(client_config().unwrap(), address, "localswarm.local").unwrap().await.unwrap();
+        let (mut send, _recv) = connection.open_bi().await.unwrap();
+        send.write_all(&Message::Handshake { peer_id: "receiver".into(), swarm_id: manifest.swarm_id.clone() }.encode().unwrap()).await.unwrap();
+        send.write_all(&Message::ChunkRequest { swarm_id: manifest.swarm_id.clone(), index: 0 }.encode().unwrap()).await.unwrap();
+        let close = tokio::time::timeout(Duration::from_secs(2), connection.closed()).await.unwrap();
+        assert!(matches!(close, quinn::ConnectionError::ApplicationClosed(reason) if reason.reason.as_ref() == b"pin-required"));
+        assert_eq!(reads.load(Ordering::Relaxed), 0, "private source must not be touched");
+
+        // A future extension is safely drained; a second exchange on a
+        // confirmed stream is a protocol error, not another authentication.
+        write_all(&mut good.send, &[0, 0, 0, 4, 201, 9, 8, 7], &good.cancel).await.unwrap();
+        assert_eq!(good.get_chunk(0).await.unwrap(), vec![0x5a; 16]);
+        let duplicate = Message::PakeConfirm { swarm_id: manifest.swarm_id.clone(), tag: [0; 32] };
+        send_message(&mut good.send, &duplicate, &good.cancel).await.unwrap();
+        assert!(good.get_chunk(1).await.is_err());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        good.shutdown().await;
+        client.close(0u32.into(), b"done");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn protected_exchange_accepts_bounded_extensions_in_each_phase() {
+        let manifest = transfer_fixture_with_size(16);
+        let sid = &manifest.swarm_id;
+        let cancel = CancellationToken::new();
+        let budget = Arc::new(RateBudget::new(0));
+        let server = seed(manifest.clone(), "sender".into(), Some(SeedCode::fixture("87328415")),
+            Arc::new(|_| Ok(vec![0x5a; 16])), budget.clone(), cancel.clone(), None).await.unwrap();
+        server.stats.set_accepting(true);
+        let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, server.port));
+        let connection = client.connect_with(client_config().unwrap(), address, "localswarm.local").unwrap().await.unwrap();
+        let (send, recv) = connection.open_bi().await.unwrap();
+        let (mut send, mut recv) = (SendStream::Quinn(send), RecvStream::Quinn(recv));
+        let exporter = Channel::Quinn(&connection).exporter().unwrap();
+        let (exchange, session_id, share) = share_code::ClientExchange::start("87328415", sid, &exporter).unwrap();
+        send_message(&mut send, &Message::Handshake { peer_id: "receiver".into(), swarm_id: sid.clone() }, &cancel).await.unwrap();
+        // 110 bytes fit before Init, but leave no room under Confirm's
+        // smaller 101-byte bound unless the accepted Init replenished it.
+        let mut extension = [0; 114];
+        extension[..5].copy_from_slice(&[0, 0, 0, 110, 201]);
+        write_all(&mut send, &extension, &cancel).await.unwrap();
+        send_message(&mut send, &Message::PakeInit { swarm_id: sid.clone(), session_id, share }, &cancel).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        tokio::time::timeout_at(deadline, async {
+            for kind in [1, 4] { receive(&mut recv, &cancel, &budget, None, &[kind]).await.unwrap(); }
+            let Message::PakeReply { share, tag, .. } = receive(&mut recv, &cancel, &budget, None, &[13]).await.unwrap() else { unreachable!() };
+            let tag = exchange.finish(&share, &tag).unwrap();
+            write_all(&mut send, &[0, 0, 0, 1, 201], &cancel).await.unwrap();
+            send_message(&mut send, &Message::PakeConfirm { swarm_id: sid.clone(), tag }, &cancel).await.unwrap();
+            send_message(&mut send, &Message::Bitfield { swarm_id: sid.clone(), bits: vec![false; 2] }, &cancel).await.unwrap();
+            send_message(&mut send, &Message::ManifestRequest { swarm_id: sid.clone() }, &cancel).await.unwrap();
+            assert_eq!(&receive_manifest(&mut recv, &cancel, sid, &mut InitialAvailability::default(), deadline)
+                .await.unwrap().swarm_id, sid);
+        }).await.unwrap();
+        client.close(0u32.into(), b"done");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn busy_close_before_peer_hello_is_an_actionable_refusal() {
+        let server = Endpoint::server(server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let manifest = transfer_fixture_with_size(16);
+        let receiver = connect("127.0.0.1", port, &manifest.swarm_id, Some("8732-8415"), "receiver",
+            CancellationToken::new(), Arc::new(RateBudget::new(0)));
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(receiver, async {
+                let connection = server.accept().await.unwrap().await.unwrap();
+                connection.close(0u32.into(), b"busy");
+                server.wait_idle().await;
+            })
+        }).await.unwrap();
+        assert_eq!(result.err().as_deref(), auth_reason_message(b"busy"));
+        assert_eq!(auth_reason_message(b"busy!"), None);
+    }
+
+    #[tokio::test]
+    async fn request_channel_extensions_do_not_shorten_next_request_allowance() {
+        let server = Endpoint::server(server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (tx, rx) = tokio::join!(
+            client.connect_with(client_config().unwrap(), server.local_addr().unwrap(), "localswarm.local").unwrap(),
+            async { server.accept().await.unwrap().await }
+        );
+        let (tx, rx) = (tx.unwrap(), rx.unwrap());
+        let (mut writer, _incoming) = tx.open_bi().await.unwrap();
+        let sid = transfer_fixture_with_size(16).swarm_id.clone();
+        writer.write_all(&[0, 0, 0, 2, 201, 0]).await.unwrap();
+        writer.write_all(&Message::Bitfield { swarm_id: sid.clone(), bits: vec![false; 2] }.encode().unwrap()).await.unwrap();
+        let (_outgoing, reader) = rx.accept_bi().await.unwrap();
+        let mut reader = RecvStream::Quinn(reader);
+        let mut controls = FrameControls::default();
+        let cancel = CancellationToken::new();
+        let budget = Arc::new(RateBudget::new(0));
+        let allowed = &[2, 4, 5, 6, 12];
+        assert!(matches!(receive_frame(&mut reader, &cancel, &budget, None, allowed, false, &mut controls).await.unwrap(), Message::Bitfield { .. }));
+        // The dispatcher can now wait a whole chunk-sized allowance, without
+        // losing the extension's count/bytes or racing a short header timeout.
+        assert_eq!((controls.count, controls.discarded, controls.discard_deadline), (1, 2, None));
+        let request = Message::ChunkRequest { swarm_id: sid, index: 1 };
+        writer.write_all(&request.encode().unwrap()).await.unwrap();
+        assert_eq!(receive_frame(&mut reader, &cancel, &budget, None, allowed, false, &mut controls).await.unwrap(), request);
+    }
+
+    #[tokio::test]
+    async fn manifest_deadline_covers_controls_and_length_but_not_a_progressing_body() {
+        let server = Endpoint::server(server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let (rx, tx) = tokio::join!(
+            client.connect_with(client_config().unwrap(), server.local_addr().unwrap(), "localswarm.local").unwrap(),
+            async { server.accept().await.unwrap().await }
+        );
+        let (rx, tx) = (rx.unwrap(), tx.unwrap());
+        let (mut writer, _incoming) = tx.open_bi().await.unwrap();
+        let manifest = transfer_fixture_with_size(16);
+        let sid = &manifest.swarm_id;
+        let mut json = serde_json::to_vec(manifest.as_ref()).unwrap();
+        json.resize(PIECE * 3, b' '); // Valid JSON spanning several progress reads.
+        let frame = Message::ManifestResponse(json).encode().unwrap();
+        writer.write_all(&frame[..9]).await.unwrap();
+        let (_outgoing, reader) = rx.accept_bi().await.unwrap();
+        let mut reader = RecvStream::Quinn(reader);
+        let cancel = CancellationToken::new();
+        let mut availability = InitialAvailability::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        let (received, ()) = tokio::join!(
+            receive_manifest(&mut reader, &cancel, sid, &mut availability, deadline),
+            async {
+                tokio::time::sleep_until(deadline + Duration::from_millis(20)).await;
+                for piece in frame[9..].chunks(PIECE) { writer.write_all(piece).await.unwrap(); }
+            }
+        );
+        assert_eq!(&received.unwrap().swarm_id, sid);
+        // A control and a manifest *type* are not enough to lift the deadline:
+        // the nested length must also have arrived and matched the outer frame.
+        writer.write_all(&Message::Bitfield { swarm_id: sid.clone(), bits: vec![false; 2] }.encode().unwrap()).await.unwrap();
+        writer.write_all(&frame[..5]).await.unwrap();
+        assert_eq!(receive_manifest(&mut reader, &cancel, sid, &mut availability,
+            tokio::time::Instant::now() + Duration::from_millis(100)).await.err().as_deref(),
+            Some("LocalSwarm peer made no progress"));
+        client.close(0u32.into(), b"done");
+        server.close(0u32.into(), b"done");
+    }
+
+    #[tokio::test]
+    async fn receiver_replenishes_controls_only_after_expected_handshake_frames() {
+        let manifest = transfer_fixture_with_size(16);
+        let sid = &manifest.swarm_id;
+        let server = Endpoint::server(server_config().unwrap(), "127.0.0.1:0".parse().unwrap()).unwrap();
+        let budget = Arc::new(RateBudget::new(0));
+        let cancel = CancellationToken::new();
+        let port = server.local_addr().unwrap().port();
+        let sender = async {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let exporter = Channel::Quinn(&connection).exporter().unwrap();
+            let (send, recv) = connection.accept_bi().await.unwrap();
+            let (mut send, mut recv) = (SendStream::Quinn(send), RecvStream::Quinn(recv));
+            receive(&mut recv, &cancel, &budget, None, &[1]).await.unwrap();
+            let extensions = [0, 0, 0, 1, 201].repeat(MAX_CONTROLS);
+            write_all(&mut send, &extensions, &cancel).await.unwrap();
+            send_message(&mut send, &Message::Handshake { peer_id: "sender".into(), swarm_id: sid.clone() }, &cancel).await.unwrap();
+            let Message::PakeInit { session_id, share, .. } = receive(&mut recv, &cancel, &budget, None, &[12]).await.unwrap() else { unreachable!() };
+            let (exchange, share, tag) = share_code::ServerExchange::reply("87328415", sid, &exporter, &session_id, &share).unwrap();
+            // Bitfield and unknowns share the reply-phase allowance.
+            write_all(&mut send, &extensions[5..], &cancel).await.unwrap();
+            send_message(&mut send, &Message::Bitfield { swarm_id: sid.clone(), bits: vec![true; 2] }, &cancel).await.unwrap();
+            send_message(&mut send, &Message::PakeReply { swarm_id: sid.clone(), share, tag }, &cancel).await.unwrap();
+            let Message::PakeConfirm { tag, .. } = receive(&mut recv, &cancel, &budget, None, &[14]).await.unwrap() else { unreachable!() };
+            assert!(exchange.confirm(&tag));
+            for kind in [4, 2] { receive(&mut recv, &cancel, &budget, None, &[kind]).await.unwrap(); }
+            write_all(&mut send, &extensions, &cancel).await.unwrap();
+            send_message(&mut send, &Message::ManifestResponse(serde_json::to_vec(manifest.as_ref()).unwrap()), &cancel).await.unwrap();
+            connection.closed().await;
+        };
+        let receiver = async {
+            let session = connect("127.0.0.1", port, sid, Some("8732-8415"), "receiver", cancel.clone(), budget.clone()).await.unwrap();
+            assert_eq!(&session.manifest.swarm_id, sid);
+            session.shutdown().await;
+        };
+        tokio::time::timeout(Duration::from_secs(3), async { tokio::join!(sender, receiver); }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_sessions_reject_retired_frames_and_extension_floods() {
+        let manifest = transfer_fixture_with_size(16);
+        let server = seed(manifest.clone(), "open-seeder".into(), None, Arc::new(|_| Ok(vec![0x5a; 16])),
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
+        server.stats.set_accepting(true);
+        let dial = |code| connect("127.0.0.1", server.port, &manifest.swarm_id, code, "receiver",
+            CancellationToken::new(), Arc::new(RateBudget::new(0)));
+        assert!(dial(Some("12345678")).await.is_err(), "never fall back to open after trying a code");
+        for frame in [
+            vec![0, 0, 0, 1, 8], vec![0, 0, 0, 1, 9], vec![0, 0, 0, 1, 10], vec![0, 0, 0, 1, 11],
+            // One more than the allowed extension/control count.
+            [0u8, 0, 0, 1, 200].repeat(MAX_CONTROLS + 1),
+            // Oversized extension: the header alone must force a rejection.
+            vec![4, 0, 0, 0, 201],
+        ] {
+            let mut session = dial(None).await.unwrap();
+            write_all(&mut session.send, &frame, &session.cancel).await.unwrap();
+            assert!(tokio::time::timeout(Duration::from_secs(2), session.get_chunk(0)).await.unwrap().is_err());
+            session.shutdown().await;
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn seeder_retires_source_on_manifest_mismatch_before_sending() {
         let manifest = transfer_fixture_with_size(16);
         let reader: ChunkReader = Arc::new(|index| Ok(vec![if index == 0 { 0x5a } else { 0 }; 16]));
@@ -2015,11 +2509,11 @@ mod tests {
     #[ignore = "real QUIC throttling regression takes at least 128 seconds"]
     async fn native_low_rate_chunks_survive_application_idle_deadline() {
         let manifest = transfer_fixture();
-        let server = seed(manifest.clone(), "fixture-seeder".into(), Some("1234".into()),
+        let server = seed(manifest.clone(), "fixture-seeder".into(), Some(SeedCode::fixture("83491276")),
             Arc::new(|_| Ok(vec![0x5a; 1024 * 1024])), Arc::new(RateBudget::new(0)),
             CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
-        let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("1234"), "fixture-receiver",
+        let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("8349-1276"), "fixture-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(16 * 1024))).await.unwrap();
         for index in 0..2 {
             let chunk = session.get_chunk(index).await.unwrap();
@@ -2058,12 +2552,12 @@ mod tests {
     #[tokio::test]
     async fn cancelling_real_throttled_receive_joins_cleanly() {
         let manifest = transfer_fixture();
-        let server = seed(manifest.clone(), "fixture-seeder".into(), Some("1234".into()),
+        let server = seed(manifest.clone(), "fixture-seeder".into(), Some(SeedCode::fixture("83491276")),
             Arc::new(|_| Ok(vec![0x5a; 1024 * 1024])), Arc::new(RateBudget::new(0)),
             CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let cancel = CancellationToken::new();
-        let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("1234"), "fixture-receiver",
+        let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("83491276"), "fixture-receiver",
             cancel.clone(), Arc::new(RateBudget::new(1))).await.unwrap();
         let transfer = tokio::spawn(async move {
             let result = session.get_chunk(0).await;
@@ -2109,11 +2603,11 @@ mod tests {
     #[tokio::test]
     async fn pipelined_requests_finish_without_any_additional_peer_frames() {
         let manifest = transfer_fixture_with_size(4096);
-        let server = seed(manifest.clone(), "pipeline-seeder".into(), Some("1234".into()),
+        let server = seed(manifest.clone(), "pipeline-seeder".into(), Some(SeedCode::fixture("83491276")),
             Arc::new(|_| Ok(vec![0x5a; 4096])), Arc::new(RateBudget::new(4096)),
             CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
-        let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("1234"), "pipeline-receiver",
+        let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("83491276"), "pipeline-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
         // Go/Swift pipeline both requests before the throttled first response.
         for index in 0..2 {
@@ -2184,14 +2678,14 @@ mod tests {
             let start = index as usize * chunk_size;
             Ok(source[start..(start + chunk_size).min(source.len())].to_vec())
         });
-        let server = seed_apple(manifest.clone(), "apple-ownership-seeder".into(), Some("738291".into()),
+        let server = seed_apple(manifest.clone(), "apple-ownership-seeder".into(), Some(SeedCode::fixture("73829164")),
             reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), frame, None).await.unwrap();
         let port = server.port;
         let mut receivers = JoinSet::new();
         for receiver in 0..4 {
             let host = host.clone(); let manifest = manifest.clone(); let expected = data.clone();
             receivers.spawn(async move {
-                let mut session = connect(&host, port, &manifest.swarm_id, Some("738291"),
+                let mut session = connect(&host, port, &manifest.swarm_id, Some("73829164"),
                     &format!("quinn-ownership-{receiver}"), CancellationToken::new(), Arc::new(RateBudget::new(0))).await?;
                 assert!(session.connection.is_some(), "Receiver must exercise Quinn, not Apple");
                 let result: Result<(), String> = async {
@@ -2237,10 +2731,10 @@ mod tests {
         });
         let manifest = transfer_fixture();
         let frame = Arc::new(Message::ManifestResponse(serde_json::to_vec(manifest.as_ref()).unwrap()).encode().unwrap());
-        let server = seed_apple(manifest.clone(), "apple-measurement-seeder".into(), Some("738291".into()),
+        let server = seed_apple(manifest.clone(), "apple-measurement-seeder".into(), Some(SeedCode::fixture("73829164")),
             Arc::new(|_| Ok(vec![0x5a; 1024 * 1024])), Arc::new(RateBudget::new(0)),
             CancellationToken::new(), frame, None).await.unwrap();
-        let mut session = connect(&host, server.port, &manifest.swarm_id, Some("738291"),
+        let mut session = connect(&host, server.port, &manifest.swarm_id, Some("73829164"),
             "quinn-measurement-receiver", CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
         assert!(session.connection.is_some(), "Receiver must exercise Quinn, not Apple");
         // Serial cadence: one outstanding chunkRequest (the pre-pipeline path).
@@ -2300,9 +2794,9 @@ mod tests {
         let frame = Arc::new(Message::ManifestResponse(serde_json::to_vec(manifest.as_ref()).unwrap()).encode().unwrap());
         let source = data.clone();
         let reader: ChunkReader = Arc::new(move |index| Ok(source[index as usize].clone()));
-        let server = seed_apple(manifest.clone(), "apple-serve-rate-seeder".into(), Some("738291".into()),
+        let server = seed_apple(manifest.clone(), "apple-serve-rate-seeder".into(), Some(SeedCode::fixture("73829164")),
             reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), frame, None).await.unwrap();
-        let mut session = connect(&host, server.port, &manifest.swarm_id, Some("738291"),
+        let mut session = connect(&host, server.port, &manifest.swarm_id, Some("73829164"),
             "quinn-serve-rate-receiver", CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
         assert!(session.connection.is_some(), "Receiver must exercise Quinn, not Apple");
         let started = Instant::now();

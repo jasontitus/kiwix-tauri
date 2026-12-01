@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { cleanupDownloadBooks, downloadStatusDecision, downloadLiveSummary, downloadNotificationPhase, rankJobs, readyDownloadBooks, remainingTime } from "../src/download-state.ts";
+import { protectedShareCode } from "../src/share-code.ts";
 
 function job(overrides = {}) {
   return {
@@ -200,13 +201,16 @@ function downloadActions(currentJob) {
   const confirmations = [];
   const completedNotifications = [];
   const context = vm.createContext({
+    protectedShareCode,
     actionPending: { current: false }, cleanupPending: { current: false },
     settingsRef: { current: { readOnly: false } },
     capturePrivacyContext: () => privacy, isPrivacyContextCurrent: (value) => value === privacy,
     localBlockedRef: { current: false }, notificationInteractiveRef: { current: true },
     alive: { current: true }, jobsRef: { current: [currentJob] },
+    resumeDialogRevision: { current: 0 },
+    setDiscardableResumeWarning() {},
     terminalStatus: (status) => ["complete", "completed", "failed", "cancelled"].includes(status),
-    setResumePin() {}, setResumeError() {}, setResumeRequest: (value) => confirmations.push(value),
+    setResumeCode() {}, setResumeError() {}, setResumeRequest: (value) => confirmations.push(value),
     setCancellation: (value) => confirmations.push(value), notificationOwner: { current: null },
     parseDiskSpaceWarning: () => null, targetRef: { current: null },
     configurationRef: { current: "configuration" }, setWorking() {},
@@ -226,9 +230,9 @@ function downloadActions(currentJob) {
   return { privacy, context, commands, confirmations, completedNotifications };
 }
 
-test("library transport provenance never opts generic resumes into selected-book PIN admission", async () => {
+test("library transport provenance never opts generic resumes into selected-book share-code admission", async () => {
   for (const transport of ["quic-library", "unknown"]) {
-    const currentJob = job({ transport, requiresPin: true, admissionGeneration: 17 });
+    const currentJob = job({ transport, requiresShareCode: true, admissionGeneration: 17 });
     const ui = downloadActions(currentJob);
     assert.equal(await ui.context.perform(currentJob, "resume_download"), "complete");
     assert.deepEqual(ui.confirmations, []);
@@ -236,11 +240,19 @@ test("library transport provenance never opts generic resumes into selected-book
       { command: "resume_download", args: { id: currentJob.id } },
     ]);
   }
-  const currentJob = job({ transport: "localswarm", requiresPin: true, admissionGeneration: 17 });
+  const currentJob = job({ transport: "localswarm", requiresShareCode: true, admissionGeneration: 17 });
   const ui = downloadActions(currentJob);
   assert.equal(await ui.context.perform(currentJob, "resume_download"), "confirmation");
   assert.equal(ui.confirmations.length, 1);
   assert.deepEqual(ui.commands, []);
+  for (const invalid of ["", " --- ", "short", "1234¡678", "ABCKDEF", "9".repeat(257)]) {
+    assert.equal(await ui.context.perform(currentJob, "resume_download", { shareCode: invalid }), "confirmation");
+    assert.equal(ui.commands.length, 0);
+  }
+  assert.equal(await ui.context.perform(currentJob, "resume_download", { shareCode: "1234 -5678" }), "complete");
+  assert.deepEqual(JSON.parse(JSON.stringify(ui.commands)), [
+    { command: "resume_download", args: { id: currentJob.id, shareCode: "12345678", admissionGeneration: 17, privacyGeneration: 1 } },
+  ]);
 });
 
 test("notification cancellation accepts native library acquisition IDs but revalidates phase and destination", async () => {

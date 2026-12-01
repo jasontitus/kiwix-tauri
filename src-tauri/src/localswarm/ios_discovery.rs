@@ -100,7 +100,7 @@ impl Discovery {
         self.worker.as_ref().is_some_and(|worker| !worker.thread.as_ref().is_some_and(|thread| thread.is_finished()) && worker.browsing.load(Ordering::Acquire))
     }
     pub fn error(&self) -> Option<String> { self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).error.clone() }
-    pub fn peers(&self) -> Vec<Peer> { self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).peers.values().cloned().collect() }
+    pub fn peers(&self) -> Vec<Peer> { super::visible_peers(self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).peers.values()) }
     pub fn library_peer(&self, id: &str) -> Result<Peer, String> {
         if !self.is_browsing() { return Err("Find nearby before browsing a shared library".into()); }
         let peer = self.snapshot.lock().unwrap_or_else(|e| e.into_inner()).peers.get(id).cloned()

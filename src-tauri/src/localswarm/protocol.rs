@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use unicode_normalization::UnicodeNormalization;
 
+#[path = "share_code.rs"]
+pub mod share_code;
+
 pub const MAX_FRAME: usize = 64 * 1024 * 1024;
 pub const MAX_MANIFEST: usize = 32 * 1024 * 1024;
 pub const MAX_CHUNKS: usize = 262_144;
@@ -216,30 +219,27 @@ pub enum Message {
     Have { swarm_id: String, index: u32 },
     ChunkRequest { swarm_id: String, index: u32 },
     ChunkResponse { swarm_id: String, index: u32, data: Vec<u8> },
-    Auth { swarm_id: String, token: String },
-    /// Client challenge: a fresh nonce the seeder must answer with a PIN proof
-    /// before this client discloses anything derived from the PIN.
-    AuthChallenge { swarm_id: String, nonce: [u8; 32] },
-    /// Seeder proof over the client nonce and a fresh server nonce.
-    AuthProof { swarm_id: String, nonce: [u8; 32], proof: [u8; 32] },
-    /// Client proof over both nonces. It is useless on another connection.
-    AuthResponse { swarm_id: String, proof: [u8; 32] },
+    PakeInit { swarm_id: String, session_id: [u8; 16], share: [u8; 32] },
+    PakeReply { swarm_id: String, share: [u8; 32], tag: [u8; 32] },
+    PakeConfirm { swarm_id: String, tag: [u8; 32] },
 }
 
-pub fn body_cap(kind: u8) -> Result<usize, String> {
-    Ok(match kind {
+/// None means a future frame: discard its bounded body without decoding it.
+/// The removed credential types are never eligible for that compatibility path.
+pub fn body_cap(kind: u8) -> Result<Option<usize>, String> {
+    Ok(Some(match kind {
         1 => 1 + 4 + MAX_PEER_ID + 4 + 64,
         2 => 69,
         3 => 5 + MAX_MANIFEST,
         4 => 77 + MAX_CHUNKS.div_ceil(8),
         5 | 6 => 73,
         7 => 77 + MAX_CHUNK_SIZE as usize,
-        8 => 137,
-        9 => 101,
-        10 => 133,
-        11 => 101,
-        _ => return Err("Unknown LocalSwarm message type".into()),
-    })
+        8..=11 => return Err("Retired LocalSwarm authentication frame".into()),
+        12 => 69 + 16 + 32,
+        13 => 69 + 32 + 32,
+        14 => 69 + 32,
+        _ => return Ok(None),
+    }))
 }
 
 struct Cursor<'a> { bytes: &'a [u8], offset: usize }
@@ -261,8 +261,8 @@ impl<'a> Cursor<'a> {
     fn string(&mut self, cap: usize) -> Result<String, String> {
         String::from_utf8(self.blob(cap)?.to_vec()).map_err(|_| "Invalid UTF-8 in frame".into())
     }
-    fn nonce(&mut self) -> Result<[u8; 32], String> {
-        self.take(32)?.try_into().map_err(|_| "Truncated authentication nonce".into())
+    fn fixed<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N)?.try_into().map_err(|_| "Truncated fixed-size field".into())
     }
 }
 
@@ -272,15 +272,16 @@ impl Message {
             Self::Handshake { swarm_id, .. } | Self::ManifestRequest { swarm_id }
             | Self::Bitfield { swarm_id, .. } | Self::Have { swarm_id, .. }
             | Self::ChunkRequest { swarm_id, .. } | Self::ChunkResponse { swarm_id, .. }
-            | Self::Auth { swarm_id, .. } | Self::AuthChallenge { swarm_id, .. }
-            | Self::AuthProof { swarm_id, .. } | Self::AuthResponse { swarm_id, .. } => Some(swarm_id),
+            | Self::PakeInit { swarm_id, .. } | Self::PakeReply { swarm_id, .. }
+            | Self::PakeConfirm { swarm_id, .. } => Some(swarm_id),
             Self::ManifestResponse(_) => None,
         }
     }
 
     pub fn decode(body: &[u8]) -> Result<Self, String> {
         let kind = *body.first().ok_or("Empty frame")?;
-        if body.len() > MAX_FRAME || body.len() > body_cap(kind)? { return Err("Frame exceeds type limit".into()); }
+        let cap = body_cap(kind)?.ok_or("Cannot decode unknown LocalSwarm frame")?;
+        if body.len() > MAX_FRAME || body.len() > cap { return Err("Frame exceeds type limit".into()); }
         let mut r = Cursor { bytes: body, offset: 1 };
         let message = match kind {
             1 => Self::Handshake { peer_id: r.string(MAX_PEER_ID)?, swarm_id: r.string(64)? },
@@ -301,10 +302,9 @@ impl Message {
             5 => Self::Have { swarm_id: r.string(64)?, index: r.u32()? },
             6 => Self::ChunkRequest { swarm_id: r.string(64)?, index: r.u32()? },
             7 => Self::ChunkResponse { swarm_id: r.string(64)?, index: r.u32()?, data: r.blob(MAX_CHUNK_SIZE as usize)?.to_vec() },
-            8 => Self::Auth { swarm_id: r.string(64)?, token: r.string(64)? },
-            9 => Self::AuthChallenge { swarm_id: r.string(64)?, nonce: r.nonce()? },
-            10 => Self::AuthProof { swarm_id: r.string(64)?, nonce: r.nonce()?, proof: r.nonce()? },
-            11 => Self::AuthResponse { swarm_id: r.string(64)?, proof: r.nonce()? },
+            12 => Self::PakeInit { swarm_id: r.string(64)?, session_id: r.fixed()?, share: r.fixed()? },
+            13 => Self::PakeReply { swarm_id: r.string(64)?, share: r.fixed()?, tag: r.fixed()? },
+            14 => Self::PakeConfirm { swarm_id: r.string(64)?, tag: r.fixed()? },
             _ => return Err("Unknown frame type".into()),
         };
         if r.offset != body.len() { return Err("Trailing frame data".into()); }
@@ -336,69 +336,29 @@ impl Message {
             Self::ChunkResponse { swarm_id, index, data } => {
                 out.push(7); blob(&mut out, swarm_id.as_bytes())?; out.extend(index.to_be_bytes()); blob(&mut out, data)?;
             }
-            Self::Auth { swarm_id, token } => { out.push(8); blob(&mut out, swarm_id.as_bytes())?; blob(&mut out, token.as_bytes())?; }
-            Self::AuthChallenge { swarm_id, nonce } => { out.push(9); blob(&mut out, swarm_id.as_bytes())?; out.extend_from_slice(nonce); }
-            Self::AuthProof { swarm_id, nonce, proof } => {
-                out.push(10); blob(&mut out, swarm_id.as_bytes())?; out.extend_from_slice(nonce); out.extend_from_slice(proof);
+            Self::PakeInit { swarm_id, session_id, share } => {
+                out.push(12); blob(&mut out, swarm_id.as_bytes())?; out.extend_from_slice(session_id); out.extend_from_slice(share);
             }
-            Self::AuthResponse { swarm_id, proof } => { out.push(11); blob(&mut out, swarm_id.as_bytes())?; out.extend_from_slice(proof); }
+            Self::PakeReply { swarm_id, share, tag } => {
+                out.push(13); blob(&mut out, swarm_id.as_bytes())?; out.extend_from_slice(share); out.extend_from_slice(tag);
+            }
+            Self::PakeConfirm { swarm_id, tag } => {
+                out.push(14); blob(&mut out, swarm_id.as_bytes())?; out.extend_from_slice(tag);
+            }
         }
-        if out.len() - 4 > body_cap(out[4])? { return Err("Outbound frame exceeds limit".into()); }
+        let cap = body_cap(out[4])?.ok_or("Cannot encode unknown LocalSwarm frame")?;
+        if out.len() - 4 > cap { return Err("Outbound frame exceeds limit".into()); }
         let length = u32::try_from(out.len() - 4).map_err(|_| "Frame too large")?;
         out[..4].copy_from_slice(&length.to_be_bytes());
         Ok(out)
     }
 }
 
-/// Legacy deterministic share credential: `SHA-256(swarm_id || ':' || pin)`.
-///
-/// It is retained only so this build keeps authenticating clients that still
-/// send `Message::Auth`, and because the wire format is shared with the
-/// reference Swift/Go engines. A client MUST NOT send it any more: it is
-/// offline-verifiable by whichever peer receives it. New clients use
-/// [`pin_proof`] over per-connection nonces instead.
-pub fn auth_token(swarm_id: &str, pin: &str) -> String {
-    let mut hash = Sha256::new();
-    hash.update(swarm_id.as_bytes()); hash.update(b":"); hash.update(pin.as_bytes());
-    hex::encode(hash.finalize())
-}
-
-/// HMAC-SHA-256 (RFC 2104). The crate set has no `hmac` dependency and this is
-/// small enough to keep the protocol self-contained.
-fn hmac_sha256(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
-    let mut block = [0u8; 64];
-    if key.len() > block.len() { block[..32].copy_from_slice(&Sha256::digest(key)); }
-    else { block[..key.len()].copy_from_slice(key); }
-    let mut inner = Sha256::new();
-    inner.update(block.map(|byte| byte ^ 0x36));
-    for part in parts { inner.update(part); }
-    let mut outer = Sha256::new();
-    outer.update(block.map(|byte| byte ^ 0x5c));
-    outer.update(inner.finalize());
-    outer.finalize().into()
-}
-
-/// Fresh 256-bit nonce for one PIN authentication exchange.
-pub fn auth_nonce() -> Result<[u8; 32], String> {
-    let mut nonce = [0u8; 32];
-    getrandom::fill(&mut nonce).map_err(|_| "Cannot create a LocalSwarm authentication nonce".to_string())?;
-    Ok(nonce)
-}
-
-/// Role-separated proof that one side knows the share PIN, bound to both
-/// per-connection nonces and the swarm identity. Neither side can replay it on
-/// another connection, and the seeder proves possession before the client sends
-/// anything derived from the PIN.
-pub fn pin_proof(pin: &str, role: &str, swarm_id: &str, client_nonce: &[u8; 32], server_nonce: &[u8; 32]) -> [u8; 32] {
-    let parts: [&[u8]; 6] = [b"localswarm-pin-v1:", role.as_bytes(), b":", swarm_id.as_bytes(), client_nonce, server_nonce];
-    hmac_sha256(pin.as_bytes(), &parts)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn normative_frames_and_auth() {
+    fn normative_frames() {
         let sid = "cd".to_string();
         let vectors = [
             (Message::Handshake { peer_id: "ab".into(), swarm_id: sid.clone() }, "0000000d01000000026162000000026364"),
@@ -407,7 +367,6 @@ mod tests {
             (Message::Have { swarm_id: sid.clone(), index: 5 }, "0000000b0500000002636400000005"),
             (Message::ChunkRequest { swarm_id: sid.clone(), index: 5 }, "0000000b0600000002636400000005"),
             (Message::ChunkResponse { swarm_id: sid.clone(), index: 5, data: vec![0,1,2] }, "00000012070000000263640000000500000003000102"),
-            (Message::Auth { swarm_id: sid, token: "ef".into() }, "0000000d08000000026364000000026566"),
         ];
         for (message, expected) in vectors {
             let encoded = message.encode().unwrap();
@@ -418,31 +377,25 @@ mod tests {
         }
     }
     #[test]
-    fn pin_exchange_frames_round_trip_and_proofs_are_connection_and_role_bound() {
+    fn share_code_frames_match_section_4_1() {
         let sid = "cd".to_string();
-        let client = [7u8; 32];
-        let server = [9u8; 32];
-        for message in [
-            Message::AuthChallenge { swarm_id: sid.clone(), nonce: client },
-            Message::AuthProof { swarm_id: sid.clone(), nonce: server, proof: [1u8; 32] },
-            Message::AuthResponse { swarm_id: sid.clone(), proof: [2u8; 32] },
+        for (message, expected) in [
+            (Message::PakeInit { swarm_id: sid.clone(), session_id: *b"0123456789abcdef", share: [7;32] },
+                format!("000000370c00000002636430313233343536373839616263646566{}", "07".repeat(32))),
+            (Message::PakeReply { swarm_id: sid.clone(), share: [7;32], tag: [9;32] },
+                format!("000000470d000000026364{}{}", "07".repeat(32), "09".repeat(32))),
+            (Message::PakeConfirm { swarm_id: sid, tag: [9;32] },
+                format!("000000270e000000026364{}", "09".repeat(32))),
         ] {
-            let encoded = message.encode().unwrap();
-            assert_eq!(Message::decode(&encoded[4..]).unwrap(), message);
+            let mut wire = hex::decode(expected).unwrap();
+            assert_eq!(message.encode().unwrap(), wire);
+            assert_eq!(Message::decode(&wire[4..]).unwrap(), message);
+            for len in 4..wire.len() { assert!(Message::decode(&wire[4..len]).is_err()); }
+            wire.push(0);
+            assert!(Message::decode(&wire[4..]).is_err());
         }
-        // RFC 4231 test case 2.
-        assert_eq!(hex::encode(hmac_sha256(b"Jefe", &[&b"what do ya want for nothing?"[..]])),
-            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
-        let seeder = pin_proof("493781", "server", &sid, &client, &server);
-        let client_proof = pin_proof("493781", "client", &sid, &client, &server);
-        assert_ne!(seeder, client_proof);
-        assert_ne!(seeder, pin_proof("493782", "server", &sid, &client, &server));
-        assert_ne!(seeder, pin_proof("493781", "server", &sid, &client, &[8u8; 32]));
-        assert_ne!(seeder, pin_proof("493781", "server", "ce", &client, &server));
-        // Nothing sent is the deterministic legacy credential, so a captured
-        // frame cannot be replayed or matched against a PIN guess.
-        assert_ne!(hex::encode(seeder), auth_token(&sid, "493781"));
-        assert_eq!(auth_nonce().unwrap().len(), 32);
+        for kind in 8..=11 { assert!(body_cap(kind).is_err()); }
+        assert_eq!(body_cap(15), Ok(None));
     }
     #[test]
     fn rejects_hostile_paths_and_bitfields() {

@@ -9,6 +9,9 @@ import { isSuspendedError } from "../error-visibility";
 import { SettingsSaveStatus, useSettingsAutosave } from "./SettingsAutosave";
 import { validSharingName } from "../sharing-name";
 import { queueSharedLibrary, type SharedLibraryBatchProgress } from "../shared-library-batch";
+import { protectedShareCode } from "../share-code";
+import ShareCodeField from "./ShareCodeField";
+import ShareBookDialog from "./ShareBookDialog";
 import "./localswarm-controls.css";
 
 interface Props {
@@ -42,7 +45,12 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
   const pendingPeerRef = useRef<string | null>(null);
   const [selectedPeer, setSelectedPeer] = useState<LocalSwarmPeer | null>(null);
   const selectedPeerRef = useRef<LocalSwarmPeer | null>(null);
-  const [pin, setPin] = useState("");
+  const explicitOpenRecord = useRef<string | null>(null);
+  const chosenGeneration = useRef<number | undefined>(undefined);
+  const [showOpenSessions, setShowOpenSessions] = useState(false);
+  const [enteredCode, setEnteredCode] = useState("");
+  const validCode = protectedShareCode(enteredCode);
+  const codeInput = useRef<HTMLInputElement>(null);
   const [inventory, setInventory] = useState<SharedLibraryInventory | null>(null);
   const inventoryRef = useRef<SharedLibraryInventory | null>(null);
   const [selectedSharedBooks, setSelectedSharedBooks] = useState<ReadonlySet<string>>(() => new Set());
@@ -91,6 +99,9 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
 
   const selectPeer = useCallback((peer: LocalSwarmPeer | null) => {
     selectedPeerRef.current = peer;
+    explicitOpenRecord.current = null;
+    chosenGeneration.current = undefined;
+    setShowOpenSessions(false);
     setSelectedPeer(peer);
     inventoryRef.current = null;
     setInventory(null);
@@ -104,7 +115,7 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
     setBatchPreparationError("");
     setBatchDownload(null);
     setExistingArchiveId(null);
-    setPin("");
+    setEnteredCode("");
   }, []);
 
   const load = useCallback(async () => {
@@ -115,7 +126,7 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
       const value = await api<LocalSwarmStatus>("localswarm_status");
       if (!alive.current || request !== statusRequest.current || !context || !isPrivacyContextCurrent(context)) return;
       const selected = selectedPeerRef.current;
-      if (selected && pendingPeerRef.current !== selected.id) {
+      if (selected && (selected.transport === "quic" || pendingPeerRef.current !== selected.id)) {
         const latest = value.peers.find((peer) => peer.id === selected.id)
           ?? (selected.transport === "quic-library"
             ? value.peers.find((peer) => peer.transport === "quic-library" && peer.peerId === selected.peerId)
@@ -123,7 +134,8 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
         // Discovery presentation may stop without revoking an accepted native
         // connection. Backend receipts retain and enforce its actual authority.
         const changed = latest && (latest.transport !== selected.transport || latest.peerId !== selected.peerId ||
-          (latest.transport === "quic" && selected.transport === "quic" && latest.swarmId !== selected.swarmId) ||
+          (latest.transport === "quic" && selected.transport === "quic" &&
+            (latest.swarmId !== selected.swarmId || latest.locked !== selected.locked || latest.host !== selected.host || latest.port !== selected.port)) ||
           (latest.transport === "quic-library" && selected.transport === "quic-library" &&
             latest.librarySessionId && inventoryRef.current && latest.librarySessionId !== inventoryRef.current.sessionId));
         // A missing mDNS entry is a transient discovery gap, not proof that
@@ -132,7 +144,10 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
         // identity invalidates the open catalog.
         const lost = !latest && (selected.transport === "quic" ||
           (selected.transport === "quic-library" && selected.discovery === "bluetooth"));
-        if (lost || changed) {
+        const needsCodeChoice = selected.transport === "quic" && !selected.locked && explicitOpenRecord.current !== selected.id &&
+          value.peers.some((peer) => peer.transport === "quic" && peer.swarmId === selected.swarmId && peer.locked);
+        const generationChanged = selected.transport === "quic" && value.admissionGeneration !== chosenGeneration.current;
+        if (lost || changed || needsCodeChoice || generationChanged) {
           revision.current++;
           selectPeer(null);
           setError(t("This share changed or is no longer available. Choose the sender again."));
@@ -273,41 +288,67 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
     closeReceive();
     onOpen({ bookId: book.id, path: "", title: book.title, scroll: 0 });
   }
-  function choosePeer(peer: LocalSwarmPeer) {
+  function choosePeer(peer: LocalSwarmPeer, chooseOpenAlternative = false) {
     if (blockedRef.current || operation.current || stopPending.current) return;
     revision.current++;
+    const generation = chooseOpenAlternative ? chosenGeneration.current : status.admissionGeneration;
+    if (peer.transport === "quic" && (generation === undefined || generation !== status.admissionGeneration)) {
+      selectPeer(null);
+      setError(t("This share changed or is no longer available. Choose the sender again."));
+      return;
+    }
     selectPeer(peer);
+    chosenGeneration.current = generation;
+    if (chooseOpenAlternative) explicitOpenRecord.current = peer.id;
     setError("");
     if (peer.transport === "quic-library") browseLibrary(peer);
     else if (!peer.locked) receiveBook(peer);
   }
-  function receiveBook(peer: LocalSwarmPeer, suppliedPin?: string) {
-    if (peer.transport !== "quic") return;
+  function receiveBook(peer: LocalSwarmPeer, shareCode?: string) {
+    if (peer.transport !== "quic" || (peer.locked ? !shareCode : shareCode !== undefined)) return;
+    const generation = chosenGeneration.current;
+    if (generation === undefined || selectedPeerRef.current !== peer) return;
     const version = ++revision.current;
     const args: LocalSwarmConnection = {
       host: peer.host, port: peer.port, swarmId: peer.swarmId, discoveryId: peer.id,
-      ...(suppliedPin ? { pin: suppliedPin } : {}),
+      admissionGeneration: generation, explicitOpenChoice: explicitOpenRecord.current === peer.id,
+      ...(peer.locked ? { shareCode } : {}),
     };
     void run(async (current, privacy) => {
       pendingPeerRef.current = peer.id;
       setPendingPeerId(peer.id);
       try {
-        const inspected = await api<LocalSwarmInspection>("localswarm_inspect", { ...args, privacyGeneration: privacy.generation });
-        if (!current() || revision.current !== version) return;
-        if (!inspected.supported) throw new Error(inspected.reason || t("This share is not a supported ZIM archive or split archive."));
-        if (inspected.archiveId && books.some((book) => book.id === inspected.archiveId)) {
-          selectPeer(null);
-          setExistingArchiveId(inspected.archiveId);
-          return;
+        if (!peer.locked) {
+          const inspected = await api<LocalSwarmInspection>("localswarm_inspect", { ...args, privacyGeneration: privacy.generation });
+          if (!current() || revision.current !== version) return;
+          if (inspected.admissionGeneration !== generation)
+            throw new Error(t("This share changed or is no longer available. Choose the sender again."));
+          if (!inspected.supported) throw new Error(inspected.reason || t("This share is not a supported ZIM archive or split archive."));
+          if (inspected.archiveId && books.some((book) => book.id === inspected.archiveId)) {
+            selectPeer(null);
+            setExistingArchiveId(inspected.archiveId);
+            return;
+          }
+          args.host = inspected.connectedHost || args.host;
         }
-        const job = await api<DownloadJob>("localswarm_download", {
-          ...args, host: inspected.connectedHost || args.host,
+        const result = await api<DownloadJob | { existingArchiveId: string }>("localswarm_download", {
+          ...args,
           directory: settings.downloadDirectory || undefined,
-          privacyGeneration: privacy.generation, admissionGeneration: inspected.admissionGeneration,
+          privacyGeneration: privacy.generation,
         }, () => current() && !document.hidden && revision.current === version && selectedPeerRef.current === peer);
         const present = current() && revision.current === version;
+        // Protected identity was checked on this very exchange. Never show
+        // discovery names or start a second handshake just to find the book.
+        if ("existingArchiveId" in result) {
+          if (!present) return;
+          if (!books.some((book) => book.id === result.existingArchiveId))
+            throw new Error(t("This archive is already in your library. Open Library to find it."));
+          selectPeer(null);
+          setExistingArchiveId(result.existingArchiveId);
+          return;
+        }
         // Track accepted work even when its initiating presentation retired.
-        onDownload({ kind: "download", id: job.id }, { privacy, focus: present });
+        onDownload({ kind: "download", id: result.id }, { privacy, focus: present });
         if (present) closeReceive();
       } catch (value) {
         if (current() && revision.current === version) throw value;
@@ -472,13 +513,6 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
       }
     });
   }
-  function shareBook(event: React.FormEvent) {
-    event.preventDefault();
-    const book = seedBook;
-    if (!book || !books.some((entry) => entry.id === book.id && entry.installationId === book.installationId && entry.available)) return;
-    setSeedBook(null);
-    void run(async () => { await api("localswarm_seed", { bookId: book.id }); });
-  }
   function saveNickname(event: React.FormEvent) {
     event.preventDefault();
     if (blockedRef.current || busy || !capturePrivacyContext()) return;
@@ -541,14 +575,27 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
     : connection?.phase === "connected" ? t("Connected. Loading the shared library…")
     : t("Connecting to the sender… Keep both apps open and approve any system connection prompt.");
 
+  const selectedGroup = selectedPeer?.transport === "quic" ? groups.get(selectedPeer.swarmId) : undefined;
+  const protectedGroup = selectedPeer?.transport === "quic" &&
+    (selectedPeer.locked || explicitOpenRecord.current === selectedPeer.id ||
+      selectedGroup?.some((peer) => peer.transport === "quic" && peer.locked));
+  const openAlternatives = selectedGroup?.filter((peer) => peer.transport === "quic" && !peer.locked) ?? [];
+  const choosingOpen = showOpenSessions && openAlternatives.length > 0;
+  function openSessions() {
+    return <fieldset className="localswarm-open-sessions">
+      <legend>{t("Choose an open session")}</legend>
+      {openAlternatives.map((peer, index) => <button key={peer.id} type="button" disabled={busy} autoFocus={choosingOpen && index === 0}
+        onClick={() => choosePeer(peer, true)}>{t("Open session {number}", { number: index + 1 })}</button>)}
+    </fieldset>;
+  }
   function peerCard(peer: LocalSwarmPeer) {
     return <article className="localswarm-peer" key={peer.id} aria-busy={pendingPeerId === peer.id}>
       <BookOpen size={22} aria-hidden="true" />
       <div className="localswarm-row-copy">
-        <strong id={`${id}-peer-${peer.id}`}><bdi>{peer.publisherName || peer.name || t("Nearby device")}</bdi></strong>
+        <strong id={`${id}-peer-${peer.id}`}><bdi>{peer.transport === "quic" && peer.locked ? t("Protected share") : peer.publisherName || peer.name || t("Nearby device")}</bdi></strong>
         <span className="muted">{peer.transport === "quic-library"
           ? <>{t("Shared library")}{peer.libraryCount != null ? <> · {t("{count} archives", { count: peer.libraryCount })}</> : null}</>
-          : <><bdi>{peer.name}</bdi> · {formatBytes(peer.totalBytes)}</>}</span>
+          : peer.locked ? formatBytes(peer.totalBytes) : <><bdi>{peer.name}</bdi> · {formatBytes(peer.totalBytes)}</>}</span>
       </div>
       <button id={`${id}-choose-${peer.id}`} type="button" aria-labelledby={`${id}-choose-${peer.id} ${id}-peer-${peer.id}`} disabled={blocked || busy} onClick={() => choosePeer(peer)}>{t("Choose")}</button>
     </article>;
@@ -625,6 +672,14 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
         {!blocked && status.discovery && <div className="localswarm-peers">
           {groups.size === 0 && <p className="localswarm-empty muted" role="status">{t("Looking for nearby devices… Keep both apps open.")}</p>}
           {[...groups].map(([key, peers]) => {
+            // A swarm with even one locked record must ask first. Open records
+            // are reachable only through the explicit code-free alternative.
+            const locked = peers.filter((peer) => peer.transport === "quic" && peer.locked);
+            if (locked.length) return <div className="localswarm-peer-group" key={key}>{peerCard(locked[0])}
+              {locked.length > 1 && <details className="localswarm-secondary">
+                <summary>{t("{count} other sessions", { count: locked.length - 1 })}</summary>{locked.slice(1).map(peerCard)}
+              </details>}
+            </div>;
             const ordered = [...peers].sort((left, right) =>
               (right.transport === "quic-library" ? right.libraryGeneration ?? 0 : 0) -
               (left.transport === "quic-library" ? left.libraryGeneration ?? 0 : 0));
@@ -641,7 +696,7 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
       {!blocked && status.seeds.length > 0 && <section className="localswarm-seeds" aria-labelledby={`${id}-offers-title`}>
         <h2 id={`${id}-offers-title`}>{t("Books you’re sharing")}</h2>
         {status.seeds.map((seed) => <article className="localswarm-seed" key={seed.id}>
-          <div className="localswarm-toolbar"><BookOpen size={21} aria-hidden="true" /><div className="localswarm-row-copy"><h3><bdi>{seed.name}</bdi></h3><span className="muted">{t("{count} connected devices · {size} sent", { count: seed.peerCount, size: formatBytes(seed.uploaded) })}</span></div><button type="button" disabled={busy} onClick={() => void run(async () => { await api("localswarm_stop_seed", { id: seed.id }); })}><Square size={15} aria-hidden="true" />{t("Stop sharing")}</button></div>
+          <div className="localswarm-toolbar"><BookOpen size={21} aria-hidden="true" /><div className="localswarm-row-copy"><h3><bdi>{seed.name}</bdi></h3><span>{seed.locked ? t("Protected share") : t("Open share")}</span><span className="muted">{t("{count} connected devices · {size} sent", { count: seed.peerCount, size: formatBytes(seed.uploaded) })}</span></div><button type="button" disabled={busy} onClick={() => void run(async () => { await api("localswarm_stop_seed", { id: seed.id }); })}><Square size={15} aria-hidden="true" />{t("Stop sharing")}</button></div>
         </article>)}
       </section>}
       <details className="localswarm-secondary localswarm-book-offer">
@@ -669,7 +724,8 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
         <div className="localswarm-toolbar"><button type="button" className="danger" disabled={blocked || stopping} onClick={() => void stop()}><Square size={15} aria-hidden="true" />{stopping ? t("Stopping…") : t("Stop all")}</button><span className="muted">{t("Stops finding and sharing, and pauses nearby transfers.")}</span></div>
         <p className="muted">{t("Nearby transfers appear in Downloads. Check who is sharing and only share content you have permission to distribute.")}</p>
       </footer>
-      {selectedPeer && !blocked && <Modal title={selectedPeer.publisherName || inventory?.name || selectedPeer.name || t("Nearby device")} onClose={closeReceive}>
+      {selectedPeer && !blocked && <Modal title={protectedGroup ? selectedPeer.transport === "quic" && selectedPeer.locked && !choosingOpen ? t("Protected share") : t("Open share") : selectedPeer.publisherName || inventory?.name || selectedPeer.name || t("Nearby device")}
+        initialFocus={selectedPeer.transport === "quic" && selectedPeer.locked ? codeInput : undefined} onClose={closeReceive}>
         {inventory ? <div className="localswarm-library">
           <p className="muted" role="status">{t("Connected")} · {t("{count} archives", { count: inventory.books.length })}</p>
           {inventory.books.length > 0 && <section className="localswarm-library-batch" aria-labelledby={`${id}-batch-title`}>
@@ -716,13 +772,21 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
             </article>;
           })}
           <div className="modal-actions"><button type="button" disabled={busy || pendingPeerId === selectedPeer.id} onClick={() => { const peer = selectedPeerRef.current; if (peer) { selectPeer(peer); browseLibrary(peer); } }}>{t("Refresh")}</button><button type="button" onClick={closeReceive}>{t("Close")}</button></div>
-        </div> : selectedPeer.transport === "quic" && selectedPeer.locked ? <form className="localswarm-seed-confirm" onSubmit={(event) => { event.preventDefault(); if (pin) receiveBook(selectedPeer, pin); }}>
-          <p>{t("The sender protected this book with a PIN. Ask them for it to download.")}</p>
+        </div> : choosingOpen ? <div className="localswarm-connection">
+          {openSessions()}
+          <div className="modal-actions"><button type="button" onClick={closeReceive}>{t("Cancel")}</button></div>
+        </div> : selectedPeer.transport === "quic" && selectedPeer.locked ? <form className="localswarm-seed-confirm" onSubmit={(event) => { event.preventDefault(); if (validCode) receiveBook(selectedPeer, validCode); }}>
+          <p>{t("Ask the sender for the share code to download this book.")}</p>
           {error && <p className="inline-error" role="alert">{error}</p>}
-          <label className="field">{t("Share PIN")}<input type="password" value={pin} autoComplete="off" autoFocus disabled={busy} onChange={(event) => setPin(event.target.value)} /></label>
-          <div className="modal-actions"><button type="button" onClick={closeReceive}>{t("Cancel")}</button><button className="primary" type="submit" disabled={busy || !pin}>{busy ? t("Starting download…") : t("Download")}</button></div>
+          <ShareCodeField value={enteredCode} onChange={setEnteredCode} disabled={busy} inputRef={codeInput} />
+          {openAlternatives.length > 0 && <button type="button" disabled={busy} onClick={() => {
+            if (openAlternatives.length === 1) choosePeer(openAlternatives[0], true);
+            else { setEnteredCode(""); setError(""); setShowOpenSessions(true); }
+          }}>{t("Try without a code")}</button>}
+          <div className="modal-actions"><button type="button" onClick={closeReceive}>{t("Cancel")}</button><button className="primary" type="submit" disabled={busy || !validCode}>{busy ? t("Starting download…") : t("Download")}</button></div>
         </form> : <div className="localswarm-connection">
           {error || connection?.error ? <p className="inline-error" role="alert">{errorText(error || connection?.error)}</p> : <p role="status">{pendingPeerId ? selectedPeer.transport === "quic-library" ? selectedPeer.discovery === "bluetooth" ? connectionText : t("Loading the shared library…") : t("Starting download…") : t("Choose Browse to open this shared library.")}</p>}
+          {explicitOpenRecord.current === selectedPeer.id && openAlternatives.length > 1 && openSessions()}
           <div className="modal-actions"><button type="button" onClick={closeReceive}>{t("Close")}</button><button type="button" disabled={busy || pendingPeerId === selectedPeer.id} onClick={() => selectedPeer.transport === "quic-library" ? browseLibrary(selectedPeer) : receiveBook(selectedPeer)}>{error ? t("Retry") : selectedPeer.transport === "quic-library" ? t("Browse") : t("Download")}</button></div>
         </div>}
       </Modal>}
@@ -730,9 +794,8 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
         <p role="status">{t("In library")}{!existingArchive.available && <> · {t("File missing")}</>}</p>
         <div className="modal-actions"><button type="button" onClick={() => setExistingArchiveId(null)}>{t("Close")}</button>{existingArchive.available ? <button type="button" className="primary" onClick={() => openExisting(existingArchive)}><BookOpen size={17} aria-hidden="true" />{t("Open {title}", { title: existingArchive.title })}</button> : <button type="button" className="primary" onClick={() => { setExistingArchiveId(null); onLibrary(); }}>{t("Library")}</button>}</div>
       </Modal>}
-      {seedBook && !blocked && <Modal title={t("Share “{name}”?", { name: seedBook.title })} onClose={() => setSeedBook(null)}>
-        <form onSubmit={shareBook} className="localswarm-seed-confirm"><p>{t("This book will be available to nearby devices until you stop sharing. Only share content you have permission to distribute.")}</p><div className="modal-actions"><button type="button" onClick={() => setSeedBook(null)}>{t("Cancel")}</button><button type="submit" className="primary" disabled={busy}><Upload size={16} aria-hidden="true" />{t("Share book")}</button></div></form>
-      </Modal>}
+      {seedBook && !blocked && availableBooks.some((book) => book.id === seedBook.id && book.installationId === seedBook.installationId) &&
+        <ShareBookDialog key={seedBook.installationId} book={seedBook} onCancel={() => setSeedBook(null)} onShared={() => { setSeedBook(null); void load(); }} />}
     </section>
   );
 }

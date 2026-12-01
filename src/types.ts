@@ -437,7 +437,7 @@ export interface DownloadJob extends AcquisitionVerification {
   uploaded?: number;
   uploadSpeed?: number;
   completedPaths?: string[];
-  requiresPin?: boolean;
+  requiresShareCode?: boolean;
   admissionGeneration?: number;
   /** Present when this job seeds an existing library archive. */
   shared?: boolean;
@@ -494,7 +494,9 @@ export type LocalSwarmConnection = {
   host: string;
   port: number;
   swarmId: string;
-  pin?: string;
+  shareCode?: string;
+  admissionGeneration: number;
+  explicitOpenChoice: boolean;
   /** Selected native discovery record; endpoint addresses are resolved natively. */
   discoveryId?: string;
 };
@@ -552,6 +554,8 @@ export interface PublicNearbyStatus {
   error?: string | null;
 }
 export interface LocalSwarmStatus {
+  /** Guard selected downloads against Stop in another window. */
+  admissionGeneration?: number;
   discovery: boolean;
   peers: LocalSwarmPeer[];
   seeds: LocalSwarmSeed[];

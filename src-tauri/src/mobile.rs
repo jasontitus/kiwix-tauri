@@ -224,6 +224,11 @@ fn lifecycle_generation(service: &Service, active: bool, checkpoint_transition: 
     }
     state.desired_active = active;
     state.checkpoint_transition = if active { None } else { checkpoint_transition };
+    if !active {
+        // Revoke at the admission edge. The deferred background worker can
+        // be superseded by a quick return to the foreground.
+        service.cancel_seed_preparation("main", None);
+    }
     #[cfg(target_os = "ios")]
     if !active {
         // Revoke live sensor access in the same critical section that closes

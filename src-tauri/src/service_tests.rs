@@ -1164,9 +1164,15 @@ async fn disposable_localswarm_cleanup_preserves_installed_original_and_retries_
     std::fs::copy(fixture(), &source).unwrap();
     sender.import_paths(vec![source.to_string_lossy().into_owned()], false).unwrap();
     let source_book = sender.store.read().unwrap().books[0].clone();
+    let preparation = sender.clone().dispatch("localswarm_begin_seed_preparation", json!({})).await.unwrap();
     let offer = sender.clone().dispatch("localswarm_seed", json!({
-        "bookId":source_book.metadata.id,
+        "bookId":source_book.metadata.id, "installationId":source_book.installation_id, "protected":false, "preparationId":preparation,
     })).await.unwrap();
+    for _ in 0..2 {
+        assert_eq!(sender.clone().dispatch("localswarm_acknowledge_seed_preparation", json!({"preparationId":preparation})).await.unwrap(), json!(true));
+    }
+    assert_eq!(sender.clone().dispatch("localswarm_cancel_seed_preparation", json!({"preparationId":preparation})).await.unwrap(), json!("alreadyShared"));
+    assert_eq!(sender.clone().dispatch("localswarm_stop_accepted_seed_preparation", json!({"__windowLabel":"other","preparationId":preparation})).await.unwrap(), json!(false));
 
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();
@@ -1185,6 +1191,11 @@ async fn disposable_localswarm_cleanup_preserves_installed_original_and_retries_
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
     }).await.expect("LocalSwarm fixture did not complete");
+    assert_eq!(sender.clone().dispatch("localswarm_stop_accepted_seed_preparation", json!({"preparationId":preparation})).await.unwrap(), json!(true));
+    assert_eq!(sender.clone().dispatch("localswarm_acknowledge_seed_preparation", json!({"preparationId":preparation})).await.unwrap(), json!(false));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while sender.localswarm.get().unwrap().status().await.unwrap()["seeds"] != json!([]) { tokio::task::yield_now().await; }
+    }).await.expect("explicit withdrawal must end the accepted offer");
     manager.pause(&job.id, false).await.unwrap();
 
     // Recreate a retained duplicate from before duplicate-admission rejection:
@@ -3710,17 +3721,71 @@ async fn new_acquisition_cannot_acknowledge_an_existing_installation_at_the_same
 }
 
 #[tokio::test]
+async fn localswarm_seed_preparation_cancels_only_its_unaccepted_offer() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let path = profile.0.join("selected.zim");
+    std::fs::copy(fixture(), &path).unwrap();
+    service.import_paths(vec![path.to_string_lossy().into_owned()], false).unwrap();
+    let book = service.store.read().unwrap().books[0].clone();
+    let begin = || service.clone().dispatch("localswarm_begin_seed_preparation", json!({}));
+    let args = |id: &Value| json!({"preparationId":id, "installationId":book.installation_id, "bookId":book.metadata.id, "protected":true});
+    let first = begin().await.unwrap();
+    assert_eq!(service.clone().dispatch("localswarm_cancel_seed_preparation", json!({"preparationId":first})).await.unwrap(), json!("withdrawn"));
+    assert!(service.clone().dispatch("localswarm_seed", args(&first)).await.is_err());
+    let next = begin().await.unwrap();
+    let mut changed = args(&next);
+    changed["installationId"] = json!("a replacement installation");
+    assert!(service.clone().dispatch("localswarm_seed", changed).await.is_err());
+    let mut missing = args(&next);
+    missing.as_object_mut().unwrap().remove("installationId");
+    assert!(service.clone().dispatch("localswarm_seed", missing).await.is_err());
+    let manager = service.localswarm.get().unwrap();
+    assert_eq!(manager.status().await.unwrap()["seeds"], json!([]));
+    let started = service.clone().dispatch("localswarm_seed", args(&next)).await.unwrap();
+    assert!(started["shareCode"].is_string());
+    assert_eq!(service.clone().dispatch("localswarm_cancel_seed_preparation", json!({"__windowLabel":"window-other","preparationId":next})).await.unwrap(), json!("expired"));
+    assert_eq!(manager.status().await.unwrap()["seeds"][0]["id"], started["id"]);
+    service.clone().dispatch("localswarm_cancel_seed_preparation", json!({"preparationId":next})).await.unwrap();
+    assert_eq!(service.clone().dispatch("localswarm_acknowledge_seed_preparation", json!({"preparationId":next})).await.unwrap(), json!(false));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while manager.status().await.unwrap()["seeds"] != json!([]) { tokio::task::yield_now().await; }
+    }).await.expect("dismissed offer must be withdrawn");
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn selected_offer_rejects_ambiguous_protection_instead_of_starting_open() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    for args in [
+        json!({"bookId":"test"}), json!({"bookId":"test","protected":null}),
+        json!({"bookId":"test","protected":"true"}), json!({"bookId":"test","protected":false,"pin":"old"}),
+        json!({"bookId":"test","protected":true,"shareCode":""}),
+    ] {
+        assert!(service.clone().dispatch("localswarm_seed", args).await.is_err());
+        assert!(service.localswarm.get().is_none());
+    }
+    for args in [json!({"shareCode":""}), json!({"shareCode":null}), json!({"shareCode":12345678}), json!({"pin":"old"})] {
+        assert!(service.clone().dispatch("localswarm_inspect", args.clone()).await.unwrap_err().contains("share code"));
+        assert!(service.clone().dispatch("localswarm_download", args).await.unwrap_err().contains("share code"));
+        assert!(service.localswarm.get().is_none());
+    }
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn localswarm_observation_and_inspection_do_not_create_profile_state() {
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();
-    service.clone().dispatch("localswarm_status", json!({})).await.unwrap();
+    let status = service.clone().dispatch("localswarm_status", json!({})).await.unwrap();
     assert!(service.clone().dispatch("localswarm_inspect", json!({
         "host":"", "port":1, "swarmId":"invalid"
     })).await.is_err());
-    let selected = service.clone().dispatch("localswarm_inspect", json!({
-        "host":"127.0.0.1", "port":19482, "swarmId":"c".repeat(64),
-        "discoveryId":"missing-record"
-    })).await.unwrap_err();
+    let mut selection = json!({"host":"127.0.0.1", "port":19482, "swarmId":"c".repeat(64), "discoveryId":"missing-record"});
+    assert!(service.clone().dispatch("localswarm_inspect", selection.clone()).await.is_err());
+    selection["admissionGeneration"] = status["admissionGeneration"].clone();
+    let selected = service.clone().dispatch("localswarm_inspect", selection).await.unwrap_err();
     assert!(selected.contains("no longer discovered"));
     assert!(service.localswarm.get().is_none());
     assert!(!profile.0.join("localswarm").exists());
@@ -3752,6 +3817,43 @@ async fn shared_library_publisher_retires_on_private_read_only_and_explicit_stop
         assert!(status["seeds"].as_array().unwrap().is_empty());
         assert!(manager.library_descriptor().await.is_none());
         service.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(mobile)]
+#[tokio::test]
+async fn mobile_share_cutovers_cancel_before_waiting_for_the_transfer_gate() {
+    for (command, args) in [
+        ("localswarm_stop", json!({})),
+        ("save_settings", json!({"settings":{"privateMode":true}})),
+        ("save_settings", json!({"settings":{"readOnly":true}})),
+        ("shutdown", json!({})),
+    ] {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        {
+            let mut state = service.mobile.state.lock().unwrap();
+            state.active = true;
+            state.desired_active = true;
+            state.inactive = false;
+        }
+        // Ownership held by an accepted download/resume while its protected
+        // peer is silent. Releasing these early would mask the inversion.
+        let _transfer = service.mobile.transfer_gate.lock().await;
+        let _mode = service.privacy_gate.read().await;
+        let (generation, peer) = service.localswarm_admission_token(None).unwrap();
+        let mut transition = std::pin::pin!(async {
+            if command == "shutdown" { service.shutdown().await.map(|()| Value::Null) }
+            else { service.clone().operation(command, args).await }
+        });
+        tokio::select! {
+            biased;
+            result = &mut transition => panic!("{command} returned before joining the gate: {result:?}"),
+            _ = peer.cancelled() => {},
+            _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("{command} waited for the gate before cancelling the peer"),
+        }
+        assert!(service.localswarm_admission_token(Some(generation)).is_err(), "{command} admitted a stale selection");
+        assert!(service.localswarm_admission_token(None).is_err(), "{command} reopened admission while the gate was held");
     }
 }
 

@@ -169,6 +169,24 @@ async fn retired_native_checksum_does_not_block_stop_or_publish_late_result() {
 }
 
 #[tokio::test]
+async fn abandoned_get_consent_expires_without_retaining_the_share_code_or_guess_ledger() {
+    let root = Temp::new();
+    let manager = LocalSwarmManager::new(Arc::new(Store::new(root.0.join("profile")).unwrap()), CancellationToken::new()).unwrap();
+    let code = ReceiveCode::enter(ReceiveCode::normalize(Some("0123-4567".into())).unwrap(), None).unwrap();
+    let ledger = Arc::downgrade(&code.attempt);
+    let raw = Arc::downgrade(&code);
+    let consent = DiskConsent::until(&manager, "issued".into(), Some(&code), None, tokio::time::Instant::now());
+    assert!(!consent.matches(&manager.inner.consent_key, Some("01234567")));
+    manager.inner.start_manifests.lock().unwrap().push_back(StartManifest { request: "request".into(), receipt: "receipt".into(), consent });
+    drop(code);
+    assert!(raw.upgrade().is_none());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while ledger.upgrade().is_some() { tokio::task::yield_now().await; }
+    }).await.unwrap();
+    assert!(manager.inner.start_manifests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn protected_transfer_restart_retains_data_but_never_credentials_or_automatic_activity() {
     let root = Temp::new();
     let source = root.0.join("source"); fs::create_dir(&source).unwrap();
@@ -180,28 +198,80 @@ async fn protected_transfer_restart_retains_data_but_never_credentials_or_automa
     let (manifest, pinned) = SourceSet::prepare(source_store, book, CancellationToken::new()).await.unwrap();
     let sid = manifest.swarm_id.clone();
     let reader: network::ChunkReader = Arc::new(move |index| pinned.chunk(index));
-    let secret = "638274-private-test-pin";
-    let server = network::seed(manifest, Uuid::new_v4().to_string(), Some(secret.into()), reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
+    let secret = "2718-9026";
+    let server = network::seed(manifest, Uuid::new_v4().to_string(), Some(network::SeedCode::fixture(secret)), reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
     server.stats.set_accepting(true);
     let profile = root.0.join("receiver-profile");
     let store = Arc::new(Store::new(profile.clone()).unwrap());
     store.update(|state| { state.settings.download_limit = 1; Ok(()) }).unwrap();
     let manager = LocalSwarmManager::new(store.clone(), CancellationToken::new()).unwrap();
+    let target = ConnectionTarget::manual("127.0.0.1".into(), server.port);
+    assert!(LocalSwarmManager::inspect(target.clone(), &sid, Some(secret), CancellationToken::new(), 0, false)
+        .await.err().unwrap().contains("Use Get"));
+    assert!(manager.start(target, sid.clone(), Some(secret.into()), root.0.join("received"), Some("unissued".into()))
+        .await.unwrap_err().contains("confirmation expired"));
+    for invalid in ["", "1234", "12-34"] { assert!(ReceiveCode::normalize(Some(invalid.to_owned())).is_err()); }
     let job = manager.start(ConnectionTarget::manual("127.0.0.1".into(), server.port), sid.clone(), Some(secret.into()), root.0.join("received"), None).await.unwrap();
     manager.pause(&job.id, false).await.unwrap();
+    let scope = format!("{}:{}", job.id, Uuid::new_v4());
+    let warning = crate::disk_warning::check_with_available(&root.0, Some(8), &scope, None, Some(8)).unwrap_err();
+    let receipt = disk_receipt(&warning).unwrap();
+    let code = ReceiveCode::enter(ReceiveCode::normalize(Some(secret.into())).unwrap(), None).unwrap();
+    let consent = DiskConsent::new(&manager, scope, Some(&code), Some(&job.id));
+    let ledger = Arc::downgrade(&code.attempt);
+    let raw = Arc::downgrade(&code);
+    drop(code);
+    assert!(raw.upgrade().is_none());
+    {
+        let mut state = manager.inner.state.lock().unwrap();
+        let saved = state.jobs.get_mut(&job.id).unwrap();
+        saved.job.status = "failed".into(); saved.job.error = Some(warning.clone());
+        state.running.insert(job.id.clone(), Running { cancel: CancellationToken::new(), task: tokio::spawn(async {}), progress: None, confirmation: Some(consent) });
+        manager.persist(&state).unwrap();
+    }
+    assert!(manager.resume(&job.id, Some("2718-9027".into()), Some(receipt.clone())).await.unwrap_err().contains("expired"));
+    assert_eq!(manager.list().unwrap()[0].error.as_deref(), Some(warning.as_str()));
+    {
+        let state = manager.inner.state.lock().unwrap();
+        let pending = state.running[&job.id].confirmation.as_ref().unwrap();
+        assert!(pending.matches(&manager.inner.consent_key, Some("27189026")));
+        assert!(Arc::ptr_eq(&pending.protected.as_ref().unwrap().1, &ledger.upgrade().unwrap()));
+    }
     drop(manager);
+    assert!(ledger.upgrade().is_none());
     let bytes = fs::read(profile.join("localswarm/jobs.json")).unwrap();
     let persisted = String::from_utf8(bytes).unwrap();
     assert!(!persisted.contains(secret));
-    assert!(!persisted.contains(&hex::encode(Sha256::digest(format!("{sid}:{secret}").as_bytes()))));
-    let restored = LocalSwarmManager::new(store, CancellationToken::new()).unwrap();
+    assert!(!persisted.contains("27189026"));
+    drop(store);
+    let read_only = Store::new_with_mode(profile.clone(), true).unwrap();
+    let visible = serde_json::to_string(&LocalSwarmManager::saved_jobs(&read_only).unwrap()).unwrap();
+    assert!(visible.contains("\"requiresShareCode\":true"));
+    assert!(!visible.contains(crate::disk_warning::WARNING_PREFIX));
+    for private in ["source_hints", secret, "27189026"] { assert!(!visible.contains(private)); }
+    assert_eq!(fs::read_to_string(profile.join("localswarm/jobs.json")).unwrap(), persisted);
+    drop(read_only);
+    let restored = LocalSwarmManager::new(Arc::new(Store::new(profile.clone()).unwrap()), CancellationToken::new()).unwrap();
     let jobs = restored.list().unwrap();
     assert_eq!(jobs[0].status, "paused");
-    assert!(jobs[0].requires_pin);
+    assert!(jobs[0].requires_share_code);
     assert!(restored.inner.state.lock().unwrap().running.is_empty());
     assert!(restored.resume(&job.id, None, None).await.is_err());
+    assert!(restored.resume(&job.id, Some(secret.into()), Some(receipt)).await
+        .unwrap_err().contains("confirmation expired"));
     assert!(!restored.status().await.unwrap()["discovery"].as_bool().unwrap());
     assert!(restored.status().await.unwrap()["seeds"].as_array().unwrap().is_empty());
+    restored.limits(0, 0);
+    restored.resume(&job.id, Some(secret.into()), None).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let current = restored.list().unwrap().remove(0);
+            if current.status == "complete" { break; }
+            assert_ne!(current.status, "failed", "{:?}", current.error);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert!(!fs::read_to_string(profile.join("localswarm/jobs.json")).unwrap().contains("source_hints"));
     restored.stop().await.unwrap(); server.shutdown().await;
 }
 
@@ -372,7 +442,7 @@ fn late_discovery_replenishes_sources_without_retrying_failed_or_cross_swarm_end
     };
     let mut attempted = HashSet::new();
     let mut queue = VecDeque::new();
-    sources::enqueue_discovered_sources(&sid, vec![peer("192.0.2.1", sid.clone())], &attempted, &HashSet::new(), &mut queue, false);
+    sources::enqueue_discovered_sources(&sid, vec![peer("192.0.2.1", sid.clone())], &attempted, &HashSet::new(), &mut queue, false, false);
     let first = queue.pop_front().unwrap();
     attempted.insert((first.hosts()[0].clone(), first.port()));
     assert!(queue.is_empty());
@@ -381,7 +451,7 @@ fn late_discovery_replenishes_sources_without_retrying_failed_or_cross_swarm_end
         peer("192.0.2.2", "b".repeat(64)),
         peer("192.0.2.3", sid.clone()),
         peer("192.0.2.3", sid.clone()),
-    ], &attempted, &HashSet::new(), &mut queue, false);
+    ], &attempted, &HashSet::new(), &mut queue, false, false);
     let replacement = queue.pop_front().unwrap();
     assert_eq!(replacement.hosts(), &["192.0.2.3"]);
     assert_eq!(replacement.port(), 19481);
@@ -420,11 +490,17 @@ async fn source_revocation_stops_buffered_throttled_chunks_and_retires_the_entir
             state.settings.upload_limit = 16;
             Ok(())
         }).unwrap();
-        let offer = service.clone().dispatch("localswarm_seed", json!({"bookId":book.metadata.id})).await.unwrap();
+        let protected = kind == "remove";
+        let preparation = service.clone().dispatch("localswarm_begin_seed_preparation", json!({})).await.unwrap();
+        let offer = service.clone().dispatch("localswarm_seed", json!({"bookId":book.metadata.id,"installationId":book.installation_id,"protected":protected,"preparationId":preparation})).await.unwrap();
+        service.clone().dispatch("localswarm_acknowledge_seed_preparation", json!({"preparationId":preparation})).await.unwrap();
+        let code = offer.get("shareCode").and_then(Value::as_str);
+        assert_eq!(code.is_some(), protected);
+        if let Some(code) = code { assert!(code.len() == 8 && code.bytes().all(|c| c.is_ascii_digit())); }
         let sid = offer["swarmId"].as_str().unwrap().to_string();
         let port = offer["port"].as_u64().unwrap() as u16;
         let client_cancel = CancellationToken::new();
-        let mut client = network::connect("127.0.0.1", port, &sid, None,
+        let mut client = network::connect("127.0.0.1", port, &sid, code,
             &Uuid::new_v4().to_string(), client_cancel.clone(), Arc::new(RateBudget::new(0))).await.unwrap();
         let mut transfer = tokio::spawn(async move {
             let result = client.get_chunk(0).await;
@@ -434,6 +510,7 @@ async fn source_revocation_stops_buffered_throttled_chunks_and_retires_the_entir
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let status = service.clone().dispatch("localswarm_status", json!({})).await.unwrap();
+            assert!(status["seeds"][0].get("shareCode").is_none(), "Listing must never reissue the sender's credential");
             if status["seeds"][0]["uploaded"].as_u64().unwrap_or(0) > 0 { break; }
             assert!(Instant::now() < deadline, "No real throttled payload was sent");
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -536,23 +613,36 @@ fn discovered_selection_binds_latest_record_and_keeps_all_safe_addresses() {
         library_generation: None,
         library_count: None,
     };
-    let selected = sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &sid, peer.port, false).unwrap();
+    let selected = sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &sid, peer.port, false, false).unwrap();
     assert_eq!(selected.hosts(), &["192.0.2.10", "198.51.100.20", "2001:db8::20"]);
-    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), "unknown", &sid, peer.port, false).is_err());
-    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &"d".repeat(64), peer.port, false).is_err());
-    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &sid, peer.port + 1, false).is_err());
-    let candidates = sources::source_candidates("198.51.100.20".into(), peer.port, &sid, vec![peer.clone()], false);
+    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), "unknown", &sid, peer.port, false, false).is_err());
+    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &"d".repeat(64), peer.port, false, false).is_err());
+    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &sid, peer.port + 1, false, false).is_err());
+    let candidates = sources::source_candidates("198.51.100.20".into(), peer.port, &sid, vec![peer.clone()], false, None);
     assert_eq!(candidates.len(), 1, "Addresses of one discovered peer are one source, not extra blocking sources");
     assert_eq!(candidates[0].hosts()[0], "198.51.100.20");
     assert_eq!(candidates[0].hosts().len(), 3);
     assert!(!candidates[0].direct(), "The default route preference must stay infrastructure-first");
-    let direct = sources::source_candidates("198.51.100.20".into(), peer.port, &sid, vec![peer.clone()], true);
+    let direct = sources::source_candidates("198.51.100.20".into(), peer.port, &sid, vec![peer.clone()], true, None);
     assert!(direct[0].direct(), "Direct mode must reach every dialed source");
-    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &sid, peer.port, true).unwrap().direct());
+    assert!(sources::selected_peer_target(std::slice::from_ref(&peer), &peer.id, &sid, peer.port, true, false).unwrap().direct());
     assert!(!ConnectionTarget::manual("192.0.2.1".into(), peer.port).direct());
+    let known = admission::SourceHint { record: "old-confirmed-record".into(), host: "198.51.100.20".into(),
+        endpoint: "198.51.100.20:19482".parse().unwrap() };
+    let mut spoof = peer.clone(); spoof.id = "alias-with-copied-peer-id".into(); spoof.locked = true;
+    let mixed = [peer.clone(), spoof.clone()];
+    assert!(sources::selected_peer_target(&mixed, &peer.id, &sid, peer.port, false, false).is_err());
+    assert!(sources::selected_peer_target(&mixed, &peer.id, &sid, peer.port, false, true).is_ok());
+    let protected = sources::source_candidates(peer.host.clone(), peer.port, &sid,
+        vec![peer.clone(), spoof], false, Some(std::slice::from_ref(&known)));
+    assert_eq!(protected[0].hosts(), &["198.51.100.20"]);
+    assert_eq!(protected.len(), 2, "An open advertisement cannot supply a protected dial");
+    assert!(protected[0].validate_mode(true).is_ok());
+    assert!(selected.validate_mode(true).is_err());
+    assert!(protected[1].validate_mode(false).is_err());
     let mut updated = peer;
     updated.host = "203.0.113.40".into(); updated.addresses = vec![updated.host.clone()];
-    let selected = sources::selected_peer_target(&[updated.clone()], &updated.id, &sid, updated.port, false).unwrap();
+    let selected = sources::selected_peer_target(&[updated.clone()], &updated.id, &sid, updated.port, false, false).unwrap();
     assert_eq!(selected.hosts(), &["203.0.113.40"]);
 }
 
@@ -628,6 +718,17 @@ async fn installed_archive_preflight_creates_no_transfer_or_destination() {
         assert_eq!(retained.available, available);
         assert_eq!(fs::read(&installed_path).unwrap(), original);
     }
+    let archive_data = Arc::new(original);
+    let code = "83651206";
+    let protected = network::seed(manifest.clone(), Uuid::new_v4().to_string(), Some(network::SeedCode::fixture(code)),
+        Arc::new(move |index| if index == 0 { Ok((*archive_data).clone()) } else { Err("Unknown chunk".into()) }),
+        Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
+    protected.stats.set_accepting(true);
+    let result = manager.start(ConnectionTarget::manual("127.0.0.1".into(), protected.port), manifest.swarm_id.clone(),
+        Some(code.into()), destination.clone(), None).await.unwrap_err();
+    assert_eq!(result, format!("[localswarm.alreadyInstalled] {}", book.metadata.id));
+    assert!(!destination.exists() && manager.list().unwrap().is_empty());
+    protected.shutdown().await;
     manager.stop().await.unwrap();
     server.shutdown().await;
 }

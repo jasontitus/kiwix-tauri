@@ -17,61 +17,61 @@
     {
       "code": "ar",
       "name": "العربية",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "bik",
       "name": "Bikol",
-      "coverage": 0.7396768402154399,
+      "coverage": 0.7222222222222222,
       "machineTranslated": true
     },
     {
       "code": "bn",
       "name": "বাংলা",
-      "coverage": 0.7390783961699581,
+      "coverage": 0.7216374269005847,
       "machineTranslated": true
     },
     {
       "code": "br",
       "name": "Brezhoneg",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "ca",
       "name": "Català",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "cs",
       "name": "Čeština",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "da",
       "name": "Dansk",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "dag",
       "name": "Dagbanli",
-      "coverage": 0.03949730700179533,
+      "coverage": 0.03859649122807018,
       "machineTranslated": false
     },
     {
       "code": "de",
       "name": "Deutsch",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "el",
       "name": "Ελληνικά",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
@@ -83,379 +83,379 @@
     {
       "code": "eo",
       "name": "Esperanto",
-      "coverage": 0.7402752842609216,
+      "coverage": 0.7228070175438597,
       "machineTranslated": true
     },
     {
       "code": "es",
       "name": "Español",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "fa",
       "name": "فارسی",
-      "coverage": 0.7396768402154399,
+      "coverage": 0.7222222222222222,
       "machineTranslated": true
     },
     {
       "code": "fi",
       "name": "suomi",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "fr",
       "name": "Français",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "gsw",
       "name": "Schwiizerdütsch",
-      "coverage": 0.5194494314781568,
+      "coverage": 0.5070175438596491,
       "machineTranslated": true
     },
     {
       "code": "ha",
       "name": "Hausa",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
       "code": "he",
       "name": "עברית",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "hi",
       "name": "हिन्दी",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
       "code": "hy",
       "name": "Հայերեն",
-      "coverage": 0.7396768402154399,
+      "coverage": 0.7222222222222222,
       "machineTranslated": true
     },
     {
       "code": "ia",
       "name": "Interlingua",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "id",
       "name": "Bahasa Indonesia",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "ie",
       "name": "Interlingue",
-      "coverage": 0.013165769000598444,
+      "coverage": 0.012865497076023392,
       "machineTranslated": false
     },
     {
       "code": "ig",
       "name": "Igbo",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
       "code": "igl",
       "name": "Igala",
-      "coverage": 0.028126870137642132,
+      "coverage": 0.027485380116959064,
       "machineTranslated": false
     },
     {
       "code": "io",
       "name": "Ido",
-      "coverage": 0.005984440454817474,
+      "coverage": 0.005847953216374269,
       "machineTranslated": false
     },
     {
       "code": "it",
       "name": "italiano",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "ja",
       "name": "日本語",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
       "code": "kab",
       "name": "Taqbaylit",
-      "coverage": 0.03411131059245961,
+      "coverage": 0.03333333333333333,
       "machineTranslated": false
     },
     {
       "code": "ko",
       "name": "한국어",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "ku-Latn",
       "name": "Kurdî",
-      "coverage": 0.7402752842609216,
+      "coverage": 0.7228070175438597,
       "machineTranslated": true
     },
     {
       "code": "lb",
       "name": "Lëtzebuergesch",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "ln",
       "name": "lingála",
-      "coverage": 0.7396768402154399,
+      "coverage": 0.7222222222222222,
       "machineTranslated": true
     },
     {
       "code": "mk",
       "name": "македонски",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "ms",
       "name": "Bahasa Melayu",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "my",
       "name": "မြန်မာဘာသာ",
-      "coverage": 0.7396768402154399,
+      "coverage": 0.7222222222222222,
       "machineTranslated": true
     },
     {
       "code": "nb",
       "name": "norsk bokmål",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "nl",
       "name": "Nederlands",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "nqo",
       "name": "ߒߞߏ",
-      "coverage": 0.026331538001196888,
+      "coverage": 0.025730994152046785,
       "machineTranslated": false
     },
     {
       "code": "or",
       "name": "ଓଡି଼ଆ",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "pa",
       "name": "ਪੰਜਾਬੀ",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "pl",
       "name": "Polski",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "ps",
       "name": "پښتو",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
       "code": "pt",
       "name": "português",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "pt-BR",
       "name": "Português do Brasil",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "ro",
       "name": "Română",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "roa-Tara",
       "name": "Tarandíne",
-      "coverage": 0.014961101137043686,
+      "coverage": 0.014619883040935672,
       "machineTranslated": false
     },
     {
       "code": "ru",
       "name": "русский",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "sc",
       "name": "Sardu",
-      "coverage": 0.029323758228605626,
+      "coverage": 0.02865497076023392,
       "machineTranslated": false
     },
     {
       "code": "scn",
       "name": "Sicilianu",
-      "coverage": 0.7396768402154399,
+      "coverage": 0.7222222222222222,
       "machineTranslated": true
     },
     {
       "code": "sdc",
       "name": "Sassaresu",
-      "coverage": 0.007779772591262717,
+      "coverage": 0.00760233918128655,
       "machineTranslated": false
     },
     {
       "code": "se",
       "name": "davvisámegillii",
-      "coverage": 0.7402752842609216,
+      "coverage": 0.7228070175438597,
       "machineTranslated": true
     },
     {
       "code": "sk",
       "name": "Slovenčina",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
       "code": "skr-Arab",
       "name": "سرائیکی",
-      "coverage": 0.04129263913824058,
+      "coverage": 0.04035087719298246,
       "machineTranslated": false
     },
     {
       "code": "sl",
       "name": "slovenščina",
-      "coverage": 0.7426690604428486,
+      "coverage": 0.7251461988304093,
       "machineTranslated": true
     },
     {
       "code": "sms",
       "name": "sääʹmǩiõll",
-      "coverage": 0.012567324955116697,
+      "coverage": 0.012280701754385965,
       "machineTranslated": false
     },
     {
       "code": "sq",
       "name": "Shqip",
-      "coverage": 0.7414721723518851,
+      "coverage": 0.7239766081871345,
       "machineTranslated": true
     },
     {
       "code": "sr-Cyrl",
       "name": "српски",
-      "coverage": 0.7402752842609216,
+      "coverage": 0.7228070175438597,
       "machineTranslated": true
     },
     {
       "code": "sro",
       "name": "Sardu campidanesu",
-      "coverage": 0.007779772591262717,
+      "coverage": 0.00760233918128655,
       "machineTranslated": false
     },
     {
       "code": "sv",
       "name": "Svenska",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "sw",
       "name": "Kiswahili",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "ta",
       "name": "தமிழ்",
-      "coverage": 0.7402752842609216,
+      "coverage": 0.7228070175438597,
       "machineTranslated": true
     },
     {
       "code": "te",
       "name": "తెలుగు",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "th",
       "name": "ภาษาไทย",
-      "coverage": 0.7402752842609216,
+      "coverage": 0.7228070175438597,
       "machineTranslated": true
     },
     {
       "code": "tn",
       "name": "Setswana",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "tr",
       "name": "Türkçe",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "uk",
       "name": "Українська",
-      "coverage": 0.7420706163973668,
+      "coverage": 0.724561403508772,
       "machineTranslated": true
     },
     {
       "code": "yi",
       "name": "ייִדיש",
-      "coverage": 0.7402752842609216,
+      "coverage": 0.7228070175438597,
       "machineTranslated": true
     },
     {
       "code": "yo",
       "name": "Èdè Yorùbá",
-      "coverage": 0.7408737283064033,
+      "coverage": 0.723391812865497,
       "machineTranslated": true
     },
     {
       "code": "zgh",
       "name": "ⵜⴰⵎⴰⵣⵉⵖⵜ ⵜⴰⵏⴰⵡⴰⵢⵜ",
-      "coverage": 0.015559545182525433,
+      "coverage": 0.0152046783625731,
       "machineTranslated": false
     },
     {
       "code": "zh-Hans",
       "name": "简体中文",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "zh-Hant",
       "name": "繁體中文",
-      "coverage": 0.7432675044883303,
+      "coverage": 0.7257309941520468,
       "machineTranslated": true
     },
     {
       "code": "zza",
       "name": "Zazaki",
-      "coverage": 0.02752842609216038,
+      "coverage": 0.026900584795321637,
       "machineTranslated": false
     }
   ]

@@ -1155,6 +1155,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crypto-bigint"
+version = "0.7.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
+dependencies = [
+ "cpubits",
+ "ctutils",
+ "num-traits",
+]
+
+[[package]]
 name = "crypto-common"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1221,6 +1232,7 @@ dependencies = [
  "fiat-crypto",
  "rustc_version",
  "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -3016,7 +3028,9 @@ dependencies = [
  "cap-std",
  "cc",
  "chksum-hash-sha2-256",
+ "crypto-bigint",
  "cssparser",
+ "curve25519-dalek",
  "directories",
  "dispatch2",
  "dom_query",
@@ -3025,6 +3039,7 @@ dependencies = [
  "getrandom 0.3.4",
  "gtk",
  "hex",
+ "hmac",
  "html5ever",
  "http",
  "icu_casemap",

@@ -47,12 +47,15 @@ function fixture(native) {
     // Android reports its system font scale in the shape iOS uses for Dynamic Type.
     mobile_dynamic_type_state: /android/i.test(navigator.userAgent) ? { category: "android", scale: 1.5 } : null,
   };
+  window.shellResults = results;
   window.calls = [];
   // Tests change these to make a command fail.
   window.failures = { save_bookmark: "Fixture write refused" };
   const dispatch = (command, args) => {
     window.calls.push({ command, args });
     if (window.failures[command]) throw new Error(window.failures[command]);
+    if (command === "mobile_ack_entry")
+      results.mobile_lifecycle_state.entries = results.mobile_lifecycle_state.entries.filter((entry) => entry.requestId !== args.requestId);
     return results[command] ?? null;
   };
   if (!native) {
@@ -390,6 +393,31 @@ test("Settings hides desktop-only copy without windows, and a typed download dir
 
 const IPHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148";
 const ANDROID = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36";
+test("notification Pause and Retry failures remain visible outside the resume dialog", { skip, timeout: 22000 }, async (t) => {
+  const { page, pageErrors } = await open(t, { native: true, userAgent: ANDROID });
+  page.setDefaultTimeout(5000);
+  for (const [action, phase, transport, status, command] of [
+    ["pause", "active", "http", "downloading", "pause_download"], ["retry", "failed", "torrent", "failed", "resume_download"],
+  ]) {
+    const message = `Fixture ${action} failed`;
+    await page.evaluate(({ action, phase, transport, status, command, message }) => {
+      const id = `job-${action}`;
+      window.shellResults.downloads = [{ id, fileName: "test.zim", destination: "/fixture/downloads/test.zim",
+        transport, status, url: "https://fixture.invalid/test.zim", downloaded: 0, total: 1024, speed: 0 }];
+      window.failures[command] = message;
+      window.shellResults.mobile_lifecycle_state.entries.push({
+        requestId: action, kind: "download-action", value: JSON.stringify({ id, action, phase }),
+      });
+      window.emitNative("kiwix-mobile-entry", {});
+    }, { action, phase, transport, status, command, message });
+    await page.waitForFunction((value) => [...document.querySelectorAll("[role=alert], [role=alertdialog]")]
+      .some((notice) => notice.textContent.includes(value)), {}, message);
+    await page.waitForFunction((id) => window.calls.some((call) => call.command === "mobile_ack_entry" && call.args.requestId === id), {}, action);
+    assert.equal(await page.$("dialog[open] input[type=password]"), null);
+  }
+  assert.deepEqual(pageErrors, []);
+});
+
 // Discover keeps its filters in a disclosure; the pickers are inside it.
 async function openPicker(page, until) {
   for (const selector of [".catalog-options:not([open]) > summary", ".catalog-options[open] details.facet-picker > summary"])
