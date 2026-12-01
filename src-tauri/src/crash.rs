@@ -788,8 +788,10 @@ fn secret_at(
         } else if suffix || quoted_key || next == gap || !matches!(key, "authorization" | "bearer") {
             continue;
         }
-        if next > lines.end[gap] && secret_header_at(scalars, next) {
-            continue; // No value on this line. Let the following header match itself.
+        if next > lines.end[gap] && next < scalars.len() {
+            // A folded value can itself look like a header. Neither its label
+            // nor a potential value on the following line is safe to retain.
+            return Some((next, scalars.len()));
         }
         let (start, end) = secret_value(scalars, lines, next, key);
         if end > start {
@@ -797,26 +799,6 @@ fn secret_at(
         }
     }
     None
-}
-
-/// A header whose value the scanner must handle independently, including
-/// prefixed labels such as `Set-Cookie` and `X-API-Key`.
-fn secret_header_at(scalars: &[char], mut at: usize) -> bool {
-    while scalars.get(at).is_some_and(char::is_ascii_alphabetic) {
-        if SECRET_KEYS.iter().any(|key| {
-            if !matches_ascii_word(scalars, at, key) { return false; }
-            let colon = find_from(scalars, at + key.len(), |c| !c.is_whitespace());
-            scalars.get(colon) == Some(&':') && scalars.get(colon + 1) != Some(&':')
-        }) {
-            return true;
-        }
-        let end = find_from(scalars, at, |c| !(c.is_ascii_alphanumeric() || c == '_'));
-        if scalars.get(end) != Some(&'-') {
-            break;
-        }
-        at = end + 1;
-    }
-    false
 }
 
 /// The range of the secret value that begins at `start`. The forms are tried
@@ -860,9 +842,6 @@ fn secret_value(scalars: &[char], lines: &Lines, start: usize, key: &str) -> (us
     if key == "authorization" && end > inner {
         let second = find_from(scalars, end, |scalar| !scalar.is_whitespace());
         if second > end {
-            if secret_header_at(scalars, second) {
-                return (start, end);
-            }
             let second_end = token_end(second);
             if second_end > second {
                 // A quoted credential or a field assignment must not be split
@@ -1281,7 +1260,7 @@ mod tests {
         }
         let cases: Vec<Case> =
             serde_json::from_str(include_str!("../tests/fixtures/crash-redaction-cases.json")).unwrap();
-        assert!(cases.len() >= 253, "the shared fixture lost cases: {}", cases.len());
+        assert!(cases.len() >= 257, "the shared fixture lost cases: {}", cases.len());
         let differing: Vec<String> = cases
             .iter()
             .filter_map(|case| {

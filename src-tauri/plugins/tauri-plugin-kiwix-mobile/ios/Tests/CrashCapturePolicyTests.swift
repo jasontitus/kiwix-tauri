@@ -99,7 +99,7 @@ final class CrashCapturePolicyTests: XCTestCase {
       #endif
     }
     let cases = try JSONDecoder().decode([Case].self, from: data)
-    XCTAssertGreaterThanOrEqual(cases.count, 253, "The shared fixture lost cases")
+    XCTAssertGreaterThanOrEqual(cases.count, 257, "The shared fixture lost cases")
     for item in cases {
       let actual = CrashIntake.redact(item.input)
       // Compared as scalars: `String ==` treats canonically equivalent text

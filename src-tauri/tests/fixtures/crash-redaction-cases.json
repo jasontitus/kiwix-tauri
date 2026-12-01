@@ -344,24 +344,40 @@
     "expected": "Authorization: [redacted] next"
   },
   {
+    "input": "Authorization: Bearer build-token\r\n:status: 401",
+    "expected": "Authorization: [redacted]"
+  },
+  {
+    "input": "Authorization: Bearer build-token: rejected",
+    "expected": "Authorization: [redacted]"
+  },
+  {
+    "input": "Authorization:\r\nbuild-token : rejected",
+    "expected": "Authorization: [redacted]"
+  },
+  {
+    "input": "Authorization: Basic password : rejected",
+    "expected": "Authorization: [redacted]"
+  },
+  {
     "input": "Authorization: abc123\nCookie: sid=private123",
-    "expected": "Authorization: [redacted] Cookie: [redacted]"
+    "expected": "Authorization: [redacted]"
   },
   {
     "input": "Authorization: abc123\r\nSet-Cookie: sid=private; other=value\r\nX-API-Key: key",
-    "expected": "Authorization: [redacted] Set-Cookie: [redacted] X-API-Key: [redacted]"
+    "expected": "Authorization: [redacted]"
   },
   {
     "input": "Authorization:\r\nCookie : sid=private; another=value\nnext",
-    "expected": "Authorization: Cookie : [redacted] next"
+    "expected": "Authorization: [redacted]"
   },
   {
     "input": "Authorization: Basic\n Cookie:sid=private; another=value\nnext",
-    "expected": "Authorization: [redacted] Cookie:[redacted] next"
+    "expected": "Authorization: [redacted]"
   },
   {
     "input": "Authorization: abc123 Cookie: sid=private; another=value",
-    "expected": "Authorization: [redacted] Cookie: [redacted]"
+    "expected": "Authorization: [redacted]"
   },
   {
     "input": "Authorization: abc123 password = 'two words'\nnext",

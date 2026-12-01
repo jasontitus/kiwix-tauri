@@ -29,7 +29,7 @@ class CrashRedactionTest {
     @Test
     fun redactionMatchesTheCanonicalCasesSharedWithRustAndSwift() {
         val cases = ObjectMapper().readTree(fixture())
-        assertTrue("the shared fixture lost cases: ${cases.size()}", cases.isArray && cases.size() >= 253)
+        assertTrue("the shared fixture lost cases: ${cases.size()}", cases.isArray && cases.size() >= 257)
         val differing = ArrayList<String>()
         for (case in cases) {
             val names = case.fieldNames().asSequence().toList().sorted()

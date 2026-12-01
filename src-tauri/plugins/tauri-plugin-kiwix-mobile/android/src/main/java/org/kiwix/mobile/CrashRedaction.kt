@@ -307,29 +307,12 @@ internal object CrashRedaction {
             } else if (suffix || quotedKey || next == gap || (key != "authorization" && key != "bearer")) {
                 continue
             }
-            if (next > lines.end[gap] && secretHeaderAt(points, next)) continue
+            // A folded value can itself look like a header. Do not retain its label or value.
+            if (next > lines.end[gap] && next < points.size) return Span(next, points.size)
             val value = secretValue(points, lines, next, key)
             if (value.end > value.start) return value
         }
         return null
-    }
-
-    /** A following header must match independently, including Set-Cookie and X-API-Key. */
-    private fun secretHeaderAt(points: IntArray, start: Int): Boolean {
-        var at = start
-        while (isAsciiLetter(points.at(at))) {
-            for (key in secretKeys) {
-                val end = at + key.length
-                if (asciiEquals(points, at, end, key)) {
-                    val colon = skipWhitespace(points, end)
-                    if (points.at(colon) == ':'.code && points.at(colon + 1) != ':'.code) return true
-                }
-            }
-            while (isAsciiAlphanumeric(points.at(at)) || points.at(at) == '_'.code) at++
-            if (points.at(at) != '-'.code) break
-            at++
-        }
-        return false
     }
 
     private fun secretTokenEnd(points: IntArray, from: Int): Int {
@@ -352,7 +335,6 @@ internal object CrashRedaction {
         if (key == "authorization" && end > inner) {
             val second = skipWhitespace(points, end)
             if (second > end) {
-                if (secretHeaderAt(points, second)) return Span(start, end)
                 val secondEnd = secretTokenEnd(points, second)
                 if (secondEnd > second) {
                     val ambiguous = (second until secondEnd).any { isOneOf(points[it], "\"':=") } ||

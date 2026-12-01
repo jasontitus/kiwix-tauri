@@ -302,29 +302,12 @@ enum CrashRedaction {
       } else if suffix || quotedKey || next == gap || !(key.name == "authorization" || key.name == "bearer") {
         continue
       }
-      if next > lines.end[gap], secretHeaderAt(chars, next) { continue }
+      // A folded value can itself look like a header. Do not retain its label or value.
+      if next > lines.end[gap], next < chars.count { return next..<chars.count }
       let value = secretValue(chars, lines, next, key: key.name)
       if value.upperBound > value.lowerBound { return value }
     }
     return nil
-  }
-
-  /// A following header must match independently, including Set-Cookie and X-API-Key.
-  private static func secretHeaderAt(_ chars: Text, _ start: Int) -> Bool {
-    var at = start
-    while at < chars.count, isASCIILetter(chars[at]) {
-      for key in secretKeys where at + key.scalars.count <= chars.count {
-        let end = at + key.scalars.count
-        if key.scalars.indices.allSatisfy({ lowercasedASCII(chars[at + $0]) == key.scalars[$0] }) {
-          let colon = skipWhitespace(chars, from: end)
-          if scalar(chars, colon) == ":", scalar(chars, colon + 1) != ":" { return true }
-        }
-      }
-      while at < chars.count, isASCIIAlphanumeric(chars[at]) || chars[at] == "_" { at += 1 }
-      if scalar(chars, at) != "-" { break }
-      at += 1
-    }
-    return false
   }
 
   /// The range of the secret value that begins at `start`: quoted (possibly
@@ -354,7 +337,6 @@ enum CrashRedaction {
       // `Basic dXNlcjpwYXNz`, `Bearer …`: the scheme and the credential.
       let second = skipWhitespace(chars, from: end)
       if second > end {
-        if secretHeaderAt(chars, second) { return start..<end }
         let secondEnd = tokenEnd(second)
         if secondEnd > second {
           let following = scalar(chars, skipWhitespace(chars, from: secondEnd))
