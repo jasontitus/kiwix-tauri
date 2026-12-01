@@ -37,14 +37,6 @@ pub struct FileIdentity {
 #[serde(transparent)]
 pub struct ContentIdentity(pub(crate) Vec<FileIdentity>);
 impl ContentIdentity {
-    /// A whole-second or absent Unix change clock cannot rule out an in-place
-    /// rewrite and restored mtime between two manual imports.
-    #[cfg(unix)]
-    pub(crate) fn supports_import_reuse(&self) -> bool {
-        !self.0.is_empty() && self.0.iter().all(|file| file.inode != 0
-            && file.changed.split_once(':').is_some_and(|(_, nanos)| nanos != "0"))
-    }
-
     pub(crate) fn from_files(files: &[(String, std::fs::File)]) -> Result<Self, String> {
         Self::from_handles(files.iter().map(|(_, file)| file))
     }

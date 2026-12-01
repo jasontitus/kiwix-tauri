@@ -1109,10 +1109,8 @@ impl Service {
             }
         }).await?;
         let result=self.admit_intake_batch(paths,attempt,receipt,label).await?;
-        if result.get("errors").and_then(Value::as_array).is_some_and(|errors|errors.is_empty()) {
-            let service=self.clone();
-            blocking(move || service.mobile_apply_archive_backup()).await?;
-        }
+        // An earlier relink can survive a later member's failure.
+        self.mobile_apply_archive_backup_async().await?;
         Ok(result)
     }
     pub(super) async fn mobile_command(self: Arc<Self>, command: &str, args: Value, label: &str) -> Result<Value, String> {

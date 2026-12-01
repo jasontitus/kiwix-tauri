@@ -560,7 +560,7 @@ impl Service {
                 if book.metadata.id != id {
                     return Err("Selected file is a different archive; import it separately".into());
                 }
-                let replacement = self.relink_installation(&id, book, &label, None).await?;
+                let replacement = self.relink_installation(&id, book, &label, None, || Ok(())).await?;
                 value(replacement)
             }
             "remove_book" => {

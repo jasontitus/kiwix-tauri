@@ -4,10 +4,10 @@ This changelog records source changes, not release certification. [v0.1.0](https
 
 ## Unreleased — 0.1.2
 
-- **Library storage:** An unavailable volume no longer counts as proof that an edition's original was deleted. If Trash fails, rollback and retry remain available when the original parts were verified and restored. A move will not overwrite an occupied destination; interrupted hard-link moves can leave a second link for recovery.
-- **Imports and downloads:** Reopening an archive skips the full checksum only when the app retains verification evidence for that installation and file. Mobile intake preserves unrecognized files on failure. Unsupported torrent layouts are rejected before transfer, and verification responds to cancellation between reads.
+- **Library storage:** An unavailable volume no longer counts as proof that an edition's original was deleted. If Trash fails, rollback and retry remain available when the original parts were verified and restored. On storage that cannot atomically rename without replacing the destination, file and folder moves are refused before creating a new name.
+- **Imports and downloads:** Reopening a mutable archive explicitly rechecks its checksum rather than trusting file timestamps. Mobile intake preserves unrecognized files on failure. Unsupported torrent layouts are rejected before transfer, and verification responds to cancellation between reads.
 - **Reader:** Changing the other tab while a restriction is being saved no longer applies the change to the replacement document. Cancelling a search no longer starts it again. Local reader updates preserve the visible scroll position.
-- **Crash records:** Shared redaction fixtures now cover 253 cases across Rust, Swift and Kotlin, including additional credential formats.
+- **Crash records:** Rust, Swift and Kotlin use shared regression cases for credential redaction, including credentials next to another header or a diagnostic message.
 
 ## Unreleased — 0.1.0 implementation
 
@@ -16,7 +16,6 @@ This changelog records source changes, not release certification. [v0.1.0](https
 - Address the 2026-11-27 cross-platform maintainability, reliability and usability review: 113 findings from eleven area reviews. Most are fixed, some partly, and some kept as accepted residuals. Every lane was adversarially re-reviewed until its reviewer closed it; apple and build hygiene closed on a recorded condition. Notable changes:
   - **Library files:**
     - abandoning an unfinished move proves the original is intact before the verified copy is deleted;
-    - on storage without exclusive rename, moving a file uses a hard link and private staging if supported; moving folders is refused rather than risking an overwrite.
   - **Downloads:**
     - a truncated download is no longer published as complete (ZIM header length check);
     - web seeds repair pieces in place and abandon a mirror response that delivers less than 128 KiB in 60 s;

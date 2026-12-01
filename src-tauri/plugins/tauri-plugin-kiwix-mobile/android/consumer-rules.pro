@@ -8,7 +8,7 @@
 }
 # Rust resolves these by JNI symbol name (Java_org_kiwix_mobile_<Class>_<method>):
 # NativeArticlePdf.authorityCurrent/commitHandoff and
-# KiwixMobilePlugin.installServiceEndpoint. Renaming the class or the method
+# KiwixMobilePlugin.installServiceEndpoint/intakeCopyStamp. Renaming the class or the method
 # leaves the symbol unresolved at first use. The Android Gradle plugin's default
 # rules keep native names too, but this library must not depend on a consumer
 # keeping those defaults enabled.

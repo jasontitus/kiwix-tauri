@@ -61,7 +61,7 @@ pub(crate) fn load_book_cancellable(
         check_archive(&archive, Some(cancel))?;
         let book = book_metadata(canonical, &archive, managed, Some(cancel))?;
         // A valid legacy path or filesystem may not support receipt evidence.
-        // Admission still requires the checksum above; only reuse is optional.
+        // Manual admission still checksums it; native intake also requires identity.
         let identity = match (before, archive.content_identity().ok(), crate::library_files::archive_content_identity(&book).ok()) {
             (Some(before), Some(after), current) if before != after || current.as_ref().is_some_and(|current| current != &before) => {
                 return Err("Archive changed during verification; retry the import".into());

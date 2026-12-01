@@ -234,6 +234,7 @@ class KiwixMobilePlugin(initialActivity: Activity) : Plugin(initialActivity) {
             nearbyBluetooth, nearbyJoin, nearbyRoutes)
     }
     @Keep private external fun installServiceEndpoint(endpoint: ApplicationResources)
+    @Keep private external fun intakeCopyStamp(ownedFd: Int): LongArray
     @Command fun installApplicationResources(invoke: Invoke) {
         try { installServiceEndpoint(applicationResources); invoke.resolve(JSObject()) }
         catch (error: Exception) { reject(invoke, error) }
@@ -2421,10 +2422,11 @@ class KiwixMobilePlugin(initialActivity: Activity) : Plugin(initialActivity) {
                     launchWorker(op) {
                         val copies = org.json.JSONArray()
                         val staging = OwnedDocuments(applicationContext,
-                            args.getString("destinationDirectory"), op.cancellation, { file, stat ->
-                                copies.put(JSONObject().put("path", file.path).put("device", stat.st_dev)
-                                    .put("inode", stat.st_ino).put("size", stat.st_size).put("changedSec", stat.st_ctime)
-                                    .apply { if (android.os.Build.VERSION.SDK_INT >= 27) put("changedNsec", stat.st_ctim.tv_nsec) })
+                            args.getString("destinationDirectory"), op.cancellation, { file, fd ->
+                                val stamp = intakeCopyStamp(ParcelFileDescriptor.dup(fd).detachFd())
+                                copies.put(JSONObject().put("path", file.path).put("device", stamp[0])
+                                    .put("inode", stamp[1]).put("size", stamp[2]).put("changedSec", stamp[3])
+                                    .put("changedNsec", stamp[4]))
                             }) { bytes, path -> progress(op, bytes, path) }
                         op.staging = staging
                         staging.pick(uris)

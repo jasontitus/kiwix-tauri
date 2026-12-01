@@ -124,8 +124,13 @@ impl IntakeAttempt {
         self.copies.iter().try_for_each(|(path, copy)| copy.unchanged(&self.dir, path))
     }
 
-    /// A failed pre-admission batch has no newly installed members. After
-    /// successful admission, restrict cleanup to the explicit duplicate set.
+    fn check_for_commit(&self, cancel: &tokio_util::sync::CancellationToken) -> Result<(), String> {
+        self.unchanged()?;
+        if cancel.is_cancelled() { Err(crate::imports::IMPORT_CANCELLED.into()) } else { Ok(()) }
+    }
+
+    /// Each logical archive is protected independently: an earlier relink or
+    /// edition reservation must not strand the other unadmitted copies.
     fn discard(self, store: &Store, duplicates: Option<&[String]>) -> Result<(), String> {
         self.same_directory()?;
         fn primary(path: &str) -> String {
@@ -138,24 +143,42 @@ impl IntakeAttempt {
             } else { path.to_owned() }
         }
         let duplicates = duplicates.map(|paths| paths.iter().map(|path| primary(path)).collect::<HashSet<_>>());
-        let (paths, copies): (Vec<_>, Vec<_>) = self.copies.into_iter().filter(|(path, _)| {
-            duplicates.as_ref().is_none_or(|set| !set.is_empty() && path.to_str().is_some_and(|path| set.contains(&primary(path))))
-        }).unzip();
-        if !paths.is_empty() {
-            store.with_acquisition_destinations(&paths, || {
-                let mut first_error = None;
-                for (path, copy) in paths.iter().zip(copies) {
-                    if let Err(error) = copy.discard(&self.dir, path) { first_error.get_or_insert(error); }
-                }
-                first_error.map_or(Ok(()), Err)
-            })?;
+        let mut cohorts: HashMap<String, (Vec<PathBuf>, Vec<_>)> = HashMap::new();
+        for (path, copy) in self.copies {
+            let key = primary(path.to_str().ok_or("Invalid staged filename")?);
+            if duplicates.as_ref().is_none_or(|set| set.contains(&key)) {
+                let (paths, copies) = cohorts.entry(key).or_default();
+                paths.push(path);
+                copies.push(copy);
+            }
         }
+        let mut first_error = None;
+        for (primary, (mut paths, copies)) in cohorts {
+            if !paths.iter().any(|path| path == Path::new(&primary)) { paths.push(PathBuf::from(primary)); }
+            let result = store.with_acquisition_destinations(&paths, || {
+                let mut failure = None;
+                for (path, copy) in paths.iter().zip(copies) {
+                    if let Err(error) = copy.discard(&self.dir, path) { failure.get_or_insert(error); }
+                }
+                failure.map_or(Ok(()), Err)
+            });
+            if let Err(error) = result { first_error.get_or_insert(error); }
+        }
+        if let Some(error) = first_error { return Err(error); }
         // An unknown entry (or an admitted sibling) keeps this directory.
         match self.dir.remove_open_dir() {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    fn failed(self, store: &Store, mut errors: Vec<Value>) -> Value {
+        let root = self.root.clone();
+        if let Err(error) = self.discard(store, None) {
+            errors.push(json!({"path":root,"error":error}));
+        }
+        json!({"books":[],"errors":errors})
     }
 }
 
@@ -197,11 +220,6 @@ type ImportHook = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync
 struct ImportCancel {
     token: tokio_util::sync::CancellationToken,
     cutovers: usize,
-    // Unix ctime detects in-place rewrites even when mtime is restored.
-    // Windows creation/mtime are not a change clock; without a retained
-    // deny-write handle, repeat import must checksum again.
-    #[cfg(unix)]
-    verified: VecDeque<(String, crate::integrity::ContentIdentity)>,
 }
 
 /// Cancels manual and monitored imports for a cutover (a policy change, or a
@@ -216,8 +234,6 @@ impl<'a> ImportCutover<'a> {
         let mut state = service.import_cancel.lock().unwrap_or_else(|error| error.into_inner());
         state.cutovers += 1;
         state.token.cancel();
-        #[cfg(unix)]
-        state.verified.clear();
         Self(service)
     }
 }
@@ -989,8 +1005,6 @@ impl Service {
             imports: Mutex::new(Arc::new(ImportManager::new()?)),
             import_cancel: Mutex::new(ImportCancel {
                 token: tokio_util::sync::CancellationToken::new(), cutovers: 0,
-                #[cfg(unix)]
-                verified: VecDeque::new(),
             }),
             #[cfg(test)]
             import_hook: Mutex::new(None),
@@ -1896,37 +1910,6 @@ impl Service {
     fn cancel_imports(&self) {
         self.import_cancel.lock().unwrap_or_else(|error| error.into_inner()).token.cancel();
     }
-    /// Reuse only an installation and byte identity actually verified by this
-    /// import session. Reader-cache hits are not evidence of a checksum.
-    #[cfg(unix)]
-    fn registered_at_path(&self, path: &str, managed: bool) -> Result<Option<Book>, String> {
-        let Ok(canonical) = std::fs::canonicalize(path) else { return Ok(None) };
-        if !canonical.is_file() {
-            return Ok(None);
-        }
-        // The cheap probe first: a desktop folder scan must not copy the whole
-        // profile once per new file. (Mobile has no such probe; its imports
-        // come from the app's own staging and are few.)
-        #[cfg(not(mobile))]
-        if !self.store.has_book_at_path(&canonical).unwrap_or(false) {
-            return Ok(None);
-        }
-        let Some(book) = self.store.read()?.books.into_iter().find(|book| {
-            book.source_reference.is_none() && Path::new(&book.path) == canonical
-        }) else {
-            return Ok(None);
-        };
-        // A different file now at that path, or one that cannot be opened,
-        // takes the full verified import, which reports what is wrong.
-        if !book.available || (managed && !book.managed) {
-            return Ok(None);
-        }
-        let current = crate::library_files::archive_content_identity(&book);
-        let state = self.import_cancel.lock().map_err(|_| "Import state unavailable")?;
-        Ok(current.ok().filter(|identity| !state.token.is_cancelled() && state.verified.iter()
-            .any(|(installation, verified)| installation == &book.installation_id && verified == identity))
-            .map(|_| book))
-    }
     pub fn import_paths(&self, paths: Vec<String>, managed: bool) -> Result<Value, String> {
         self.writable()?;
         #[cfg(mobile)]
@@ -1938,10 +1921,6 @@ impl Service {
             let result = (|| {
                 #[cfg(mobile)]
                 crate::library_files::mobile_import_paths(self.store.data_dir(), std::iter::once(path.as_str()))?;
-                #[cfg(unix)]
-                if let Some(book) = self.registered_at_path(&path, managed)? {
-                    return Ok(book);
-                }
                 #[cfg(test)]
                 {
                     let hook = self.import_hook.lock().unwrap().clone();
@@ -1950,22 +1929,12 @@ impl Service {
                 // A manually chosen file is admitted only after the same
                 // integrity check as a download. A corrupt copy must fail here,
                 // not when the reader opens it.
-                let (book, _identity) = crate::imports::load_book_cancellable(&path, managed, &cancel)?;
+                let (book, _) = crate::imports::load_book_cancellable(&path, managed, &cancel)?;
                 if cancel.is_cancelled() {
                     return Err(crate::imports::IMPORT_CANCELLED.to_owned());
                 }
                 self.register_books(std::slice::from_ref(&book), None)?;
-                let installed = self.store.book(&book.metadata.id)?.ok_or("Imported archive disappeared")?;
-                #[cfg(unix)]
-                if let Some(identity) = _identity.filter(|id| installed.path == book.path && id.supports_import_reuse() && !cancel.is_cancelled()) {
-                    let mut state = self.import_cancel.lock().map_err(|_| "Import state unavailable")?;
-                    if !cancel.is_cancelled() {
-                        state.verified.retain(|(installation, _)| installation != &installed.installation_id);
-                        if state.verified.len() >= ARCHIVE_CACHE_SLOTS { state.verified.pop_front(); }
-                        state.verified.push_back((installed.installation_id.clone(), identity));
-                    }
-                }
-                Ok(installed)
+                self.store.book(&book.metadata.id)?.ok_or_else(|| "Imported archive disappeared".into())
             })();
             match result {
                 Ok(book) => books.push(book),
@@ -2477,71 +2446,77 @@ impl Service {
         Ok(())
     }
     fn register_books(&self, books: &[Book], receipt: Option<&str>) -> Result<(), String> {
-        let _new_receipt = self.store.update(|state| {
-            for book in books {
-                if state.edition_intents.iter().any(|intent| intent.destination == book.path)
-                    || state.edition_transactions.iter().any(|transaction|
-                        // A completed rollback retains history, not import
-                        // authority over the preserved original after removal.
-                        // Nor does an original the person chose to delete.
-                        transaction.rolled_back_installation_id.is_none()
-                            && !transaction.original_discarded
-                            && (transaction.original.path == book.path || transaction.replacement.path == book.path
-                                || transaction.rollback_book.as_ref().is_some_and(|saved| saved.path == book.path)))
-                {
-                    return Err("This file belongs to an archive edition decision. Review it in Downloads instead of importing it separately".into());
-                }
+        let new_receipt = self.store.update(|state| Self::register_books_state(state, books, receipt))?;
+        self.books_registered(books, receipt, new_receipt);
+        Ok(())
+    }
+
+    fn register_books_state(state: &mut store::State, books: &[Book], receipt: Option<&str>) -> Result<bool, String> {
+        for book in books {
+            if state.edition_intents.iter().any(|intent| intent.destination == book.path)
+                || state.edition_transactions.iter().any(|transaction|
+                    // A completed rollback retains history, not import
+                    // authority over the preserved original after removal.
+                    // Nor does an original the person chose to delete.
+                    transaction.rolled_back_installation_id.is_none()
+                        && !transaction.original_discarded
+                        && (transaction.original.path == book.path || transaction.replacement.path == book.path
+                            || transaction.rollback_book.as_ref().is_some_and(|saved| saved.path == book.path)))
+            {
+                return Err("This file belongs to an archive edition decision. Review it in Downloads instead of importing it separately".into());
             }
-            // Canonical file paths are resolved before this transaction. Never
-            // probe every installed path here: one unavailable NAS would block
-            // all profile readers behind the transaction mutex.
-            let validate_reuse = |existing: &str, incoming: &str| -> Result<(), String> {
-                if receipt.is_some() || Path::new(existing) != Path::new(incoming) {
-                    return Err("Another copy of this archive is already in your library. Open that copy, or remove it before adding this file".into());
-                }
-                Ok(())
-            };
-            if let [book] = books {
-                if let Some(existing) = state.books.iter().find(|old| old.metadata.id == book.metadata.id) {
-                    validate_reuse(&existing.path, &book.path)?;
-                }
-            } else if !books.is_empty() {
-                let mut paths: HashMap<&str, &str> = state.books.iter()
-                    .map(|book| (book.metadata.id.as_str(), book.path.as_str()))
-                    .collect();
-                for book in books {
-                    if let Some(existing) = paths.get(book.metadata.id.as_str()) {
-                        validate_reuse(existing, &book.path)?;
-                    } else {
-                        paths.insert(book.metadata.id.as_str(), book.path.as_str());
-                    }
-                }
+        }
+        // Canonical file paths are resolved before this transaction. Never
+        // probe every installed path here: one unavailable NAS would block
+        // all profile readers behind the transaction mutex.
+        let validate_reuse = |existing: &str, incoming: &str| -> Result<(), String> {
+            if receipt.is_some() || Path::new(existing) != Path::new(incoming) {
+                return Err("Another copy of this archive is already in your library. Open that copy, or remove it before adding this file".into());
             }
+            Ok(())
+        };
+        if let [book] = books {
+            if let Some(existing) = state.books.iter().find(|old| old.metadata.id == book.metadata.id) {
+                validate_reuse(&existing.path, &book.path)?;
+            }
+        } else if !books.is_empty() {
+            let mut paths: HashMap<&str, &str> = state.books.iter()
+                .map(|book| (book.metadata.id.as_str(), book.path.as_str()))
+                .collect();
             for book in books {
-                if let Some(existing) = state
-                    .books
-                    .iter_mut()
-                    .find(|existing| existing.metadata.id == book.metadata.id)
-                {
-                    existing.path.clone_from(&book.path);
-                    existing.available = book.available;
-                    existing.metadata = book.metadata.clone();
-                    existing.managed |= book.managed;
+                if let Some(existing) = paths.get(book.metadata.id.as_str()) {
+                    validate_reuse(existing, &book.path)?;
                 } else {
-                    state.books.push(book.clone());
+                    paths.insert(book.metadata.id.as_str(), book.path.as_str());
                 }
             }
-            Ok(receipt.is_some_and(|receipt| state.consumed_acquisitions.insert(receipt.into())))
-        })?;
+        }
+        for book in books {
+            if let Some(existing) = state
+                .books
+                .iter_mut()
+                .find(|existing| existing.metadata.id == book.metadata.id)
+            {
+                existing.path.clone_from(&book.path);
+                existing.available = book.available;
+                existing.metadata = book.metadata.clone();
+                existing.managed |= book.managed;
+            } else {
+                state.books.push(book.clone());
+            }
+        }
+        Ok(receipt.is_some_and(|receipt| state.consumed_acquisitions.insert(receipt.into())))
+    }
+
+    fn books_registered(&self, books: &[Book], _receipt: Option<&str>, _new_receipt: bool) {
         #[cfg(any(target_os = "ios", target_os = "macos", target_os = "android"))]
         if _new_receipt {
-            if let Some(receipt) = receipt { self.notify_verified_admission(receipt, books); }
+            if let Some(receipt) = _receipt { self.notify_verified_admission(receipt, books); }
         }
         for book in books {
             self.invalidate(&book.metadata.id);
         }
         self.notify_library_changed();
-        Ok(())
     }
     /// Admit a mobile intake batch, resolving archives that are already
     /// installed by their immutable archive identity.
@@ -2559,12 +2534,13 @@ impl Service {
         &self,
         books: Vec<Book>,
         receipt: Option<&str>,
+        attempt: &IntakeAttempt,
+        cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<(Vec<Book>, Vec<String>), String> {
         let mut pending = Vec::with_capacity(books.len());
         let mut resolved = Vec::with_capacity(books.len());
         let mut duplicates = Vec::new();
-        {
-            let state = self.store.read()?;
+        let new_receipt = self.store.update(|state| {
             for book in books {
                 match state
                     .books
@@ -2583,17 +2559,12 @@ impl Service {
                     }
                 }
             }
-        }
-        if pending.is_empty() {
-            if let Some(receipt) = receipt {
-                self.store.update(|state| {
-                    state.consumed_acquisitions.insert(receipt.into());
-                    Ok(())
-                })?;
-            }
-            return Ok((resolved, duplicates));
-        }
-        self.register_books(&pending, receipt)?;
+            // After provider probes and lock acquisition, rebind every name
+            // to its verified descriptor before any mutation or receipt.
+            attempt.check_for_commit(cancel)?;
+            Self::register_books_state(state, &pending, receipt)
+        })?;
+        if !pending.is_empty() { self.books_registered(&pending, receipt, new_receipt); }
         Ok((resolved, duplicates))
     }
     /// Verify and admit one native intake batch (`mobile_copy_incoming`). The
@@ -2617,16 +2588,39 @@ impl Service {
     ) -> Result<Value, String> {
         let service = self.clone();
         let verified = blocking(move || {
-            let cancel = service.import_cancellation()?;
+            let cancel = match service.import_cancellation() {
+                Ok(cancel) => cancel,
+                Err(error) => {
+                    let errors = vec![json!({"path":attempt.root,"error":error})];
+                    return Ok(Err(attempt.failed(&service.store, errors)));
+                }
+            };
             let mut books = Vec::with_capacity(paths.len());
             let mut errors = Vec::new();
             // A name-based archive loader can discover split parts not supplied
             // by native. Never admit (and later manage) an unowned sibling, or
             // silently abandon a copied part outside the verified archive.
-            let mut unused: HashSet<_> = attempt.copies.iter().map(|(_, copy)| copy.object()).collect();
+            // The file persisted in the library must be the exact primary that
+            // the native command handed off, not a temporary canonical alias.
+            fn selected_part(primary: &str, part: &Path, index: usize) -> bool {
+                if index == 0 { return Path::new(primary) == part; }
+                let primary = primary.as_bytes();
+                let part = part.as_os_str().as_encoded_bytes();
+                if index >= 26 * 26 || primary.len() < 6 || primary.len() != part.len()
+                    || !primary[primary.len()-6..].eq_ignore_ascii_case(b".zimaa") { return false; }
+                let end = primary.len() - 2;
+                primary[..end].eq_ignore_ascii_case(&part[..end])
+                    && part[end..].eq_ignore_ascii_case(&[b'a' + (index / 26) as u8, b'a' + (index % 26) as u8])
+            }
+            let mut unused: HashMap<_, _> = attempt.copies.iter().map(|(path, copy)| (copy.object(), path.as_path())).collect();
             for path in paths {
-                match crate::imports::load_book_cancellable(&path, true, &cancel) {
-                    Ok((book, Some(identity))) if identity.0.iter().all(|part| unused.remove(&(part.device, part.inode))) => books.push(book),
+                let verified = crate::imports::load_book_cancellable(&path, true, &cancel);
+                #[cfg(test)]
+                if let Some(hook) = service.import_hook.lock().unwrap().as_ref() { hook(&cancel); }
+                match verified {
+                    Ok((book, Some(identity))) if book.path == path && !identity.0.is_empty()
+                        && identity.0.iter().enumerate().all(|(index, part)| unused.remove(&(part.device, part.inode))
+                            .is_some_and(|copy| selected_part(&path, copy, index))) => books.push(book),
                     Ok(_) => errors.push(json!({"path":path,"error":"Could not verify the exact native archive copy and all its parts"})),
                     Err(error) => errors.push(json!({"path":path,"error":error})),
                 }
@@ -2640,19 +2634,18 @@ impl Service {
             if errors.is_empty() {
                 if let Err(error) = attempt.unchanged() { errors.push(json!({"path":attempt.root,"error":error})); }
             }
-            if !errors.is_empty() {
-                let root = attempt.root.clone();
-                if let Err(error) = attempt.discard(&service.store, None) {
-                    errors.push(json!({"path":root,"error":error}));
+            if !errors.is_empty() { return Ok(Err(attempt.failed(&service.store, errors))); }
+            match service.intake_replacements(&books) {
+                Ok(replacements) => Ok(Ok((books, replacements, attempt, cancel))),
+                Err(error) => {
+                    let errors = vec![json!({"path":attempt.root,"error":error})];
+                    Ok(Err(attempt.failed(&service.store, errors)))
                 }
-                return Ok(Err(errors));
             }
-            let replacements = service.intake_replacements(&books)?;
-            Ok(Ok((books, replacements, attempt)))
         }).await?;
-        let (books, replacements, attempt) = match verified {
+        let (books, replacements, attempt, cancel) = match verified {
             Ok(verified) => verified,
-            Err(errors) => return Ok(json!({"books":[],"errors":errors})),
+            Err(result) => return Ok(result),
         };
         let mut errors = Vec::new();
         for (book, installation) in replacements {
@@ -2662,21 +2655,22 @@ impl Service {
                 if self.active_torrent_share(&id)?.is_some() {
                     return Err("Stop sharing this archive before relinking it".to_string());
                 }
-                self.relink_installation(&id, book, label, Some(&installation)).await
+                self.relink_installation(&id, book, label, Some(&installation), || attempt.check_for_commit(&cancel)).await
             }.await;
             if let Err(error) = relinked {
                 errors.push(json!({"path":path,"error":error}));
+                break;
             }
-        }
-        if !errors.is_empty() {
-            return Ok(json!({"books":[],"errors":errors}));
         }
         let service = self.clone();
         blocking(move || {
-            let paths = books.iter().map(|book| book.path.clone()).collect::<Vec<_>>();
-            let (books, duplicates) = match service.admit_incoming_books(books, receipt.as_deref()) {
+            if !errors.is_empty() { return Ok(attempt.failed(&service.store, errors)); }
+            let (books, duplicates) = match service.admit_incoming_books(books, receipt.as_deref(), &attempt, &cancel) {
                 Ok(result) => result,
-                Err(error) => return Ok(json!({"books":[],"errors":paths.into_iter().map(|path| json!({"path":path,"error":&error})).collect::<Vec<_>>()})),
+                Err(error) => {
+                    let errors = vec![json!({"path":attempt.root,"error":error})];
+                    return Ok(attempt.failed(&service.store, errors));
+                }
             };
             if let Err(error) = attempt.discard(&service.store, Some(&duplicates)) {
                 eprintln!("Kiwix mobile intake: removing duplicate staged copies failed: {error}");
@@ -2759,6 +2753,7 @@ impl Service {
         mut replacement: Book,
         label: &str,
         expected: Option<&str>,
+        validate: impl FnOnce() -> Result<(), String>,
     ) -> Result<Book, String> {
         let _source_guards = self.localswarm_source_mutation(Some(id)).await?;
         // A selected share pins its archive handles. Hold the slot for
@@ -2788,6 +2783,7 @@ impl Service {
                         && existing.installation_id == old.installation_id
                 })
                 .ok_or("Archive installation changed while relinking")?;
+            validate()?;
             *existing = replacement.clone();
             state.reader_storage.remove(&old.installation_id);
             Ok(())
@@ -2804,7 +2800,9 @@ impl Service {
                     blocking(move || crate::provider_reference::forget_registered(&reference)).await?;
                 }
             }
-            self.mobile_apply_archive_backup_async().await?;
+            // Native intake reconciles once, after the entire attempt. Backup
+            // metadata changes here would invalidate its remaining copy proofs.
+            if expected.is_none() { self.mobile_apply_archive_backup_async().await?; }
         }
         Ok(replacement)
     }

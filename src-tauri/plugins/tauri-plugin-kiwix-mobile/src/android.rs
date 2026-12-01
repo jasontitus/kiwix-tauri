@@ -27,6 +27,28 @@ pub extern "system" fn Java_org_kiwix_mobile_KiwixMobilePlugin_installServiceEnd
     if let Err(error) = result { let _ = env.throw_new("java/lang/IllegalStateException", error); }
 }
 
+/// Android 24–26's Java StructStat lacks fractional ctime. Measure the
+/// completed output itself on every supported API, never reopen its name.
+#[no_mangle]
+pub extern "system" fn Java_org_kiwix_mobile_KiwixMobilePlugin_intakeCopyStamp(
+    mut env: JNIEnv<'_>, _plugin: JObject<'_>, owned_fd: jni::sys::jint,
+) -> jni::sys::jlongArray {
+    use std::os::{fd::FromRawFd, unix::fs::MetadataExt};
+    // SAFETY: the private JNI caller transfers a fresh duplicate via detachFd.
+    let file = unsafe { std::fs::File::from_raw_fd(owned_fd) };
+    let result = (|| -> Result<_, String> {
+        let stat = file.metadata().map_err(|error| error.to_string())?;
+        let fields = [stat.dev() as i64, stat.ino() as i64, stat.size() as i64, stat.ctime(), stat.ctime_nsec()];
+        let array = env.new_long_array(fields.len() as i32).map_err(|error| error.to_string())?;
+        env.set_long_array_region(&array, 0, &fields).map_err(|error| error.to_string())?;
+        Ok(array.into_raw())
+    })();
+    result.unwrap_or_else(|error| {
+        let _ = env.throw_new("java/io/IOException", error);
+        std::ptr::null_mut()
+    })
+}
+
 impl Endpoint {
     fn call(&self, command: &str, payload: &Value) -> Result<Value, String> {
         let mut env = self.vm.attach_current_thread().map_err(|error| error.to_string())?;

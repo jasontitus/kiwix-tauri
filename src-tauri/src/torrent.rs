@@ -543,7 +543,7 @@ pub(crate) struct NativeCopyReceipt {
     #[cfg(unix)]
     pub(crate) changed_sec: i64,
     #[cfg(unix)]
-    pub(crate) changed_nsec: Option<i64>,
+    pub(crate) changed_nsec: i64,
 }
 
 /// A native copy handoff uses actual local basenames, not names parsed from
@@ -565,7 +565,7 @@ impl NativeIntakeCopy {
         #[cfg(unix)]
         let change_matches = {
             use std::os::unix::fs::MetadataExt;
-            receipt.changed_sec == stamp.ctime() && receipt.changed_nsec.is_none_or(|ns| ns == stamp.ctime_nsec())
+            receipt.changed_sec == stamp.ctime() && receipt.changed_nsec == stamp.ctime_nsec()
         };
         #[cfg(not(unix))]
         let change_matches = true;

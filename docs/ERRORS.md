@@ -551,6 +551,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/edition_updates.rs | The installed edition changed; rollback cannot overwrite it |  |
 | src-tauri/src/edition_updates.rs | The original archive could not be checked, so it was not deleted: {error} |  |
 | src-tauri/src/edition_updates.rs | The original archive failed verification; neither edition was changed |  |
+| src-tauri/src/edition_updates.rs | The original archive's deletion is unresolved. Check the recovery folder at {} before trying again |  |
 | src-tauri/src/edition_updates.rs | The original edition is already installed separately |  |
 | src-tauri/src/edition_updates.rs | The original of this edition is in the library. Remove it from the library instead |  |
 | src-tauri/src/edition_updates.rs | The original of this edition was already deleted |  |
@@ -566,6 +567,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/edition_updates.rs | ready |  |
 | src-tauri/src/edition_updates.rs | reserved |  |
 | src-tauri/src/edition_updates.rs | urn:uuid: |  |
+| src-tauri/src/edition_updates.rs | {ORIGINAL_UNAVAILABLE}: {err} |  |
 | src-tauri/src/edition_updates.rs | {ORIGINAL_UNAVAILABLE}: {e} |  |
 | src-tauri/src/edition_updates.rs | {error}. Could not save the restored original's identity: {e} |  |
 | src-tauri/src/exports.rs | Archive path contains dot segments that cannot be represented as an MHTML URL |  |
@@ -882,6 +884,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/library_files.rs | Staged copy changed; source retained |  |
 | src-tauri/src/library_files.rs | The exact selected archive primary is missing |  |
 | src-tauri/src/library_files.rs | The file at this archive's location is a different archive. Use Locate to find the right file |  |
+| src-tauri/src/library_files.rs | The restore rename returned the file to {}, but Kiwix could not verify it there: {err} |  |
 | src-tauri/src/library_files.rs | The staging folder was replaced and was preserved at {} |  |
 | src-tauri/src/library_files.rs | This action could not be verified. Try again |  |
 | src-tauri/src/library_files.rs | This archive is no longer in the library, so its unfinished move was dropped. Any of its files already in either folder were left in place.{leftover} |  |
@@ -909,6 +912,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/library_files.rs | {error}. Retained cleanup entries are recoverable at {}. {} |  |
 | src-tauri/src/library_files.rs | {error}. The unfinished move is kept and will be tried again at the next start: {cleanup} |  |
 | src-tauri/src/library_files.rs | {error}. This archive was not moved and is still in {} |  |
+| src-tauri/src/library_files.rs | {error}. {} |  |
 | src-tauri/src/library_files.rs | {}.{}.tmp |  |
 | src-tauri/src/library_files.rs | {}aa |  |
 | src-tauri/src/library_root.rs | .kiwix-library-marker-{} |  |
@@ -1631,6 +1635,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/maps/manager.rs | composing |  |
 | src-tauri/src/maps/manager.rs | map:{} |  |
 | src-tauri/src/maps/manager.rs | md5 |  |
+| src-tauri/src/maps/partials.rs | Cannot confirm all three names of the interrupted map move; they were preserved |  |
 | src-tauri/src/maps/partials.rs | Captured map contents changed; no bytes were deleted |  |
 | src-tauri/src/maps/partials.rs | Captured map partial changed identity or size; entry was preserved |  |
 | src-tauri/src/maps/partials.rs | Map checkpoint directory changed; no bytes were modified |  |
@@ -1638,10 +1643,14 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/maps/partials.rs | Map checkpoint has no resumable private output |  |
 | src-tauri/src/maps/partials.rs | Map checkpoint moved or changed identity during verification; no bytes were modified |  |
 | src-tauri/src/maps/partials.rs | Map cleanup capability was replaced; nothing was removed |  |
+| src-tauri/src/maps/partials.rs | Map cleanup slot is occupied |  |
 | src-tauri/src/maps/partials.rs | Map destination directory changed identity |  |
 | src-tauri/src/maps/partials.rs | Map file length changed during ownership verification |  |
+| src-tauri/src/maps/partials.rs | Map link changed during recovery; it was preserved as {previous}: {err} |  |
+| src-tauri/src/maps/partials.rs | Map link changed during recovery; it was put back |  |
 | src-tauri/src/maps/partials.rs | Map publication checkpoint has an invalid filename |  |
 | src-tauri/src/maps/partials.rs | Map publication directory changed; retained entries were not modified |  |
+| src-tauri/src/maps/partials.rs | Map rename capture is not private; its entries were preserved |  |
 | src-tauri/src/maps/partials.rs | Missing map cleanup capability |  |
 | src-tauri/src/maps/partials.rs | Previous rename capture changed; it was preserved |  |
 | src-tauri/src/maps/partials.rs | Published map changed identity during recovery; no bytes were modified |  |
@@ -2632,16 +2641,11 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/provider_reference.rs | reference |  |
 | src-tauri/src/provider_reference.rs | retry |  |
 | src-tauri/src/provider_reference.rs | sourceReference |  |
-| src-tauri/src/publication.rs | A replacement entry was preserved at {private}/entry: {e} |  |
-| src-tauri/src/publication.rs | A replacement folder was preserved at {private}/entry |  |
 | src-tauri/src/publication.rs | Confined publication requires a single filename |  |
 | src-tauri/src/publication.rs | Duplicate directory publication child |  |
 | src-tauri/src/publication.rs | Invalid confined publication filename |  |
-| src-tauri/src/publication.rs | Kiwix cannot rename a file on this storage without the risk of overwriting another one: it has no exclusive rename, and a hard link could not be created ({error}). Nothing was changed. Keep archives that Kiwix should move or delete on a different drive |  |
 | src-tauri/src/publication.rs | Publication path has no filename |  |
 | src-tauri/src/publication.rs | Publication source must be a regular file |  |
-| src-tauri/src/publication.rs | Rename capture directory is not private |  |
-| src-tauri/src/publication.rs | This storage cannot move a folder without risking overwriting another folder. Use a drive that supports exclusive rename |  |
 | src-tauri/src/publication.rs | Verified publication requires a regular file of the expected size without hard links |  |
 | src-tauri/src/publication.rs | Verified publication requires sibling filenames |  |
 | src-tauri/src/quit.rs | , |  |
@@ -2805,10 +2809,10 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/service.rs | External links are disabled in Settings. This address has not been opened. |  |
 | src-tauri/src/service.rs | Finish recovering the pending storage move before changing the download folder |  |
 | src-tauri/src/service.rs | Import manager unavailable |  |
-| src-tauri/src/service.rs | Import state unavailable |  |
 | src-tauri/src/service.rs | Imported archive disappeared |  |
 | src-tauri/src/service.rs | Invalid LocalSwarm port |  |
 | src-tauri/src/service.rs | Invalid saved transfer state: {e} |  |
+| src-tauri/src/service.rs | Invalid staged filename |  |
 | src-tauri/src/service.rs | Invalid torrent publication receipt |  |
 | src-tauri/src/service.rs | Leave read-only mode before changing settings |  |
 | src-tauri/src/service.rs | Map choice changed while waiting for its installation gate; retry verification with the current explicit choice |  |
@@ -3307,7 +3311,6 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/torrent.rs | Invalid saved transfer history: expected a list of jobs |  |
 | src-tauri/src/torrent.rs | Invalid saved transfer history: expected an object |  |
 | src-tauri/src/torrent.rs | Invalid saved transfer history: missing version |  |
-| src-tauri/src/torrent.rs | Invalid staged filename |  |
 | src-tauri/src/torrent.rs | Invalid torrent job identifier |  |
 | src-tauri/src/torrent.rs | Invalid torrent metadata filename |  |
 | src-tauri/src/torrent.rs | Invalid torrent publication intent |  |
