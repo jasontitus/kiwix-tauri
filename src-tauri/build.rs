@@ -2,6 +2,7 @@
 use std::env;
 fn main() {
     emit_archive_versions();
+    emit_build_identity();
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         println!("cargo:rustc-link-arg=-Wl,-z,max-page-size=16384");
         // Oboe selects the static C++ runtime. The NDK's API-level libc++.a
@@ -12,13 +13,33 @@ fn main() {
     // Platforms with an app-owned location provider (see permissions.rs). An
     // archive asks Kiwix, never the webview's own geolocation.
     println!("cargo::rustc-check-cfg=cfg(native_location)");
-    if matches!(
-        env::var("CARGO_CFG_TARGET_OS").as_deref(),
-        // Linux (GeoClue) and Android providers are written but not yet
-        // compiled; add "linux" | "android" here once they build and pass review.
-        Ok("macos" | "ios" | "windows")
-    ) {
-        println!("cargo:rustc-cfg=native_location");
+    println!("cargo:rerun-if-env-changed=KIWIX_EXPERIMENTAL_LOCATION");
+    match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos" | "ios" | "windows") => println!("cargo:rustc-cfg=native_location"),
+        // Linux (GeoClue) and Android providers are written but not shipped;
+        // move them to the arm above once they pass review and runtime tests.
+        // Until then the CI type-check opts in with this variable and the
+        // `experimental-location` feature (which supplies zbus on Linux).
+        Ok("linux" | "android") if env::var("KIWIX_EXPERIMENTAL_LOCATION").as_deref() == Ok("1") => {
+            assert!(
+                env::var_os("CARGO_FEATURE_EXPERIMENTAL_LOCATION").is_some(),
+                "KIWIX_EXPERIMENTAL_LOCATION=1 also needs --features experimental-location"
+            );
+            println!("cargo:rustc-cfg=native_location");
+        }
+        // Half an opt-in builds nothing extra; say so rather than ignore it.
+        Ok("linux" | "android") => {
+            let variable = env::var_os("KIWIX_EXPERIMENTAL_LOCATION").is_some();
+            let feature = env::var_os("CARGO_FEATURE_EXPERIMENTAL_LOCATION").is_some();
+            if variable || feature {
+                println!(
+                    "cargo:warning=Experimental location providers are not compiled: set KIWIX_EXPERIMENTAL_LOCATION=1 (it is {}) together with --features experimental-location (it is {})",
+                    if variable { "not 1" } else { "unset" },
+                    if feature { "on" } else { "off" },
+                );
+            }
+        }
+        _ => {}
     }
     // The authenticated headless preview embeds this directory independently of
     // Tauri's platform-specific frontendDist. Rebuild it when those assets change.
@@ -110,6 +131,69 @@ fn main() {
     }
 
     tauri_build_with_windows_manifest();
+}
+
+/// Expose the source revision in Settings so a test build is identifiable.
+fn emit_build_identity() {
+    let from_env = env::var("KIWIX_BUILD_COMMIT").ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let manifest_dir = env::var_os("CARGO_MANIFEST_DIR");
+    let file_commit = manifest_dir.as_ref()
+        .and_then(|dir| std::fs::read_to_string(std::path::Path::new(dir).join("BUILD_COMMIT")).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    if let Some(dir) = manifest_dir.as_ref() {
+        let path = std::path::Path::new(dir).join("BUILD_COMMIT");
+        if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    let commit = file_commit.or(from_env).or_else(|| {
+        let manifest_dir = manifest_dir.as_ref()?;
+        let root = std::path::Path::new(manifest_dir).parent()?.to_path_buf();
+        // Do not bind a source archive nested inside an unrelated checkout to
+        // that enclosing repository's HEAD. A real checkout always has .git
+        // (a directory, or a file for a linked worktree).
+        if !root.join(".git").exists() {
+            return None;
+        }
+        let output = std::process::Command::new("git")
+            .args(["-C", root.to_str()?, "rev-parse", "--short=12", "HEAD"])
+            .output().ok()?;
+        if !output.status.success() { return None; }
+        let value = String::from_utf8(output.stdout).ok()?.trim().to_owned();
+        (!value.is_empty()).then_some(value)
+    }).unwrap_or_else(|| "unknown".into());
+    println!("cargo:rustc-env=KIWIX_BUILD_COMMIT={commit}");
+    println!("cargo:rerun-if-env-changed=KIWIX_BUILD_COMMIT");
+    if let Some(manifest_dir) = manifest_dir {
+        if let Some(root) = std::path::Path::new(&manifest_dir)
+            .parent()
+            .filter(|root| root.join(".git").exists())
+        {
+            let git_path = |name: &str| {
+                std::process::Command::new("git")
+                    .args([
+                        "-C",
+                        root.to_string_lossy().as_ref(),
+                        "rev-parse",
+                        "--path-format=absolute",
+                        "--git-path",
+                        name,
+                    ])
+                    .output()
+                    .ok()
+                    .filter(|output| output.status.success())
+                    .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+                    .filter(|path| !path.is_empty())
+            };
+            if let (Some(head), Some(refs)) = (git_path("HEAD"), git_path("refs")) {
+                println!("cargo:rerun-if-changed={head}");
+                println!("cargo:rerun-if-changed={refs}");
+            }
+        }
+    }
 }
 
 /// Report the two reader dependencies selected by the application's lockfile.

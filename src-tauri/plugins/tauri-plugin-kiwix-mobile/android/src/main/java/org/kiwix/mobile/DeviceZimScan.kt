@@ -88,7 +88,8 @@ internal class DeviceZimScan(private val context: Context, private val externalD
         val entries = JSArray()
         for (archive in archives) {
             val token = UUID.randomUUID().toString()
-            tokens[token] = archive
+            cancellation.throwIfCanceled()
+            synchronized(tokens) { tokens[token] = archive }
             entries.put(JSObject().apply {
                 put("token", token)
                 put("name", archive.name)
@@ -107,7 +108,7 @@ internal class DeviceZimScan(private val context: Context, private val externalD
 
     fun open(token: String, persistent: Boolean, cancellation: CancellationSignal): JSObject {
         if (runCatching { UUID.fromString(token) }.isFailure) throw NativeDocumentError("SCAN_RESULT_EXPIRED")
-        val archive = tokens[token] ?: throw NativeDocumentError("SCAN_RESULT_EXPIRED")
+        val archive = synchronized(tokens) { tokens[token] } ?: throw NativeDocumentError("SCAN_RESULT_EXPIRED")
         if (!archive.readable || archive.problem != null)
             throw NativeDocumentError("SCANNED_ARCHIVE_UNAVAILABLE")
         // Candidate discovery never opens descriptors. Readability and the
@@ -146,7 +147,7 @@ internal class DeviceZimScan(private val context: Context, private val externalD
                     cancellation.throwIfCanceled()
                     if (out.size >= cap) return
                     val name = cursor.getString(nameIndex) ?: continue
-                    if (!archiveName.matches(name) || name.startsWith('.')) continue
+                    if (!archiveName.matches(name) || hiddenScanName(name)) continue
                     if (trashedIndex >= 0 && cursor.getInt(trashedIndex) != 0) continue
                     val data = if (dataIndex >= 0) cursor.getString(dataIndex) else null
                     if (data != null && (isOwnedPath(canonicalStoragePath(data), owned) ||
@@ -221,7 +222,7 @@ internal class DeviceZimScan(private val context: Context, private val externalD
             cancellation.throwIfCanceled()
             if (++visited[0] > 20000 || out.size >= cap) return
             val name = child.name
-            if (name.startsWith('.')) continue
+            if (hiddenScanName(name)) continue
             val lstat = runCatching { Os.lstat(child.path) }.getOrNull()
             // Only a symlink needs resolution; every other child is exactly one
             // component below a directory that was already proven canonical.
@@ -292,6 +293,9 @@ internal class DeviceZimScan(private val context: Context, private val externalD
                 if (out.size >= cap) return
                 val childId = cursor.getString(0) ?: continue
                 val name = runCatching { safeName(cursor.getString(1) ?: "") }.getOrNull() ?: continue
+                // Hidden entries (trashed or partial files, private folders) are
+                // skipped exactly as the MediaStore and shared-storage walks do.
+                if (hiddenScanName(name)) continue
                 val mime = cursor.getString(2) ?: ""
                 if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
                     directories.add(childId)
@@ -495,3 +499,6 @@ internal class DeviceZimScan(private val context: Context, private val externalD
         const val NOT_READABLE = "This location is not readable in place; import a copy."
     }
 }
+
+/** Dot-named files and folders are never device-scan candidates or walked. */
+internal fun hiddenScanName(name: String): Boolean = name.startsWith('.')

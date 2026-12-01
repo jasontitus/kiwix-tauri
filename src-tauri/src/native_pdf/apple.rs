@@ -1,21 +1,24 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-use super::{Authority, Commit, Destination, Files, Phase, Presentation};
-use crate::apple_requests::Registry;
-use std::{ffi::{c_char, CString}, path::PathBuf, sync::{Arc, LazyLock, atomic::AtomicBool}};
+use super::{Authority, Commit, Destination, Files, Presentation};
 #[cfg(target_os = "macos")]
-use {super::OwnedPdf, crate::apple_requests::ResultReceiver, std::{ffi::c_void, time::Duration}};
+use super::Phase;
+use crate::apple_requests::Registry;
+use std::{ffi::CString, path::PathBuf, sync::{Arc, LazyLock, atomic::AtomicBool}};
+#[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+use {super::OwnedPdf, crate::apple_requests::ResultReceiver, std::time::Duration};
 use tokio_util::sync::CancellationToken;
 static CALLBACKS: LazyLock<Registry<Files>> = LazyLock::new(Registry::default);
 type Admit = extern "C" fn(u64) -> bool;
 type Complete = extern "C" fn(u64, u8);
 unsafe extern "C" {
-    fn kiwix_pdf_start(id: u64, bootstrap: *const c_char, article: *const c_char, output: *const c_char, width: u32, height: u32, authority: Admit, complete: Complete);
-    fn kiwix_pdf_cancel(id: u64);
+    safe fn kiwix_pdf_start(id: u64, bootstrap: crate::ffi::CPath<'_>, article: crate::ffi::CPath<'_>, output: crate::ffi::CPath<'_>, width: u32, height: u32, authority: Admit, complete: Complete);
+    safe fn kiwix_pdf_cancel(id: u64);
 }
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
-    fn kiwix_pdf_print_start(id: u64, host: *mut c_void, path: *const c_char, title: *const c_char, authority: Admit, complete: extern "C" fn(u64, u8, i32)) -> bool;
-    fn kiwix_pdf_print_cancel(id: u64);
+    safe fn kiwix_pdf_print_start(id: u64, host: &objc2_app_kit::NSWindow, path: crate::ffi::CPath<'_>, title: crate::ffi::CPath<'_>, authority: Admit, complete: extern "C" fn(u64, u8, i32)) -> bool;
+    safe fn kiwix_pdf_print_cancel(id: u64);
 }
 extern "C" fn admitted(id: u64) -> bool { CALLBACKS.admitted(id) }
 extern "C" fn complete(id: u64, status: u8) {
@@ -50,8 +53,9 @@ struct NativeRequest(u64);
 impl Drop for NativeRequest {
     fn drop(&mut self) {
         if CALLBACKS.revoke(self.0) {
-            // SAFETY: this ID identifies the native renderer started below.
-            unsafe { kiwix_pdf_cancel(self.0); }
+            // The native cancel only looks up this ID and is a no-op once the
+            // renderer has finished, so it is declared safe at the ABI.
+            kiwix_pdf_cancel(self.0);
         }
     }
 }
@@ -64,9 +68,9 @@ pub async fn render(_app: tauri::AppHandle, bootstrap: String, article: String, 
     let output = CString::new(output.to_str().ok_or("PDF output path is not UTF-8")?).map_err(|_| "Invalid PDF output path")?;
     let (id, receiver) = CALLBACKS.register(authority, files)?;
     let _request = NativeRequest(id);
-    // SAFETY: the bridge copies these C strings before returning. The request
-    // owns its registered ID and the callbacks have the declared C ABI.
-    unsafe { kiwix_pdf_start(id, bootstrap.as_ptr(), article.as_ptr(), output.as_ptr(), width, height, admitted, complete); }
+    // The bridge copies these C strings before returning. The request owns its
+    // registered ID and the callbacks have the declared C ABI.
+    kiwix_pdf_start(id, crate::ffi::CPath::new(&bootstrap), crate::ffi::CPath::new(&article), crate::ffi::CPath::new(&output), width, height, admitted, complete);
     tokio::select! {
         result = receiver => result.map_err(|_| "Native Apple PDF provider stopped")?,
         _ = cancel.cancelled() => Err("Article PDF export was cancelled".into()),
@@ -119,14 +123,13 @@ impl ScheduledPrint {
             print_complete(id, 1, 0);
             return;
         }
-        let Ok(host) = origin.ns_window() else {
+        let Ok(host) = crate::apple_window::WindowRef::new(&origin) else {
             print_complete(id, 4, 0);
             return;
         };
-        // SAFETY: this runs on the AppKit thread with the originating window
-        // live. The bridge takes a strong window reference and copies the
-        // strings. It accepts only a registered ID and the matching callbacks.
-        if unsafe { kiwix_pdf_print_start(id, host, path.as_ptr(), title.as_ptr(), admitted, print_complete) } {
+        // The bridge takes a strong window reference and copies both strings.
+        // It accepts only a registered ID and the matching callbacks.
+        if kiwix_pdf_print_start(id, host.window(), crate::ffi::CPath::new(&path), crate::ffi::CPath::new(&title), admitted, print_complete) {
             self.0 = None;
         } else {
             print_complete(id, 9, 0);
@@ -167,9 +170,9 @@ struct PrintRequest(u64);
 impl PrintRequest {
     fn cancel(&self) {
         if CALLBACKS.revoke(self.0) {
-            // SAFETY: this ID is dedicated to this print request, whether its
-            // native start is pending, active, or already returning completion.
-            unsafe { kiwix_pdf_print_cancel(self.0); }
+            // The native cancel only looks up this ID and is a no-op once the
+            // print request has finished, so it is declared safe at the ABI.
+            kiwix_pdf_print_cancel(self.0);
         }
     }
 }

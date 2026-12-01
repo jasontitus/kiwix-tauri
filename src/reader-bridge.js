@@ -11,6 +11,35 @@
     if (link.namespaceURI !== "http://www.w3.org/1999/xhtml") return link.href;
     return (link.localName === "area" ? nativeAreaHref : nativeAnchorHref).call(link);
   }
+  // Archive scripts run in this same realm after this bootstrap and can replace
+  // any prototype getter or method the bridge looks up later. Everything that
+  // touches a message from the shell before its secrets are out of reach is
+  // therefore captured here, while the realm is still pristine, and called
+  // through pre-bound natives: the MessageEvent accessors, own-property reads
+  // of the message (a missing field must not fall through to a getter planted
+  // on Object.prototype), and stopImmediatePropagation.
+  const capturedGetter = (prototype, key) => {
+    try {
+      const getter = Object.getOwnPropertyDescriptor(prototype, key)?.get;
+      return getter ? Function.prototype.call.bind(getter) : null;
+    } catch (_) { return null; }
+  };
+  const messagePrototype = typeof MessageEvent === "function" ? MessageEvent.prototype : null;
+  const nativeMessageData = messagePrototype && capturedGetter(messagePrototype, "data");
+  const nativeMessageSource = messagePrototype && capturedGetter(messagePrototype, "source");
+  const nativeMessageOrigin = messagePrototype && capturedGetter(messagePrototype, "origin");
+  // Without a MessageEvent constructor (a test double, never a webview) there
+  // is no prototype to hook either.
+  const messageData = (event) => (nativeMessageData ? nativeMessageData(event) : event.data);
+  const messageSource = (event) => (nativeMessageSource ? nativeMessageSource(event) : event.source);
+  const messageOrigin = (event) => (nativeMessageOrigin ? nativeMessageOrigin(event) : event.origin);
+  const hasOwnField = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+  const ownField = (message, key) => (hasOwnField(message, key) ? message[key] : undefined);
+  const stopMessage = typeof Event === "function" && typeof Event.prototype.stopImmediatePropagation === "function"
+    ? Function.prototype.call.bind(Event.prototype.stopImmediatePropagation) : null;
+  // `window.parent` is replaceable by page script; the embedding window is not.
+  const embedder = window.parent;
+  const archiveOrigin = location.origin;
   let archiveChild = false;
   try { archiveChild = window.parent.location.origin === location.origin; } catch (_) { /* Shell is cross-origin. */ }
   const descendantChannel = "kiwix-reader-media";
@@ -227,10 +256,14 @@
     reportMediaState();
   }
   window.addEventListener("message", (event) => {
-    const message = event.data;
-    if (mediaRetired || event.origin !== location.origin ||
-        message?.channel !== descendantChannel || message.version !== 1) return;
-    if (archiveChild && event.source === window.parent) {
+    // This listener is registered before the shell listener below, so it sees
+    // the shell's messages first. Its channel is archive-to-archive only: a
+    // message from any other origin leaves before anything hookable runs.
+    if (messageOrigin(event) !== archiveOrigin) return;
+    const message = messageData(event);
+    if (mediaRetired || message?.channel !== descendantChannel || message.version !== 1) return;
+    const eventSource = messageSource(event);
+    if (archiveChild && eventSource === window.parent) {
       if (message.type === "probe") {
         mediaPost(window.parent, "hello", "");
       } else if (message.type === "init" && typeof message.session === "string" &&
@@ -259,13 +292,13 @@
       }
       return;
     }
-    const frame = childFrame(event.source);
+    const frame = childFrame(eventSource);
     if (!frame) return;
     if (message.type === "hello") {
       const entry = mediaChildren.get(frame);
       if (entry && entry.document !== frame.contentDocument) cancelMediaRestore();
       if (!entry || entry.document !== frame.contentDocument) initializeMediaChild(frame);
-      else mediaPost(event.source, "init", entry.session);
+      else mediaPost(eventSource, "init", entry.session);
       return;
     }
     const entry = mediaChildren.get(frame);
@@ -725,7 +758,7 @@
   // Bootstrap must precede archive scripts. Keep the gesture proof private:
   // only the cross-origin shell receives it, never this window.
   const readingPanToken = crypto.randomUUID();
-  const postToParent = parent.postMessage.bind(parent);
+  const postToParent = embedder.postMessage.bind(embedder);
   // Announce the private gesture token before any archive script can run. The
   // shell pins this first announcement per document, so a document replaced by
   // archive code later cannot bind or forge gestures with a token of its own.
@@ -900,8 +933,10 @@
     };
   } catch (_) { return null; } })();
   let photoChooser = false;
-  // Per-document secret from reader-init (hidden from archive scripts): the
-  // shell accepts a photo request only with it.
+  // Per-session secret from reader-init: the shell accepts a photo request only
+  // with it. The shell listener below takes it out of the message before any
+  // archive script can run, and it leaves this closure only in the pre-bound
+  // post of a photo request.
   let photoSecret = "";
   let photoPending = null;
   function clearPhotoPending() {
@@ -1024,8 +1059,11 @@
     post("reading-pan", { token: readingPanToken, sequence: ++readingPanSequence,
       url: location.href, hidden });
   }
-  function resetReadingPan() {
+  function cancelReadingPan() {
     readingTouch = null;
+  }
+  function resetReadingPan() {
+    cancelReadingPan();
     readingControls(false);
   }
   function readingInteractionBlocked(target) {
@@ -1038,7 +1076,7 @@
   function reportReadingPan() {
     if (!readingControlsEnabled) return;
     if (readingInteractionBlocked()) {
-      resetReadingPan();
+      cancelReadingPan();
       return;
     }
     // Native scrolling can lag the first touchmove at the top. Reveal there,
@@ -1067,7 +1105,8 @@
     const point = readingTouchPoint(touches);
     readingTouch = { id: readingTouchIdentifier(point),
       anchorX: readingTouchX(point), anchorY: readingTouchY(point),
-      x: readingTouchX(point), y: readingTouchY(point), scrollY: readingScrollY(), direction: 0 };
+      x: readingTouchX(point), y: readingTouchY(point), scrollY: readingScrollY(), direction: 0,
+      startedAt: performance.now(), moved: false };
   }, { passive: true, capture: true });
   window.addEventListener("touchmove", (event) => {
     if (!readingControlsEnabled || !event.isTrusted || !readingTouch) return;
@@ -1088,6 +1127,8 @@
     touch.direction = direction;
     touch.x = readingTouchX(point);
     touch.y = readingTouchY(point);
+    if (Math.abs(touch.x - touch.anchorX) > 8 || Math.abs(touch.y - touch.anchorY) > 8)
+      touch.moved = true;
     if (Math.abs(touch.x - touch.anchorX) > 16 &&
         Math.abs(touch.x - touch.anchorX) > Math.abs(touch.y - touch.anchorY) * 1.5)
       resetReadingPan();
@@ -1096,7 +1137,9 @@
   window.addEventListener("touchend", (event) => {
     if (!readingControlsEnabled || !event.isTrusted || !readingTouch) return;
     const ended = readingTouch;
+    const tapped = !ended.moved && performance.now() - ended.startedAt < 500;
     reportReadingPan();
+    if (tapped) resetReadingPan();
     // Native scrolling can settle just after touchend. Consume that one frame,
     // never unrelated later momentum or a subsequent programmatic restore.
     scheduleReadingFrame(() => {
@@ -1106,9 +1149,8 @@
     });
   }, { passive: true, capture: true });
   window.addEventListener("touchcancel", (event) => {
-    if (event.isTrusted) resetReadingPan();
+    if (event.isTrusted) cancelReadingPan();
   }, { passive: true, capture: true });
-  document.addEventListener("focusin", resetReadingPan, true);
   function geoError(code, message, cancelled = false) {
     return Object.freeze({
       code,
@@ -1400,16 +1442,23 @@
   }
 
   function toc() {
-    return Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6"))
+    const entries = [];
+    Array.from(document.querySelectorAll("h1,h2,h3,h4,h5,h6"))
       .slice(0, 2000)
-      .map((heading, index) => {
+      .forEach((heading, index) => {
+        // A heading with no text, or one the page hides, would be a blank,
+        // unnamed entry in the contents panel. Generated ids keep the index of
+        // the full heading list, so skipping never renumbers the others.
+        const title = heading.textContent.trim();
+        if (!title || heading.hidden || heading.getAttribute("aria-hidden") === "true") return;
         if (!heading.id) heading.id = `kiwix-heading-${index}`;
-        return {
+        entries.push({
           id: heading.id,
-          title: heading.textContent.trim(),
+          title,
           level: Number(heading.tagName.slice(1)),
-        };
+        });
       });
+    return entries;
   }
   function voices() {
     return (
@@ -1424,9 +1473,9 @@
   let activeSpeech = null;
   function stopSpeech() {
     activeSpeech = null;
-    // Keep the extracted document: native speech can survive backgrounding and
-    // resume its offsets after this visibility stop. Navigation/session
-    // replacement explicitly resets it below.
+    // Only the paint and the utterance end here. The extracted document is
+    // reset by the callers that end the reading (stop, navigation, session
+    // replacement, pagehide) and replaced by the one that restarts it.
     try { clearReadAloudPaint(); } catch (_) { /* paint only */ }
     window.speechSynthesis?.cancel();
     post("speech-state", { speaking: false });
@@ -2429,11 +2478,15 @@
     )
       return;
     clearTimeout(annotationTimer);
-    // Live ranges track mutations before we can validate their quotes. Remove
-    // paint immediately rather than briefly highlighting unrelated replacement text.
-    annotationRanges = [];
-    window.CSS?.highlights?.delete(highlightName);
-    overlayMarks?.replaceChildren();
+    // Live ranges track text/child mutations before we can validate their
+    // quotes, so clear paint immediately for structural/text changes. Pure
+    // attribute toggles (e.g. expanding a collapsible section) do not mutate
+    // text content; let the debounced re-anchor repaint without flicker.
+    if (records.some((record) => record.type !== "attributes")) {
+      annotationRanges = [];
+      window.CSS?.highlights?.delete(highlightName);
+      overlayMarks?.replaceChildren();
+    }
     annotationTimer = setTimeout(renderAnnotations, 180);
   }
   const annotationObserverOptions = {
@@ -2511,6 +2564,9 @@
       if (themeOpaque(node)) return true;
     return false;
   }
+  // Style recalculations are batched: a limit keeps a long article's scan
+  // responsive without paying a recalculation per element.
+  const themeBatchLimit = 256;
   const themeState = {
     theme: "original",
     style: null,
@@ -2520,6 +2576,8 @@
     index: 0,
     queued: new WeakSet(),
     backdrop: new WeakMap(),
+    batch: [],
+    readings: [],
   };
   function themeStyleText() {
     const blocks = themeNames
@@ -2618,24 +2676,64 @@
     }
     return "themed";
   }
-  function inspectThemeElement(element) {
-    if (themeState.theme === "original" || !element.isConnected) return;
-    if (insideThemeOpaque(element)) return;
-    if (element === document.body) {
-      themeState.backdrop.set(element, "themed");
-      return;
-    }
+  function themeReadCandidate(element) {
+    if (themeState.theme === "original" || !element.isConnected) return false;
+    if (insideThemeOpaque(element)) return false;
+    if (element === document.body) return true;
     const tag = element.tagName;
-    if (tag === "HTML" || themeExcluded.has(tag)) return;
+    return tag !== "HTML" && !themeExcluded.has(tag);
+  }
+  function themeDepth(element) {
+    let depth = 0;
+    for (let node = element; node; node = node.parentElement) depth++;
+    return depth;
+  }
+  function clearThemeElementMarks(element) {
     delete element.dataset.kiwixSurface;
     delete element.dataset.kiwixInk;
     delete element.dataset.kiwixEdge;
+  }
+  // `getComputedStyle` forces style resolution, so reading and then writing one
+  // element at a time invalidates style for every element in a long article.
+  // The scanner resolves a whole batch first, applies its paint/ink marks, then
+  // samples the batch's borders and applies edge marks. That costs a couple of
+  // recalculations per batch instead of one per node.
+  function themeReading(index) {
+    let reading = themeState.readings[index];
+    if (!reading) {
+      reading = themeState.readings[index] = {
+        element: null,
+        backgroundColor: "",
+        backgroundImage: "",
+        color: "",
+        surface: "",
+        ink: false,
+        borderTopColor: "",
+        borderRightColor: "",
+        borderBottomColor: "",
+        borderLeftColor: "",
+      };
+    }
+    return reading;
+  }
+  function readThemeElement(element, index) {
     const style = getComputedStyle(element);
+    const reading = themeReading(index);
+    reading.element = element;
+    reading.backgroundColor = style.backgroundColor;
+    reading.backgroundImage = style.backgroundImage;
+    reading.color = style.color;
+  }
+  // Classification only reads the snapshot above; it writes nothing to the DOM,
+  // so the whole batch can be decided before the first mark is applied.
+  function classifyThemeReading(reading) {
+    const element = reading.element;
     const dark = themeState.theme === "dark";
     let backdrop = inheritedThemeBackdrop(element);
-    const background = themeRgb(style.backgroundColor);
+    let surface = "";
+    const background = themeRgb(reading.backgroundColor);
     if (background && background[3] >= 0.99) {
-      if (style.backgroundImage === "none") {
+      if (reading.backgroundImage === "none") {
         const tone = themeTone(background);
         if (
           tone.chroma <= 16 &&
@@ -2643,7 +2741,7 @@
         ) {
           // Only opaque neutral surfaces are recoloured; a card's coloured
           // neighbours and artwork backgrounds keep their authored colours.
-          element.dataset.kiwixSurface = dark
+          surface = dark
             ? tone.luminance >= 0.96
               ? "page"
               : "raised"
@@ -2657,10 +2755,11 @@
       } else {
         backdrop = "preserved";
       }
-    } else if (style.backgroundImage !== "none") {
+    } else if (reading.backgroundImage !== "none") {
       backdrop = "preserved";
     }
-    const ink = themeRgb(style.color);
+    const ink = themeRgb(reading.color);
+    let inkMark = false;
     if (ink && backdrop === "themed") {
       const tone = themeTone(ink);
       // Text over a preserved (coloured or image) backdrop keeps its colour.
@@ -2668,14 +2767,39 @@
         tone.chroma <= 24 &&
         (dark ? tone.luminance <= 0.5 : tone.luminance >= 0.75)
       )
-        element.dataset.kiwixInk = "";
+        inkMark = true;
     }
-    if (element.dataset.kiwixSurface) {
-      const sides = ["Top", "Right", "Bottom", "Left"].map((side) =>
-        themeRgb(style[`border${side}Color`]),
-      );
+    reading.surface = surface;
+    reading.ink = inkMark;
+    themeState.backdrop.set(element, backdrop);
+  }
+  function writeThemeMarks(reading) {
+    if (reading.surface) reading.element.dataset.kiwixSurface = reading.surface;
+    if (reading.ink) reading.element.dataset.kiwixInk = "";
+  }
+  // A default border colour is `currentColor`, so the archive-authored border
+  // must be sampled after the ink mark has been applied, exactly as the
+  // per-element scanner did; only surface elements were ever checked.
+  function readThemeBorders(reading) {
+    if (!reading.surface) return;
+    const style = getComputedStyle(reading.element);
+    reading.borderTopColor = style.borderTopColor;
+    reading.borderRightColor = style.borderRightColor;
+    reading.borderBottomColor = style.borderBottomColor;
+    reading.borderLeftColor = style.borderLeftColor;
+  }
+  function writeThemeEdge(reading) {
+    const element = reading.element;
+    if (reading.surface) {
+      const sides = [
+        reading.borderTopColor,
+        reading.borderRightColor,
+        reading.borderBottomColor,
+        reading.borderLeftColor,
+      ].map(themeRgb);
       if (sides.every((side) => side && side[3] > 0.5)) {
         const tones = sides.map(themeTone);
+        const dark = themeState.theme === "dark";
         if (
           tones.every((tone) => tone.chroma <= 16) &&
           tones.every((tone) => (dark ? tone.luminance >= 0.55 : tone.luminance <= 0.45))
@@ -2683,7 +2807,7 @@
           element.dataset.kiwixEdge = "";
       }
     }
-    themeState.backdrop.set(element, backdrop);
+    reading.element = null;
   }
   function scheduleThemeScan() {
     if (themeState.timer || themeState.theme === "original") return;
@@ -2691,14 +2815,68 @@
   }
   function scanThemeChunk() {
     themeState.timer = 0;
-    const deadline = performance.now() + 8;
+    const batch = themeState.batch;
+    batch.length = 0;
+    // Order the entire pending queue, not only this chunk. A descendant can be
+    // enqueued by an earlier mutation callback while its ancestor arrives later;
+    // chunk-local sorting would still classify the descendant against a stale
+    // backdrop. Depth is strictly smaller for every proper ancestor.
+    if (themeState.index < themeState.queue.length) {
+      const pending = themeState.queue.slice(themeState.index);
+      const depths = new Map();
+      for (const element of pending) depths.set(element, themeDepth(element));
+      pending.sort((left, right) => depths.get(left) - depths.get(right));
+      themeState.queue.length = themeState.index;
+      themeState.queue.push(...pending);
+    }
+    // The batch is element-count bound rather than time bound: each batch pays
+    // a small, fixed number of style recalculations, and 256 elements keeps a
+    // single chunk's read/write work close to one frame on the slowest WebView.
     while (
       themeState.index < themeState.queue.length &&
-      performance.now() < deadline
+      batch.length < themeBatchLimit
     ) {
       const element = themeState.queue[themeState.index++];
       themeState.queued.delete(element);
-      inspectThemeElement(element);
+      if (themeReadCandidate(element)) batch.push(element);
+    }
+    if (batch.length > 1) {
+      // Mutation records can enqueue a descendant before its ancestor. Sort the
+      // batch ancestor-first so a child never classifies against a stale
+      // ancestor backdrop left by an earlier pass.
+      const depths = new Map();
+      for (const element of batch) depths.set(element, themeDepth(element));
+      batch.sort((left, right) => depths.get(left) - depths.get(right));
+    }
+    if (batch.length) {
+      // Write phase 1: drop the previous pass's marks before any style read, so
+      // every read below observes the archive's authored colours.
+      for (const element of batch)
+        if (element !== document.body) clearThemeElementMarks(element);
+      // Read phase 1: background, image and text colour, then classify in
+      // memory (no DOM writes) so a parent's backdrop is ready for its children.
+      for (let index = 0; index < batch.length; index++) {
+        const element = batch[index];
+        if (element === document.body) {
+          themeState.backdrop.set(element, "themed");
+          continue;
+        }
+        readThemeElement(element, index);
+        classifyThemeReading(themeState.readings[index]);
+      }
+      // Write phase 2: surface and ink marks.
+      for (let index = 0; index < batch.length; index++)
+        if (batch[index] !== document.body)
+          writeThemeMarks(themeState.readings[index]);
+      // Read phase 2: border colours, now that `currentColor` follows the ink.
+      for (let index = 0; index < batch.length; index++)
+        if (batch[index] !== document.body)
+          readThemeBorders(themeState.readings[index]);
+      // Write phase 3: edge marks.
+      for (let index = 0; index < batch.length; index++)
+        if (batch[index] !== document.body)
+          writeThemeEdge(themeState.readings[index]);
+      batch.length = 0;
     }
     if (themeState.index < themeState.queue.length) {
       scheduleThemeScan();
@@ -2732,20 +2910,31 @@
     themeState.timer = 0;
     themeState.queue.length = 0;
     themeState.index = 0;
+    themeState.batch.length = 0;
     themeState.queued = new WeakSet();
     themeState.backdrop = new WeakMap();
     for (const element of document.querySelectorAll(
       "[data-kiwix-surface],[data-kiwix-ink],[data-kiwix-edge]",
-    )) {
-      delete element.dataset.kiwixSurface;
-      delete element.dataset.kiwixInk;
-      delete element.dataset.kiwixEdge;
+    ))
+      clearThemeElementMarks(element);
+  }
+  function enqueueThemeTargets(targets) {
+    if (!targets.length) return;
+    if (targets.length > 1) {
+      // A class/style mutation can be observed on a descendant before its
+      // ancestor. Enqueue ancestors first so their fresh backdrop is already
+      // available when the descendant is classified.
+      const depths = new Map();
+      for (const target of targets) depths.set(target, themeDepth(target));
+      targets.sort((left, right) => depths.get(left) - depths.get(right));
     }
+    for (const target of targets) enqueueThemeSubtree(target);
   }
   function observeTheme() {
     if (themeState.observer || typeof MutationObserver !== "function") return;
     themeState.observer = new MutationObserver((records) => {
       if (themeState.theme === "original") return;
+      const targets = [];
       for (const record of records) {
         if (insideThemeOpaque(record.target)) continue;
         if (record.type === "childList") {
@@ -2754,11 +2943,12 @@
               node.nodeType === Node.ELEMENT_NODE &&
               !insideThemeOpaque(node)
             )
-              enqueueThemeSubtree(node);
+              targets.push(node);
         } else if (record.target.nodeType === Node.ELEMENT_NODE) {
-          enqueueThemeSubtree(record.target);
+          targets.push(record.target);
         }
       }
+      enqueueThemeTargets(targets);
     });
     themeState.observer.observe(document.documentElement, {
       subtree: true,
@@ -3489,12 +3679,14 @@
   function command(message) {
     if (["scroll", "toc", "find", "zoom", "appearance", "expand-sections",
         "highlight-jump", "history-traverse"].includes(message.command))
-      resetReadingPan();
+      cancelReadingPan();
     switch (message.command) {
       case "reading-controls":
         readingControlsEnabled = message.enabled === true;
         if (Number.isFinite(message.minimumScroll) && message.minimumScroll >= 2 && message.minimumScroll <= 4096)
           readingControlsMinimumScroll = message.minimumScroll;
+        // Host-side reveal must clear the bridge's hidden flag too; otherwise
+        // the next downward pan is ignored as a duplicate hide.
         resetReadingPan();
         break;
       case "reading-viewport": {
@@ -3614,9 +3806,6 @@
       case "scroll":
         window.scrollTo(Number(message.x) || 0, Number(message.y) || 0);
         break;
-      case "selection":
-        selectionReport();
-        break;
       case "print":
         window.print();
         break;
@@ -3723,41 +3912,62 @@
     }
   });
 
+  // Messages from the shell. This listener was registered before any archive
+  // script could add one, and nothing an archive script can replace runs here
+  // until the message has been stopped and its secrets taken out of it:
+  //  - the event is read through the natives captured at bootstrap;
+  //  - the session id and the photo secret are copied into this closure and
+  //    deleted from the message object, which is the one object every later
+  //    `event.data` (or `window.event.data`) read returns;
+  //  - propagation stops, so no archive listener receives shell traffic.
+  // That holds only while this listener exists. A page that erases it (for
+  // example `document.open()` on itself) receives shell messages directly.
   window.addEventListener("message", (event) => {
-    if (!event.isTrusted || event.source !== parent || event.origin !== parentOrigin) return;
-    const message = event.data;
-    if (!message || message.channel !== channel || message.version !== 1)
+    if (!event.isTrusted || messageSource(event) !== embedder || messageOrigin(event) !== parentOrigin) return;
+    const message = messageData(event);
+    if (message === null || typeof message !== "object" ||
+        ownField(message, "channel") !== channel || ownField(message, "version") !== 1)
       return;
+    const type = ownField(message, "type");
+    const claimedSession = ownField(message, "sessionId");
+    const claimedSecret = ownField(message, "photoSecret");
+    delete message.sessionId;
+    delete message.photoSecret;
+    try { if (stopMessage) stopMessage(event); } catch (_) { /* Not a real event: a test double. */ }
     if (
-      message.type === "reader-init" &&
-      typeof message.sessionId === "string" &&
-      message.sessionId
+      type === "reader-init" &&
+      typeof claimedSession === "string" &&
+      claimedSession
     ) {
-      if (sessionId && sessionId !== message.sessionId) {
-        resetDocumentHistory();
-        stopSpeech();
-        resetReadAloud();
-        pauseAllMedia();
-        retireMediaChildren();
-        for (const frame of document.querySelectorAll("iframe,frame"))
-          if (childFrame(frame.contentWindow)) mediaPost(frame.contentWindow, "probe", "");
-        revoke("camera");
-        revoke("location");
+      // Bind this bridge's private token to the new session before anything
+      // else. The shell keeps the first binding it receives for a session, and
+      // no archive script has been able to learn this session id yet.
+      postToParent(
+        { channel, version: 1, type: "reading-pan-bind", sessionId: claimedSession, token: readingPanToken },
+        parentOrigin,
+      );
+      if (sessionId && sessionId !== claimedSession) {
+        // The outgoing session is retired on a best-effort basis: a page that
+        // makes this throw only breaks itself, never the new session's binding.
+        try {
+          resetDocumentHistory();
+          stopSpeech();
+          resetReadAloud();
+          pauseAllMedia();
+          retireMediaChildren();
+          for (const frame of document.querySelectorAll("iframe,frame"))
+            if (childFrame(frame.contentWindow)) mediaPost(frame.contentWindow, "probe", "");
+          revoke("camera");
+          revoke("location");
+        } catch (_) { /* The replacement session proceeds regardless. */ }
       }
-      if (sessionId !== message.sessionId) observedLocationPermission = "prompt";
-      sessionId = message.sessionId;
+      if (sessionId !== claimedSession) observedLocationPermission = "prompt";
+      sessionId = claimedSession;
       // Desktop and not restricted: offer the app's photo chooser. A new
       // session never inherits a request made by the previous one.
       photoChooser = message.photoChooser === true;
-      photoSecret = typeof message.photoSecret === "string" ? message.photoSecret : "";
+      photoSecret = typeof claimedSecret === "string" ? claimedSecret : "";
       clearPhotoPending();
-      // Archive scripts never see reader-init: it carries the session and the
-      // photo secret. This listener was registered before any archive script.
-      try { photoNatives?.stopImmediatePropagation(event); } catch (_) { /* Test doubles. */ }
-      // Capture listener order matters: the bridge responds before any archive
-      // listener can observe this fresh session. The shell pins only its first
-      // proof; later archive-authored bind/pan messages cannot replace it.
-      post("reading-pan-bind", { token: readingPanToken });
       resetReadingPan();
       setLinkPreviews(message.linkPreviews === true);
       if (!mediaReady) mediaRetired = false;
@@ -3774,12 +3984,23 @@
         post("sensor-request", entry.message);
       return;
     }
-    if (!sessionId || message.sessionId !== sessionId) return;
-    if (message.type === "photo-result" || message.type === "photo-cancel" || message.type === "photo-accepted") {
+    if (!sessionId || claimedSession !== sessionId) return;
+    if (type === "document-probe") {
+      // Some engines fire the embedding frame's load event for a same-document
+      // (fragment) navigation. The answer says exactly one thing: the bridge
+      // that bound its token to this session is still listening in this
+      // window. Only this instance holds that token, and it leaves this realm
+      // solely through the pre-bound post to the shell.
+      const nonce = ownField(message, "nonce");
+      if (typeof nonce === "string" && uuid.test(nonce))
+        post("document-proof", { nonce, token: readingPanToken });
+      return;
+    }
+    if (type === "photo-result" || type === "photo-cancel" || type === "photo-accepted") {
       photoResult(message);
       return;
     }
-    if (message.type === "sensor-response") {
+    if (type === "sensor-response") {
       const entry = pending.get(message.requestId);
       if (!entry) return;
       pending.delete(message.requestId);
@@ -3795,7 +4016,7 @@
         updateLocationPermission();
       }
       entry.resolve(message);
-    } else if (message.type === "sensor-revoke") {
+    } else if (type === "sensor-revoke") {
       if (message.sensor === "camera" || message.sensor === "location") {
         if (message.sensor === "location") {
           observedLocationPermission = "prompt";
@@ -3805,8 +4026,15 @@
         }
         revoke(message.sensor);
       }
-    } else if (message.type === "reader-command") command(message);
+    } else if (type === "reader-command") command(message);
   }, true);
+  // The shell and the native opener accept only http, https and mailto. Every
+  // other scheme (tel:, sms:, geo:, data:, ...) stays blocked here; a genuine
+  // activation is answered with a quiet shell notice instead of nothing at all.
+  // javascript: pseudo-links are page controls, not destinations.
+  function reportUnsupportedLink(event, url) {
+    if (event.isTrusted && url.protocol !== "javascript:") post("unsupported-link", {});
+  }
   document.addEventListener(
     "click",
     (event) => {
@@ -3818,8 +4046,9 @@
       } catch (_) {
         return;
       }
-      if (!["http:", "https:", "mailto:", "tel:"].includes(url.protocol)) {
+      if (!["http:", "https:", "mailto:"].includes(url.protocol)) {
         event.preventDefault();
+        reportUnsupportedLink(event, url);
         return;
       }
       const newTab =
@@ -3900,7 +4129,8 @@
       url.origin !== location.origin ||
       !["http:", "https:"].includes(url.protocol) ||
       url.href.length > 16384 ||
-      url.href === location.href
+      // A footnote, section or back link of this page has nothing to preview.
+      (url.pathname === location.pathname && url.search === location.search)
     )
       return;
     previewTimer = setTimeout(() => {
@@ -3964,18 +4194,54 @@
       } catch (_) {
         return;
       }
-      if (
-        url.href.length <= 16384 &&
-        ["http:", "https:", "mailto:", "tel:"].includes(url.protocol)
-      )
+      if (!["http:", "https:", "mailto:"].includes(url.protocol))
+        reportUnsupportedLink(event, url);
+      else if (url.href.length <= 16384)
         post("external-link", { url: url.href, newTab: true });
     },
     true,
   );
   let selectionTimer;
+  let pointerSelecting = false;
+  let selectionDirty = false;
+  const finishPointerSelection = () => {
+    if (!pointerSelecting) return;
+    pointerSelecting = false;
+    if (selectionDirty) {
+      selectionDirty = false;
+      clearTimeout(selectionTimer);
+      selectionTimer = setTimeout(selectionReport, 20);
+    }
+  };
+  document.addEventListener("pointerdown", (event) => {
+    if (!event.isPrimary || (event.pointerType === "mouse" && event.button !== 0)) return;
+    pointerSelecting = true;
+    selectionDirty = false;
+  }, true);
+  document.addEventListener("pointermove", (event) => {
+    if (pointerSelecting && event.pointerType === "mouse" && event.buttons === 0) {
+      finishPointerSelection();
+    }
+  }, true);
+  window.addEventListener("pointerup", finishPointerSelection, true);
+  window.addEventListener("pointercancel", finishPointerSelection, true);
+  window.addEventListener("mouseup", finishPointerSelection, true);
+  window.addEventListener("blur", finishPointerSelection);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") finishPointerSelection();
+  });
+  window.addEventListener("contextmenu", finishPointerSelection, true);
+  window.addEventListener("dragstart", finishPointerSelection, true);
+  window.addEventListener("dragend", finishPointerSelection, true);
   document.addEventListener("selectionchange", () => {
     clearTimeout(selectionTimer);
     if (!window.getSelection()?.isCollapsed) resetReadingPan();
+    // Avoid full-document textIndex() scans every 90 ms while actively dragging
+    // a pointer selection; compute the anchor once the pointer settles.
+    if (pointerSelecting) {
+      selectionDirty = true;
+      return;
+    }
     selectionTimer = setTimeout(selectionReport, 90);
   });
   window.addEventListener(
@@ -4041,7 +4307,11 @@
   }
   document.addEventListener("visibilitychange", () => {
     resetReadingPan();
-    if (document.hidden) stopSpeech();
+    // A hidden window only loses its read-along paint. Reading itself goes on,
+    // like native speech does: stop, navigation and pagehide still end it.
+    if (document.hidden) {
+      try { clearReadAloudPaint(); } catch (_) { /* paint only */ }
+    }
   });
   window.speechSynthesis?.addEventListener("voiceschanged", () =>
     post("voices", { voices: voices() }),
@@ -4058,6 +4328,16 @@
     revoke("location");
     stopSpeech();
     resetReadAloud();
+  });
+  // A document restored from the back-forward cache does not bootstrap again,
+  // so it repeats its announcement: the shell then sees that the frame's
+  // document changed and hands this bridge a session of its own.
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted)
+      postToParent(
+        { channel, version: 1, type: "reading-gesture-hello", token: readingPanToken },
+        parentOrigin,
+      );
   });
   // A MapLibre canvas can lose its WebGL context in WKWebView after navigating
   // away and back. Reload once (rate-limited) instead of leaving a blank map.

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! Unit tests for `acquisition`, kept beside it rather than inline.
 use super::*;
 use std::pin::Pin;
@@ -144,6 +145,33 @@ fn rejects_unsafe_decoded_filenames() {
         filename(&Url::parse("https://example.org/%C3%89cole.zim.meta4").unwrap()).unwrap(),
         "École.zim"
     );
+}
+
+#[test]
+fn a_download_started_without_a_name_keeps_the_flavour_and_edition_of_its_url() {
+    // Catalog entries for two flavours share one OPDS name; only the archive
+    // URL tells them apart, so it is what an unnamed start is named after.
+    let name = |url: &str| filename(&Url::parse(url).unwrap()).unwrap();
+    let nopic = name("https://download.kiwix.org/zim/wikipedia/wikipedia_ab_all_nopic_2026-10.zim.meta4");
+    let maxi = name("https://download.kiwix.org/zim/wikipedia/wikipedia_ab_all_maxi_2026-10.zim.meta4");
+    assert_eq!(nopic, "wikipedia_ab_all_nopic_2026-10.zim");
+    assert_eq!(maxi, "wikipedia_ab_all_maxi_2026-10.zim");
+}
+
+#[test]
+fn a_metalink_retry_continues_with_the_mirror_after_the_one_already_used() {
+    let base = Url::parse("https://example.org/a.zim.meta4").unwrap();
+    let xml = "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\"><file name=\"a.zim\"><size>9000</size>\
+        <url priority=\"3\">https://c.example.org/a.zim</url>\
+        <url priority=\"1\">https://a.example.org/a.zim</url>\
+        <url priority=\"2\">https://b.example.org/a.zim</url></file></metalink>";
+    let choose = |after: Option<&str>| parse_metalink(xml, &base, after).unwrap().url;
+    assert_eq!(choose(None), "https://a.example.org/a.zim");
+    assert_eq!(choose(Some("https://a.example.org/a.zim")), "https://b.example.org/a.zim");
+    assert_eq!(choose(Some("https://b.example.org/a.zim")), "https://c.example.org/a.zim");
+    // After the last mirror the list starts over; an unknown one changes nothing.
+    assert_eq!(choose(Some("https://c.example.org/a.zim")), "https://a.example.org/a.zim");
+    assert_eq!(choose(Some("https://gone.example.org/a.zim")), "https://a.example.org/a.zim");
 }
 
 #[tokio::test]
@@ -590,10 +618,10 @@ fn metalink_rejects_plaintext_and_external_filename_traversal() {
     let xml = |name: &str, url: &str| {
         format!("<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\"><file name=\"{name}\"><size>9000000000</size><url>{url}</url></file></metalink>")
     };
-    assert!(parse_metalink(&xml("../a.zim", "https://example.org/a.zim"), &base).is_err());
-    assert!(parse_metalink(&xml("a.zim", "http://example.org/a.zim"), &base).is_err());
+    assert!(parse_metalink(&xml("../a.zim", "https://example.org/a.zim"), &base, None).is_err());
+    assert!(parse_metalink(&xml("a.zim", "http://example.org/a.zim"), &base, None).is_err());
     assert_eq!(
-        parse_metalink(&xml("a.zim", "/a.zim"), &base).unwrap().size,
+        parse_metalink(&xml("a.zim", "/a.zim"), &base, None).unwrap().size,
         9_000_000_000
     );
 }
@@ -630,9 +658,16 @@ fn register_installed_archive(store: &Store, destination: &Path) -> crate::store
     book
 }
 
+/// Filler with the header fields a download is checked against: the ZIM
+/// signature and, when there is room for a header, a checksum position that
+/// puts the end of the archive at `length`.
 fn zim_bytes(fill: u8, length: usize) -> Vec<u8> {
     let mut bytes = vec![fill; length];
     bytes[..4].copy_from_slice(b"ZIM\x04");
+    if length >= 80 {
+        bytes[56..64].copy_from_slice(&80u64.to_le_bytes());
+        bytes[72..80].copy_from_slice(&(length as u64 - 16).to_le_bytes());
+    }
     bytes
 }
 
@@ -711,9 +746,11 @@ fn failed_final_history_write_preserves_publication_and_recovers_on_restart() {
     // The first write records the recovery intent. Only the post-rename write fails.
     FAIL_JOURNAL_GENERATION.set(Some(manager.inner.journal_generation.load(Ordering::Relaxed) + 2));
     let digest = hex::encode(sha2::Sha256::digest(&bytes));
+    let file = File::open(&part).unwrap();
+    let identity = file_identity(&file).unwrap();
     assert_eq!(
-        finalize::publish_verified_download(&manager.inner, &id, File::open(&part).unwrap(),
-            bytes.len() as u64, &digest, FinalizeMode::Startup).unwrap(),
+        finalize::publish_verified_download(&manager.inner, &id, file,
+            bytes.len() as u64, &digest, identity, FinalizeMode::Startup).unwrap(),
         Outcome::Complete,
     );
     let job = manager.inner.snapshot(&id).unwrap().job;
@@ -1788,11 +1825,54 @@ async fn validated_416_publishes_already_complete_partial_file() {
     let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
     let bytes = zim_bytes(b'a', 128);
     let id = seed_partial(&manager, &root, url, &bytes, 128);
+    // No total was ever learned, so only the server can say the part is whole.
+    manager.inner.update(&id, |stored| {
+        stored.expected_size = None;
+        stored.job.total = None;
+    }).unwrap();
     manager.resume(&id, None).await.unwrap();
     let job = finished_job(&manager, &id).await;
     assert_eq!(job.status, "complete", "{:?}", job.error);
     assert_eq!(fs::read(&job.destination).unwrap(), bytes);
     server.await.unwrap();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_complete_single_stream_part_is_verified_and_published_without_a_request() {
+    // Real mirrors answer the empty remaining range of a complete file with a
+    // 416 that carries no validator, which proves nothing. A part that already
+    // holds every byte must not depend on that answer.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/fixture.zim", listener.local_addr().unwrap());
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let bytes = zim_bytes(b'a', 128);
+
+    // Local verification still decides: a complete part that fails its
+    // advertised checksum is not published.
+    let id = seed_partial(&manager, &root, url.clone(), &bytes, 128);
+    manager.inner.update(&id, |stored| stored.job.sha256 = Some("0".repeat(64))).unwrap();
+    manager.resume(&id, None).await.unwrap();
+    let job = finished_job(&manager, &id).await;
+    assert_eq!(job.status, "failed");
+    assert!(job.error.as_deref().unwrap().contains("SHA-256"), "{:?}", job.error);
+    assert!(!Path::new(&job.destination).exists());
+    manager.cancel(&id).await.unwrap();
+
+    let id = seed_partial(&manager, &root, url, &bytes, 128);
+    manager.inner.update(&id, |stored| stored.job.sha256 = Some(hex::encode(Sha256::digest(&bytes)))).unwrap();
+    manager.resume(&id, None).await.unwrap();
+    let job = finished_job(&manager, &id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert_eq!(fs::read(&job.destination).unwrap(), bytes);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(),
+        "a complete part was finished with a network request"
+    );
     drop(manager);
     drop(store);
     fs::remove_dir_all(root).unwrap();
@@ -2608,17 +2688,30 @@ async fn failed_auto_resume_keeps_the_job_visible_and_never_retries_it() {
     let root = test_directory();
     let store = test_store(&root);
     let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let bytes = zim_bytes(b'a', 32);
     let id = seed_partial(
         &manager,
         &root,
         "https://example.org/fixture.zim".into(),
-        &zim_bytes(b'a', 32),
+        &bytes,
         128,
     );
     manager
         .inner
         .update(&id, |stored| stored.job.interrupted = true)
         .unwrap();
+    // Advertise a prior digest and ownership so a rejected publication cannot
+    // leave the row claiming the rejected attempt's digest or a new owner.
+    let previous_sha = hex::encode(Sha256::digest(&bytes));
+    let previous_ownership = {
+        let state = manager.inner.state().unwrap();
+        let stored = state.jobs.get(&id).unwrap();
+        stored.part_ownership.as_ref().map(|entry| entry.renamed(&stored.job.file_name))
+    };
+    manager.inner.update(&id, |stored| {
+        stored.job.sha256 = Some(previous_sha.clone());
+        stored.published_ownership = previous_ownership.clone();
+    }).unwrap();
     fs::write(root.join("fixture.zim"), b"user file").unwrap();
 
     let error = manager.resume_interrupted().await.unwrap_err();
@@ -2628,6 +2721,10 @@ async fn failed_auto_resume_keeps_the_job_visible_and_never_retries_it() {
     assert!(!job.interrupted);
     assert!(job.error.as_deref().unwrap().contains("already exists"));
     assert!(!manager.inner.state().unwrap().running.contains_key(&id));
+    let stored = manager.inner.state().unwrap().jobs.get(&id).cloned().unwrap();
+    assert_eq!(stored.job.sha256, Some(previous_sha));
+    assert_eq!(stored.published_ownership, previous_ownership);
+    assert!(stored.publication.is_none());
 
     // A later launch sees an ordinary manual pause: no retry, no rewrite.
     manager.resume_interrupted().await.unwrap();
@@ -2733,6 +2830,10 @@ struct TestRangeState {
     /// While `Some(false)`, every range response stops after a durable
     /// checkpoint until `TestRangeServer::release` (see `hold_mid_range`).
     hold: Option<watch::Sender<bool>>,
+    truncate_once: Option<(u16, u64)>,
+    /// `(end, count)`: the next `count` range responses that end at byte `end`
+    /// stop after their first chunk, so each one fails after adding bytes.
+    truncate_range: Option<(u64, u32)>,
 }
 
 struct TestRangeServer {
@@ -2833,7 +2934,10 @@ async fn handle_test_connection(
         let _ = socket.shutdown().await;
         return;
     }
-    let requested = test_range_bounds(&lower);
+    let requested = test_range_bounds(&lower).or_else(|| lower.lines().find_map(|line| {
+        let start = line.strip_prefix("range: bytes=")?.strip_suffix('-')?.parse().ok()?;
+        Some((start, body.len() as u64 - 1))
+    }));
     let if_range = lower
         .lines()
         .find_map(|line| line.strip_prefix("if-range:"))
@@ -2877,7 +2981,23 @@ async fn handle_test_connection(
     if status != 206 || hold.as_ref().is_some_and(|released| *released.borrow()) {
         hold = None;
     }
-    for (index, chunk) in body[start as usize..=end as usize].chunks(16 * 1024).enumerate() {
+    let mut payload = &body[start as usize..=end as usize];
+    {
+        let mut state = state.lock().unwrap();
+        if state.truncate_once == Some((status, start)) {
+            state.truncate_once = None;
+            // Keep the full Content-Length header: the HTTP client reports
+            // the incomplete body as a stream error, not a normal EOF.
+            payload = &payload[..16 * 1024];
+        }
+        if let Some((range_end, count)) = state.truncate_range {
+            if status == 206 && end == range_end && count > 0 && payload.len() > 16 * 1024 {
+                state.truncate_range = Some((range_end, count - 1));
+                payload = &payload[..16 * 1024];
+            }
+        }
+    }
+    for (index, chunk) in payload.chunks(16 * 1024).enumerate() {
         if let Some(released) = hold.as_mut() {
             match index {
                 // The worker syncs on the first read after SYNC_INTERVAL.
@@ -2914,6 +3034,8 @@ async fn test_range_server(
         requests: Vec::new(),
         metalink: false,
         hold: None,
+        truncate_once: None,
+        truncate_range: None,
     }));
     let server_state = Arc::clone(&state);
     let base = format!("http://{address}");
@@ -2988,6 +3110,60 @@ async fn segmented_download_is_byte_exact_and_verifies_integrity() {
         server.range_requests().len() >= SEGMENT_COUNT,
         "expected one range request per segment"
     );
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_segment_resumes_with_its_validated_range() {
+    let body = zim_bytes(b't', 4 * 1024 * 1024);
+    let server = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    server.state.lock().unwrap().truncate_once = Some((206, 0));
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let job = manager
+        .start(server.archive_url.clone(), root.clone(), Some("fixture.zim".into()), Some(body.len() as u64), None)
+        .await
+        .unwrap();
+    let job = finished_job(&manager, &job.id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert_eq!(fs::read(&job.destination).unwrap(), body);
+
+    let requests = server.range_requests();
+    let (_, end) = requests.iter().filter_map(|request| test_range_bounds(request))
+        .find(|(start, _)| *start == 0).expect("first segment was requested");
+    let resumed = requests.iter().find(|request| test_range_bounds(request) == Some((16 * 1024, end)))
+        .expect("segment resumes at the first missing byte");
+    assert!(resumed.contains("\r\nif-range: \"stable\"\r\n"));
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_single_stream_resumes_with_if_range() {
+    let body = zim_bytes(b't', 96 * 1024);
+    let server = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    server.state.lock().unwrap().truncate_once = Some((200, 0));
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let job = manager
+        .start(server.archive_url.clone(), root.clone(), Some("fixture.zim".into()), Some(body.len() as u64), None)
+        .await
+        .unwrap();
+    let job = finished_job(&manager, &job.id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert_eq!(fs::read(&job.destination).unwrap(), body);
+
+    let requests = server.range_requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("\r\nrange: bytes=16384-\r\n"));
+    assert!(requests[0].contains("\r\nif-range: \"stable\"\r\n"));
     server.task.abort();
     drop(manager);
     drop(store);
@@ -3628,7 +3804,15 @@ fn handle_identity_is_stable_across_rename_and_distinct_for_another_file() {
     assert_eq!((before.links, before.size), (1, bytes.len() as u64));
     let renamed = root.join("renamed.part");
     fs::rename(&first, &renamed).unwrap();
-    assert_eq!(part_receipt_identity(&renamed).unwrap(), before);
+    let after = part_receipt_identity(&renamed).unwrap();
+    // The inode and its stable fields survive a rename, but the rename itself
+    // moves ctime, so a receipt taken before it is never reused afterwards.
+    assert_eq!(
+        (after.device, after.inode, after.size, after.links),
+        (before.device, before.inode, before.size, before.links)
+    );
+    #[cfg(unix)]
+    assert_ne!(after.change, before.change, "rename moves ctime");
     let other = part_receipt_identity(&second).unwrap();
     assert_ne!((other.device, other.inode), (before.device, before.inode));
     // A receipt for one file never matches another, even with equal bytes.
@@ -3636,9 +3820,120 @@ fn handle_identity_is_stable_across_rename_and_distinct_for_another_file() {
     stored.verification = verification_receipt(
         Some(before.clone()), &"0".repeat(64), VerificationOutcome::Passed, None,
     );
-    assert!(matching_receipt(&stored, Some(&before)).is_some());
+    if cfg!(unix) {
+        assert!(stored.verification.is_some(), "Unix issues a ctime-bound receipt");
+        assert!(matching_receipt(&stored, Some(&before)).is_some());
+        assert!(matching_receipt(&stored, Some(&after)).is_none());
+    } else {
+        assert!(stored.verification.is_none(), "non-Unix receipts stay fail-closed");
+        assert!(matching_receipt(&stored, Some(&before)).is_none());
+    }
     assert!(matching_receipt(&stored, Some(&other)).is_none());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_restored_mtime_does_not_reuse_a_verification_receipt() {
+    let root = test_directory();
+    let bytes = zim_bytes(b'j', 256 * 1024);
+    let stored = durable_stored(&root, &Uuid::new_v4().to_string(), &bytes, "paused");
+    let (_, part) = paths(&stored.job).unwrap();
+    let before = part_receipt_identity(&part).unwrap();
+    if !cfg!(unix) {
+        // Windows now exposes ChangeTime, but still never issues a receipt.
+        assert!(verification_receipt(
+            Some(before.clone()), &hex::encode(Sha256::digest(&bytes)),
+            VerificationOutcome::Passed, None,
+        ).is_none(), "non-Unix receipts stay fail-closed");
+        fs::remove_dir_all(root).unwrap();
+        return;
+    }
+    let modified = fs::metadata(&part).unwrap().modified().unwrap();
+    let mut file = fs::OpenOptions::new().write(true).open(&part).unwrap();
+    file.write_all(&vec![0u8; bytes.len()]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    fs::OpenOptions::new().write(true).open(&part).unwrap()
+        .set_modified(modified).unwrap();
+    let after = part_receipt_identity(&part).unwrap();
+    assert_eq!(
+        (after.mtime_seconds, after.mtime_nanos),
+        (before.mtime_seconds, before.mtime_nanos),
+        "the regression restores mtime exactly"
+    );
+    assert_ne!(after.change, before.change, "the rewrite moves ctime");
+    let mut stored = stored;
+    stored.verification = verification_receipt(
+        Some(before), &hex::encode(Sha256::digest(&bytes)), VerificationOutcome::Passed, None,
+    );
+    assert!(
+        matching_receipt(&stored, Some(&after)).is_none(),
+        "a receipt must not skip hashing when only mtime was restored"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_verification_receipt_requires_unix_ctime_authority() {
+    let root = test_directory();
+    let path = root.join("part");
+    fs::write(&path, b"bytes").unwrap();
+    let identity = file_identity(&File::open(&path).unwrap()).unwrap();
+    let digest = "0".repeat(64);
+    if cfg!(unix) {
+        let identity = identity.expect("Unix must prove part identity from the handle");
+        assert!(identity.change.is_some(), "Unix exposes ctime");
+        assert!(verification_receipt(Some(identity), &digest, VerificationOutcome::Passed, None).is_some());
+    } else {
+        assert!(
+            verification_receipt(identity, &digest, VerificationOutcome::Passed, None).is_none(),
+            "a receipt must not be issued without a Unix ctime proof"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_persisted_receipt_is_never_trusted_without_unix_ctime_authority() {
+    let root = test_directory();
+    let bytes = zim_bytes(b'k', 4096);
+    let stored = durable_stored(&root, &Uuid::new_v4().to_string(), &bytes, "paused");
+    let (_, part) = paths(&stored.job).unwrap();
+    let Some(identity) = part_receipt_identity(&part) else {
+        fs::remove_dir_all(root).unwrap();
+        return;
+    };
+    let mut stored = stored;
+    stored.verification = Some(VerificationReceipt {
+        version: VERIFICATION_RECEIPT_VERSION,
+        identity: identity.clone(),
+        sha256: "0".repeat(64),
+        outcome: VerificationOutcome::Passed,
+        error: None,
+    });
+    #[cfg(unix)]
+    assert!(matching_receipt(&stored, Some(&identity)).is_some());
+    #[cfg(not(unix))]
+    assert!(
+        matching_receipt(&stored, Some(&identity)).is_none(),
+        "non-Unix persisted receipts are never trusted"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn degenerate_change_times_never_authorize_a_receipt() {
+    assert!(change_time(0, 0).is_none());
+    assert!(change_time(1, 1_000_000_000).is_none());
+    assert!(change_time(1, 0).is_some());
+    let identity = PartIdentity {
+        size: 1, device: 1, inode: 1, mtime_seconds: 1, mtime_nanos: 0,
+        change: None, links: 1,
+    };
+    assert!(verification_receipt(
+        Some(identity), &"0".repeat(64), VerificationOutcome::Passed, None,
+    ).is_none());
 }
 
 #[cfg(unix)]
@@ -3969,7 +4264,8 @@ async fn native_adoption_pause_and_restart_reuse_the_synced_owned_prefix() {
     let manager = DownloadManager::new(
         data_dir.clone(), store.clone(), crate::update_admission::AdmissionGate::default(),
     ).unwrap();
-    let bytes = zim_bytes(b'n', WRITE_BUDGET * 2 + 4096);
+    let interrupted_at = SPACE_CHECK_INTERVAL;
+    let bytes = zim_bytes(b'n', interrupted_at as usize + WRITE_BUDGET + 4096);
     let id = Uuid::new_v4().to_string();
     let stored = native_stored(&root, &id, &bytes);
     let (destination, part) = paths(&stored.job).unwrap();
@@ -3982,7 +4278,7 @@ async fn native_adoption_pause_and_restart_reuse_the_synced_owned_prefix() {
     let stage = native_stage(&root, &bytes);
     let (entered, entering) = tokio::sync::oneshot::channel();
     let (release, releasing) = std::sync::mpsc::sync_channel(1);
-    *manager.inner.native_copy_gate.lock().unwrap() = Some(FinalizeGate { entered, release: releasing });
+    *manager.inner.native_copy_gate.lock().unwrap() = Some((interrupted_at, FinalizeGate { entered, release: releasing }));
     let owner = Arc::clone(&manager.inner);
     let copy_id = id.clone();
     let copying = tokio::task::spawn_blocking(move || {
@@ -3990,6 +4286,10 @@ async fn native_adoption_pause_and_restart_reuse_the_synced_owned_prefix() {
         (stage, result)
     });
     tokio::time::timeout(Duration::from_secs(10), entering).await.unwrap().unwrap();
+    // The first space probe has completed, but a probe alone never persists
+    // an adoption checkpoint. The stop below must still flush exactly here.
+    assert_eq!(manager.inner.snapshot(&id).unwrap().native.unwrap().copied, 0);
+    assert_eq!(fs::metadata(&part).unwrap().len(), interrupted_at);
     manager.inner.update(&id, |stored| {
         stored.job.status = "paused".into();
         stored.job.interrupted = false;
@@ -3997,9 +4297,9 @@ async fn native_adoption_pause_and_restart_reuse_the_synced_owned_prefix() {
     release.send(()).unwrap();
     let (stage, result) = copying.await.unwrap();
     assert_eq!(result.unwrap(), Some(Signal::Pause));
-    assert_eq!(manager.inner.native_copy_bytes.load(Ordering::SeqCst), WRITE_BUDGET as u64);
-    assert_eq!(manager.inner.snapshot(&id).unwrap().native.unwrap().copied, WRITE_BUDGET as u64);
-    assert_eq!(fs::metadata(&part).unwrap().len(), WRITE_BUDGET as u64);
+    assert_eq!(manager.inner.native_copy_bytes.load(Ordering::SeqCst), interrupted_at);
+    assert_eq!(manager.inner.snapshot(&id).unwrap().native.unwrap().copied, interrupted_at);
+    assert_eq!(fs::metadata(&part).unwrap().len(), interrupted_at);
     assert!(!destination.exists());
     drop(manager);
     let manager = DownloadManager::new(
@@ -4008,7 +4308,7 @@ async fn native_adoption_pause_and_restart_reuse_the_synced_owned_prefix() {
     assert_eq!(manager.inner.snapshot(&id).unwrap().job.status, "paused");
     manager.inner.update(&id, |stored| stored.job.status = "verifying".into()).unwrap();
     assert_eq!(copy_native_completion(&manager.inner, &id, &stage).unwrap(), None);
-    assert_eq!(manager.inner.native_copy_bytes.load(Ordering::SeqCst), bytes.len() as u64 - WRITE_BUDGET as u64);
+    assert_eq!(manager.inner.native_copy_bytes.load(Ordering::SeqCst), bytes.len() as u64 - interrupted_at);
     let adopted_part = part_identity(&fs::metadata(&part).unwrap()).unwrap();
     assert_eq!(adopted_part.device, original_part.device);
     assert_eq!(adopted_part.inode, original_part.inode);
@@ -4085,6 +4385,30 @@ fn a_persisted_verifying_row_finishes_on_load() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[test]
+fn a_durable_row_whose_bytes_disagree_with_their_zim_header_is_not_published_on_load() {
+    let root = test_directory();
+    let store = test_store(&root);
+    let data_dir = root.join("state");
+    // Every journaled byte is on disk, but the archive's header says the file
+    // should be longer: the object the server sent was itself cut short.
+    let mut bytes = zim_bytes(b'v', 256 * 1024);
+    let declared_checksum = bytes.len() as u64;
+    bytes[72..80].copy_from_slice(&declared_checksum.to_le_bytes());
+    let id = Uuid::new_v4().to_string();
+    let stored = durable_stored(&root, &id, &bytes, "verifying");
+    write_state(&data_dir, stored);
+    let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let loaded = manager.inner.snapshot(&id).unwrap();
+    assert_eq!(loaded.job.status, "failed");
+    assert_eq!(loaded.job.error.as_deref(), Some(ZIM_LENGTH_MISMATCH));
+    assert!(!Path::new(&loaded.job.destination).exists());
+    assert_eq!(manager.inner.hash_passes.load(Ordering::SeqCst), 0);
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn manually_paused_durable_downloads_stay_paused_until_explicit_resume() {
     for with_receipt in [false, true] {
@@ -4095,11 +4419,13 @@ async fn manually_paused_durable_downloads_stay_paused_until_explicit_resume() {
         let id = Uuid::new_v4().to_string();
         let mut stored = durable_stored(&root, &id, &bytes, "paused");
         let (destination, part) = paths(&stored.job).unwrap();
+        let mut receipt_issued = false;
         if with_receipt {
             let digest = hex::encode(Sha256::digest(&bytes));
             stored.verification = verification_receipt(
                 part_receipt_identity(&part), &digest, VerificationOutcome::Passed, None,
             );
+            receipt_issued = stored.verification.is_some();
             stored.job.sha256 = Some(digest);
         }
         write_state(&data_dir, stored);
@@ -4125,7 +4451,7 @@ async fn manually_paused_durable_downloads_stay_paused_until_explicit_resume() {
         assert_eq!(fs::read(&destination).unwrap(), bytes);
         assert_eq!(
             manager.inner.hash_passes.load(Ordering::SeqCst),
-            if with_receipt { 0 } else { 1 },
+            if receipt_issued { 0 } else { 1 },
         );
         drop(manager);
         drop(store);
@@ -4146,7 +4472,7 @@ fn a_matching_verification_receipt_skips_the_hash_pass_on_load() {
     let (_, part) = paths(&stored.job).unwrap();
     stored.verification =
         verification_receipt(part_receipt_identity(&part), &digest, VerificationOutcome::Passed, None);
-    assert!(stored.verification.is_some());
+    let receipt_issued = stored.verification.is_some();
     stored.job.sha256 = Some(digest);
     write_state(&data_dir, stored);
     let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
@@ -4155,8 +4481,8 @@ fn a_matching_verification_receipt_skips_the_hash_pass_on_load() {
     assert_eq!(fs::read(&loaded.job.destination).unwrap(), bytes);
     assert_eq!(
         manager.inner.hash_passes.load(Ordering::SeqCst),
-        0,
-        "a receipt for the same inode must skip rehashing"
+        if receipt_issued { 0 } else { 1 },
+        "only a receipt with a provable change time may skip hashing"
     );
     drop(manager);
     drop(store);
@@ -4174,8 +4500,15 @@ fn a_changed_part_identity_forces_a_fresh_hash_pass() {
     stored.job.interrupted = true;
     let digest = hex::encode(Sha256::digest(&bytes));
     let (_, part) = paths(&stored.job).unwrap();
-    let mut receipt =
-        verification_receipt(part_receipt_identity(&part), &digest, VerificationOutcome::Passed, None).unwrap();
+    let Some(mut receipt) =
+        verification_receipt(part_receipt_identity(&part), &digest, VerificationOutcome::Passed, None)
+    else {
+        // Windows has no change-time proof, so no receipt is issued there and
+        // every load hashes; the changed-identity case is Unix-only.
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+        return;
+    };
     receipt.identity.inode = receipt.identity.inode.wrapping_add(1);
     stored.verification = Some(receipt);
     stored.job.sha256 = Some(digest);
@@ -4205,6 +4538,7 @@ async fn a_matching_receipt_skips_hashing_on_resume() {
     let (_, part) = paths(&stored.job).unwrap();
     stored.verification =
         verification_receipt(part_receipt_identity(&part), &digest, VerificationOutcome::Passed, None);
+    let receipt_issued = stored.verification.is_some();
     stored.job.sha256 = Some(digest);
     {
         let mut state = manager.inner.state().unwrap();
@@ -4217,8 +4551,8 @@ async fn a_matching_receipt_skips_hashing_on_resume() {
     assert_eq!(fs::read(&job.destination).unwrap(), bytes);
     assert_eq!(
         manager.inner.hash_passes.load(Ordering::SeqCst),
-        0,
-        "resume must reuse the receipt for the same inode"
+        if receipt_issued { 0 } else { 1 },
+        "resume reuses only a receipt that proves the change time"
     );
     drop(manager);
     drop(store);
@@ -4756,3 +5090,406 @@ async fn a_crash_before_preallocation_resumes_its_journaled_ranges() {
     drop(store);
     fs::remove_dir_all(root).unwrap();
 }
+
+
+#[tokio::test]
+async fn single_stream_retries_transient_503_and_completes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let body = zim_bytes(b'r', 128 * 1024);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let server_attempts = attempts.clone();
+    let server_body = body.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let count = socket.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let attempt = server_attempts.fetch_add(1, Ordering::SeqCst);
+            if attempt == 0 {
+                socket
+                    .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Encoding: gzip\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"retry-v1\"\r\nConnection: close\r\n\r\n",
+                    server_body.len()
+                );
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(&server_body).await.unwrap();
+            }
+        }
+    });
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(
+        root.join("state"),
+        store.clone(),
+        crate::update_admission::AdmissionGate::default(),
+    )
+    .unwrap();
+    let url = format!("http://{addr}/retry.zim");
+    let job = manager
+        .start(url, root.clone(), Some("retry.zim".into()), Some(body.len() as u64), None)
+        .await
+        .unwrap();
+    let done = finished_job(&manager, &job.id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    server.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_segment_survives_more_drops_than_its_retry_limit_while_each_adds_bytes() {
+    let body = zim_bytes(b'p', 4 * 1024 * 1024);
+    let server = test_range_server(body.clone(), "\"v1\"", Duration::ZERO).await;
+    // One more mid-body drop than a range may fail in a row, all on the first
+    // of the four ranges. Every dropped response still delivered payload.
+    let first_range_end = body.len() as u64 / SEGMENT_COUNT as u64 - 1;
+    let drops = SEGMENT_RETRIES as u32 + 1;
+    server.state.lock().unwrap().truncate_range = Some((first_range_end, drops));
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let job = manager
+        .start(server.archive_url.clone(), root.clone(), Some("fixture.zim".into()), None, None)
+        .await
+        .unwrap();
+    let job = finished_job(&manager, &job.id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert_eq!(fs::read(&job.destination).unwrap(), body);
+    assert_eq!(server.state.lock().unwrap().truncate_range, Some((first_range_end, 0)));
+    let resumed = server.range_requests().iter()
+        .filter(|request| test_range_bounds(request).is_some_and(|(_, end)| end == first_range_end))
+        .count();
+    assert_eq!(resumed, drops as usize + 1, "each drop is followed by exactly one resumed request");
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A loopback server that answers every request with `respond(request head in
+/// lower case)` and records the heads it received.
+async fn scripted_server(
+    respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requests);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { break };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match socket.read(&mut buffer).await {
+                    Ok(count) if count > 0 => request.extend_from_slice(&buffer[..count]),
+                    _ => break,
+                }
+            }
+            let request = String::from_utf8_lossy(&request).to_ascii_lowercase();
+            seen.lock().unwrap().push(request.clone());
+            let _ = socket.write_all(&respond(&request)).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    (base, requests, task)
+}
+
+#[tokio::test]
+async fn a_metalink_retry_moves_to_the_next_mirror_only_while_nothing_is_kept() {
+    const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let body = zim_bytes(b'm', 96 * 1024);
+    let working = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    let (dead, dead_requests, dead_task) = scripted_server(|_| NOT_FOUND.to_vec()).await;
+    let dead_url = format!("{dead}/fixture.zim");
+    let xml = format!(
+        "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\"><file name=\"fixture.zim\"><size>{}</size><hash type=\"sha-256\">{}</hash><url priority=\"1\">{dead_url}</url><url priority=\"2\">{}</url></file></metalink>",
+        body.len(), hex::encode(Sha256::digest(&body)), working.archive_url,
+    );
+    let (metalink, metalink_requests, metalink_task) = scripted_server(move |_| {
+        let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", xml.len()).into_bytes();
+        response.extend_from_slice(xml.as_bytes());
+        response
+    }).await;
+    let metalink_url = format!("{metalink}/fixture.zim.meta4");
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+
+    // The best-ranked mirror is dead. The first attempt fails on it...
+    let job = manager.start(metalink_url.clone(), root.clone(), None, None, None).await.unwrap();
+    let job = finished_job(&manager, &job.id).await;
+    assert_eq!(job.status, "failed");
+    assert!(job.error.as_deref().unwrap().contains("404"), "{:?}", job.error);
+    assert_eq!(manager.inner.snapshot(&job.id).unwrap().transfer_url.as_deref(), Some(dead_url.as_str()));
+    // ...and Retry, which kept nothing from it, resolves again and moves on.
+    manager.resume(&job.id, None).await.unwrap();
+    let job = finished_job(&manager, &job.id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert_eq!(fs::read(&job.destination).unwrap(), body);
+    assert_eq!(manager.inner.snapshot(&job.id).unwrap().transfer_url.as_deref(), Some(working.archive_url.as_str()));
+    assert_eq!(metalink_requests.lock().unwrap().len(), 2);
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    // Kept bytes pin their mirror: they are continued only by a range request
+    // under the validator that mirror issued, never handed to another one.
+    let kept = &body[..32 * 1024];
+    let id = seed_partial(&manager, &root, metalink_url, kept, body.len() as u64);
+    manager.inner.update(&id, |stored| stored.transfer_url = Some(dead_url.clone())).unwrap();
+    let before = (dead_requests.lock().unwrap().len(), working.requests().len());
+    manager.resume(&id, None).await.unwrap();
+    let job = finished_job(&manager, &id).await;
+    assert_eq!(job.status, "failed");
+    assert_eq!(fs::read(paths(&job).unwrap().1).unwrap(), kept);
+    assert_eq!(metalink_requests.lock().unwrap().len(), 2, "a kept part must not be re-resolved");
+    assert_eq!(working.requests().len(), before.1, "a kept part must not move to another mirror");
+    let dead_seen = dead_requests.lock().unwrap().clone();
+    assert_eq!(dead_seen.len(), before.0 + 1);
+    let request = dead_seen.last().unwrap();
+    assert!(request.contains("\r\nrange: bytes=32768-\r\n"), "{request}");
+    assert!(request.contains("\r\nif-range: \"stable\"\r\n"), "{request}");
+    for task in [working.task, dead_task, metalink_task] {
+        task.abort();
+    }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_rounded_catalog_size_admits_a_direct_download_without_rejecting_its_real_size() {
+    // An OPDS display length rounded up to a whole kibibyte, as catalogs do.
+    let body = zim_bytes(b'c', 96 * 1024 - 46);
+    let advertised = 96 * 1024;
+    for chunked in [false, true] {
+        let mut response = if chunked {
+            format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", body.len()).into_bytes()
+        } else {
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes()
+        };
+        response.extend_from_slice(&body);
+        if chunked {
+            response.extend_from_slice(b"\r\n0\r\n\r\n");
+        }
+        let (url, server) = single_response(response).await;
+        let root = test_directory();
+        let store = test_store(&root);
+        let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        let job = manager.start(url, root.clone(), None, Some(advertised), None).await.unwrap();
+        // The estimate is shown and admitted against until a response arrives.
+        assert_eq!(job.total, Some(advertised));
+        let job = finished_job(&manager, &job.id).await;
+        assert_eq!(job.status, "complete", "chunked={chunked}: {:?}", job.error);
+        assert_eq!(job.total, Some(body.len() as u64));
+        assert_eq!(fs::read(&job.destination).unwrap(), body);
+        server.await.unwrap();
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+/// What a well-behaved static file server answers for `body`: the requested
+/// tail as a 206 when the request's `If-Range` (if any) names `etag`, and the
+/// whole object as a 200 otherwise.
+fn honest_answer(body: &[u8], etag: &str, request: &str) -> Vec<u8> {
+    let header = |name: &str| request.lines().find_map(|line| line.strip_prefix(name)).map(str::trim);
+    let start = header("range: bytes=")
+        .and_then(|range| range.strip_suffix('-'))
+        .and_then(|start| start.parse::<usize>().ok())
+        .filter(|start| *start < body.len() && header("if-range:").is_none_or(|validator| validator == etag));
+    let mut response = match start {
+        Some(start) => format!(
+            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n",
+            body.len() - 1, body.len(), body.len() - start,
+        ),
+        None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n", body.len()),
+    }
+    .into_bytes();
+    response.extend_from_slice(&body[start.unwrap_or(0)..]);
+    response
+}
+
+#[tokio::test]
+async fn a_download_that_ends_before_its_own_header_says_is_refused_and_retry_fetches_the_rest() {
+    // A response delimited only by the connection closing, cut short by a clean
+    // close: nothing in HTTP says it is incomplete, and a direct link has no
+    // advertised digest or exact size. The archive's own header does say.
+    let body = zim_bytes(b'k', 96 * 1024 - 46);
+    let cut = body.len() / 2;
+    for validator in [true, false] {
+        let served = body.clone();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&answered);
+        let (base, requests, task) = scripted_server(move |request| {
+            if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                return honest_answer(&served, "\"v1\"", request);
+            }
+            let mut response = b"HTTP/1.1 200 OK\r\n".to_vec();
+            if validator {
+                response.extend_from_slice(b"ETag: \"v1\"\r\n");
+            }
+            response.extend_from_slice(b"Connection: close\r\n\r\n");
+            response.extend_from_slice(&served[..cut]);
+            response
+        }).await;
+        let root = test_directory();
+        let store = test_store(&root);
+        let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        let job = manager.start(format!("{base}/fixture.zim"), root.clone(), None, Some(96 * 1024), None).await.unwrap();
+        let job = finished_job(&manager, &job.id).await;
+        assert_eq!(job.status, "failed", "validator={validator}");
+        assert_eq!(job.error.as_deref(), Some(ZIM_ENDED_EARLY));
+        assert!(!Path::new(&job.destination).exists(), "a cut-off archive was published");
+        assert_eq!(fs::metadata(paths(&job).unwrap().1).unwrap().len(), cut as u64);
+
+        // Retry is the action the message names, and it works: the kept bytes
+        // are continued under their validator, or fetched again without one.
+        manager.resume(&job.id, None).await.unwrap();
+        let job = finished_job(&manager, &job.id).await;
+        assert_eq!(job.status, "complete", "validator={validator}: {:?}", job.error);
+        assert_eq!(fs::read(&job.destination).unwrap(), body);
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[1].contains(&format!("\r\nrange: bytes={cut}-\r\n")), validator, "{}", requests[1]);
+        task.abort();
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_whole_archive_delimited_only_by_the_connection_closing_is_published() {
+    let body = zim_bytes(b'w', 96 * 1024 - 46);
+    let mut response = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_vec();
+    response.extend_from_slice(&body);
+    let (url, server) = single_response(response).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let job = manager.start(url, root.clone(), None, Some(96 * 1024), None).await.unwrap();
+    let job = finished_job(&manager, &job.id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert_eq!(job.total, Some(body.len() as u64));
+    assert_eq!(fs::read(&job.destination).unwrap(), body);
+    server.await.unwrap();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn an_object_of_the_exact_advertised_size_with_a_longer_header_is_not_offered_a_retry() {
+    // Every byte the Metalink promised arrived, and its digest matches, but the
+    // archive's own header says the file should be longer. The mirror holds
+    // the wrong object, so fetching "the rest" is not an action that can help.
+    let mut body = zim_bytes(b'x', 96 * 1024);
+    let beyond = body.len() as u64;
+    body[72..80].copy_from_slice(&beyond.to_le_bytes());
+    let server = test_range_server(body.clone(), "\"v1\"", Duration::ZERO).await;
+    server.state.lock().unwrap().metalink = true;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let job = manager.start(server.metalink_url.clone(), root.clone(), None, None, None).await.unwrap();
+    let job = finished_job(&manager, &job.id).await;
+    assert_eq!(job.status, "failed");
+    assert_eq!(job.error.as_deref(), Some(ZIM_LENGTH_MISMATCH));
+    assert!(!Path::new(&job.destination).exists());
+    // The exact size is still the row's total: nothing was "learned" wrongly.
+    assert_eq!(job.total, Some(body.len() as u64));
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_zim_header_measures_the_file_it_begins() {
+    let whole = zim_bytes(b'h', 4096);
+    let header: &[u8; 80] = whole[..80].try_into().unwrap();
+    assert_eq!(zim_length(header, 4096), ZimLength::Whole);
+    assert_eq!(zim_length(header, 4095), ZimLength::EndsEarly);
+    assert_eq!(zim_length(header, 2048), ZimLength::EndsEarly);
+    assert_eq!(zim_length(header, 4097), ZimLength::Mismatch);
+    // An early header puts its MIME list at byte 72 and has no checksum field
+    // to measure with, exactly as `archive::validate_layout` treats it.
+    let mut early = *header;
+    early[56..64].copy_from_slice(&72u64.to_le_bytes());
+    assert_eq!(zim_length(&early, 100), ZimLength::Whole);
+    // A checksum position that cannot exist is never a match.
+    let mut absurd = *header;
+    absurd[72..80].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert_eq!(zim_length(&absurd, 4096), ZimLength::Mismatch);
+}
+
+#[tokio::test]
+async fn retry_asks_the_server_again_after_a_mirror_served_a_page_instead_of_the_archive() {
+    // A maintenance or "not found" page sent as a complete 200. Its length was
+    // learned and every byte of it is on disk, but it is not an archive, so
+    // only another request can put the download right.
+    let body = zim_bytes(b'z', 96 * 1024);
+    for (page_length, validator, failure) in [
+        (200, true, "not a ZIM archive"),
+        (200, false, "not a ZIM archive"),
+        (20, false, "too short"),
+    ] {
+        let served = body.clone();
+        let answered = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&answered);
+        let (base, requests, task) = scripted_server(move |request| {
+            if count.fetch_add(1, Ordering::SeqCst) > 0 {
+                return honest_answer(&served, "\"zim\"", request);
+            }
+            let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {page_length}\r\n").into_bytes();
+            if validator {
+                response.extend_from_slice(b"ETag: \"page\"\r\n");
+            }
+            response.extend_from_slice(b"Connection: close\r\n\r\n");
+            response.extend(std::iter::repeat_n(b'<', page_length));
+            response
+        }).await;
+        let root = test_directory();
+        let store = test_store(&root);
+        let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        let job = manager.start(format!("{base}/fixture.zim"), root.clone(), None, None, None).await.unwrap();
+        let job = finished_job(&manager, &job.id).await;
+        assert_eq!(job.status, "failed");
+        assert!(job.error.as_deref().unwrap().contains(failure), "{:?}", job.error);
+
+        manager.resume(&job.id, None).await.unwrap();
+        let job = finished_job(&manager, &job.id).await;
+        assert_eq!(job.status, "complete", "page={page_length} validator={validator}: {:?}", job.error);
+        assert_eq!(fs::read(&job.destination).unwrap(), body);
+        assert_eq!(requests.lock().unwrap().len(), 2, "Retry must contact the server");
+        task.abort();
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+

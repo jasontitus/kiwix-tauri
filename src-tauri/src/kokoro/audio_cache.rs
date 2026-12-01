@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! An owned receipt binds one article/rate/voice key to a private PCM file.
 //! Existing files without that receipt are never served, overwritten or evicted.
+#![forbid(unsafe_code)]
 use super::*;
 use crate::integrity::ContentIdentity;
 
@@ -52,7 +53,7 @@ impl Receipt {
             || row.parent != id(&dir.dir_metadata()?)
             || row.bytes < 44
             || row.bytes > u32::MAX as u64
-            || row.bytes % 2 != 0
+            || !row.bytes.is_multiple_of(2)
         {
             return Err(changed());
         }

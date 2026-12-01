@@ -224,6 +224,19 @@ export interface SharingStatus {
   sessionId?: string | null;
   locked?: boolean;
   discoveryError?: string | null;
+  /**
+   * A share bound to one interface address whose address is no longer on this
+   * device: the links cannot work until it returns or sharing is restarted.
+   * Absent for other bindings, whose links follow the live addresses.
+   */
+  addressLost?: boolean;
+  /**
+   * A share on all interfaces of one kind while the device has no address of
+   * that kind (no network, or an IPv6-only share on an IPv4 network): it is
+   * still running, but only this device can open its links. It serves the
+   * next matching network the device joins without being restarted.
+   */
+  localOnly?: boolean;
 }
 export interface Snapshot {
   books: Book[];
@@ -385,6 +398,8 @@ export interface AcquisitionImport {
   paths: string[];
   state: "queued" | "verifying" | "ready" | "imported" | "failed" | "cancelled";
   error?: string;
+  verifiedBytes?: number;
+  verifiedTotal?: number;
 }
 export interface AcquisitionVerification {
   importState?: AcquisitionImport["state"] | "imported";
@@ -526,6 +541,14 @@ export interface PublicNearbyStatus {
     phase: string;
     error?: string | null;
   } | null;
+  /** The Bluetooth side of "Share all"; phase "failed" means it is not advertising. */
+  publisher?: {
+    owner: string;
+    peerId: string | null;
+    phase: string;
+    error?: string | null;
+  } | null;
+  /** Why Bluetooth finding stopped by itself; a failed connection is on `consumer`. */
   error?: string | null;
 }
 export interface LocalSwarmStatus {
@@ -567,6 +590,12 @@ export interface MapJob extends AcquisitionVerification {
   total: number;
   incoming: number;
   incomingTotal: number;
+  /**
+   * Bytes per second of the block being fetched from the network (or of the
+   * last one while the next is prepared); 0 or absent when the latest block
+   * came from the cache or a local map, and when idle. There is no ETA.
+   */
+  speed?: number;
   /** Unique required recipe blocks; absent in older job journals. */
   blocksTotal?: number | null;
   blocksReady?: number | null;
@@ -575,6 +604,13 @@ export interface MapJob extends AcquisitionVerification {
   resumable?: boolean;
   /** Native permission to hide this job without orphaning retained files. */
   canRemoveFromList?: boolean;
+  /**
+   * Files Kiwix kept because it could not prove they were its own to delete.
+   * Pass one unchanged as `path` to `map_forget_recovery` to dismiss its
+   * warning (the file is never touched). Absent when there are none, and in
+   * private or read-only mode.
+   */
+  recoveryPaths?: string[];
   error: string | null;
   path: string | null;
 }
@@ -647,6 +683,14 @@ export interface EditionTransaction {
   revision: number;
   rolledBackInstallationId: string | null;
   rollbackBook: Book | null;
+  /** The retained original was deleted or released; it cannot be rolled back to or deleted again. */
+  originalDiscarded: boolean;
+}
+/** Reply of `edition_discard_original`. */
+export interface EditionOriginalDiscarded {
+  transaction: EditionTransaction;
+  /** What happened to the original's file. */
+  originalFile: "deleted" | "trashed" | "missing" | "external";
 }
 export interface EditionStatus {
   intents: EditionIntent[];

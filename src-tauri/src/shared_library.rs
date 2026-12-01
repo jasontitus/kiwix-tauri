@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Ephemeral selected-peer QUIC receipts. Durable URLs are correlation, never authority.
+#![forbid(unsafe_code)]
 use crate::acquisition::{DownloadManager, DownloadSnapshot};
 use crate::localswarm::{library::{self, LibraryPeerDescriptor}, LocalSwarmManager};
 use crate::store::Store;
@@ -20,6 +21,9 @@ pub(crate) fn download_identity(session: &str, peer: &str, book: &str) -> String
     url.to_string()
 }
 
+/// How long an open list is kept when room is needed for a newer one. Age is
+/// never authority: a list left open stays usable for as long as its grant
+/// passes `check()`, which every admission and request repeats.
 const RECEIPT_TTL: Duration = Duration::from_secs(300);
 /// Revocation poll for a receipt that is not serving a request. Every admission
 /// and every request re-checks the grant, so an idle receipt only has to stop
@@ -136,11 +140,12 @@ impl SharedLibraryClient {
                 session_id: descriptor.session_id.clone(), name: inventory.name, books: books.clone() };
             let mut state = self.state.lock().map_err(|_| REVOKED)?;
             grant.require()?;
-            state.1.retain(|_, receipt| receipt.created.elapsed() < RECEIPT_TTL);
+            let now = Instant::now();
+            make_room(&mut state.1, now);
             if state.1.len() >= MAX_RECEIPTS {
                 return Err("Too many shared libraries are open; close discovery and try again".into());
             }
-            state.1.insert(result.receipt_id.clone(), Receipt { created: Instant::now(), grant: grant.clone(), books });
+            state.1.insert(result.receipt_id.clone(), Receipt { created: now, grant: grant.clone(), books });
             Ok(result)
         };
         let result = tokio::select! {
@@ -156,16 +161,7 @@ impl SharedLibraryClient {
     pub async fn download(&self, downloads: &DownloadManager, destination_dir: PathBuf, receipt_id: &str,
         book_id: &str, space_acknowledgement: Option<String>, replace_earlier: bool) -> Result<DownloadSnapshot, String>
     {
-        let grant = {
-            let state = self.state.lock().map_err(|_| REVOKED)?;
-            let receipt = state.1.get(receipt_id).ok_or(REVOKED)?;
-            if receipt.created.elapsed() >= RECEIPT_TTL { return Err(REVOKED.into()); }
-            let book = receipt.books.iter().find(|book| book.id == book_id).ok_or("Book is not in this shared library")?;
-            let mut grant = receipt.grant.clone();
-            grant.book = Some(book.clone());
-            grant
-        };
-        grant.check().await?;
+        let grant = self.admit(receipt_id, book_id, Instant::now()).await?;
         if let Some(id) = grant.book.as_ref().and_then(|book| book.archive_id.as_deref()) {
             let id = uuid::Uuid::parse_str(id).map_err(|_| "Invalid shared library book")?.to_string();
             if let Some(existing) = self.store.book(&id)? {
@@ -177,6 +173,51 @@ impl SharedLibraryClient {
             }
         }
         downloads.start_shared_library(grant, destination_dir, space_acknowledgement, replace_earlier).await
+    }
+}
+
+impl SharedLibraryClient {
+    /// The grant an open list holds for one of its books, and when the list
+    /// was opened. How long ago that was decides nothing here.
+    fn receipt_grant(&self, receipt_id: &str, book_id: &str) -> Result<(ScopedDownloadGrant, Instant), String> {
+        let state = self.state.lock().map_err(|_| REVOKED)?;
+        let receipt = state.1.get(receipt_id).ok_or(REVOKED)?;
+        let book = receipt.books.iter().find(|book| book.id == book_id).ok_or("Book is not in this shared library")?;
+        let mut grant = receipt.grant.clone();
+        grant.book = Some(book.clone());
+        Ok((grant, receipt.created))
+    }
+
+    /// Admission of one download from an open list. Authority is `check()`.
+    ///
+    /// `check()` lets a missing discovery record pass, because a running
+    /// download must survive a gap in the scan and Stop finding is not Stop
+    /// all. For a list past its retention age that is not good enough: a
+    /// sender that stopped sharing leaves exactly this state, and admitting
+    /// the download would only fail later as a job in Downloads instead of
+    /// saying "browse it again" here. A list whose sender is still listed is
+    /// never refused for its age.
+    async fn admit(&self, receipt_id: &str, book_id: &str, now: Instant) -> Result<ScopedDownloadGrant, String> {
+        let (grant, opened) = self.receipt_grant(receipt_id, book_id)?;
+        grant.check().await?;
+        if now.saturating_duration_since(opened) >= RECEIPT_TTL && grant.sender_unlisted().await? {
+            return Err(REVOKED.into());
+        }
+        Ok(grant)
+    }
+}
+
+/// Keep the receipt table bounded without revoking a list somebody still has
+/// open. A receipt whose grant was revoked can never admit anything again and
+/// goes first. Only when the table is full do the oldest lists past the
+/// retention age make way, so age matters under pressure and never by itself.
+fn make_room(receipts: &mut HashMap<String, Receipt>, now: Instant) {
+    receipts.retain(|_, receipt| !receipt.grant.retired());
+    while receipts.len() >= MAX_RECEIPTS {
+        let oldest = receipts.iter()
+            .filter(|(_, receipt)| now.saturating_duration_since(receipt.created) >= RECEIPT_TTL)
+            .min_by_key(|(_, receipt)| receipt.created).map(|(id, _)| id.clone());
+        match oldest { Some(id) => { receipts.remove(&id); }, None => break }
     }
 }
 
@@ -216,6 +257,21 @@ impl ScopedDownloadGrant {
                 tokio::time::sleep(IDLE_REVOCATION_POLL).await;
             }
         });
+    }
+
+    /// The sender was chosen from discovery and is no longer listed there.
+    /// A route chosen another way (Bluetooth) has no record to lose.
+    async fn sender_unlisted(&self) -> Result<bool, String> {
+        match &self.inner.discovery {
+            Some((discovery, id)) => Ok(discovery.selected_library_peer(id).await?.is_none()),
+            None => Ok(false),
+        }
+    }
+
+    /// Authority this grant has permanently lost. Cheap flags only: the full
+    /// proof is `check()`.
+    fn retired(&self) -> bool {
+        self.inner.cancel.is_cancelled() || self.inner.revoked.is_cancelled() || self.inner.descriptor.cancel.is_cancelled()
     }
 
     pub(crate) fn book(&self) -> Result<&SharedBook, String> { self.book.as_ref().ok_or_else(|| REVOKED.into()) }
@@ -339,6 +395,110 @@ mod tests {
         grant.inner.descriptor.cancel.cancel();
         assert!(grant.check().await.is_err());
         drop(grant); drop(discovery); drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(mobile))]
+    fn receipt(grant: &ScopedDownloadGrant, created: Instant) -> Receipt {
+        let mut held = grant.clone();
+        let books: Arc<[SharedBook]> = vec![held.book.take().unwrap()].into();
+        Receipt { created, grant: held, books }
+    }
+
+    /// A list left open for longer than the retention age is still the list
+    /// the sender is offering. Download must work; only the grant decides.
+    #[tokio::test]
+    #[cfg(not(mobile))]
+    async fn an_open_list_outlives_its_age_but_never_its_grant() {
+        let root = std::env::temp_dir().join(format!("kiwix-public-receipt-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.clone()).unwrap());
+        let discovery = LocalSwarmManager::new(store.clone(), CancellationToken::new()).unwrap();
+        let client = SharedLibraryClient::new(store.clone(), discovery.clone());
+        let (grant, _) = test_download_grant(store.clone(), 128);
+        let now = Instant::now();
+        // As old as this machine's clock allows; a just-booted machine cannot
+        // represent an instant before its own start.
+        let old = now.checked_sub(RECEIPT_TTL * 2).unwrap_or(now);
+        client.state.lock().unwrap().1.insert("open-list".into(), receipt(&grant, old));
+
+        // Judged at an instant long after it was opened, on any machine.
+        let later = now + RECEIPT_TTL * 4;
+        let admitted = client.admit("open-list", "book", later).await.unwrap();
+        assert_eq!(admitted.book().unwrap().id, "book");
+        assert_eq!(client.admit("open-list", "other", later).await.err().unwrap(), "Book is not in this shared library");
+        assert_eq!(client.admit("unknown", "book", later).await.err().unwrap(), REVOKED);
+
+        // Another browse making room does not drop it either, however old.
+        make_room(&mut client.state.lock().unwrap().1, later);
+        assert!(client.admit("open-list", "book", later).await.is_ok());
+        // Under pressure the oldest lists past the retention age make way,
+        // and a full table of recent lists is refused as before.
+        {
+            let mut state = client.state.lock().unwrap();
+            for index in 1..MAX_RECEIPTS { state.1.insert(format!("recent-{index}"), receipt(&grant, later)); }
+            assert_eq!(state.1.len(), MAX_RECEIPTS);
+            make_room(&mut state.1, later);
+            assert_eq!(state.1.len(), MAX_RECEIPTS - 1);
+            assert!(!state.1.contains_key("open-list"));
+            state.1.insert("recent-0".into(), receipt(&grant, later));
+            make_room(&mut state.1, later);
+            assert_eq!(state.1.len(), MAX_RECEIPTS);
+        }
+
+        // Authority is the grant: once its owner is gone the receipt admits
+        // nothing, whatever its age, and stops occupying the table.
+        grant.inner.descriptor.cancel.cancel();
+        assert_eq!(client.admit("recent-1", "book", now).await.err().unwrap(), REVOKED);
+        make_room(&mut client.state.lock().unwrap().1, later);
+        assert!(client.state.lock().unwrap().1.is_empty());
+        assert_eq!(client.admit("recent-1", "book", now).await.err().unwrap(), REVOKED);
+        drop(admitted); drop(grant); drop(client); drop(discovery); drop(store);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A sender chosen from discovery that stopped sharing leaves a list whose
+    /// record is gone. While the list is recent that is a gap in the scan;
+    /// once it is old, Download must say "browse it again" instead of queueing
+    /// a download that can only fail. A sender that is still listed is never
+    /// refused for the age of the list.
+    #[tokio::test]
+    #[cfg(not(any(mobile, target_os = "macos")))]
+    async fn an_old_list_is_refused_only_when_its_sender_is_no_longer_listed() {
+        let root = std::env::temp_dir().join(format!("kiwix-public-unlisted-{}", uuid::Uuid::new_v4()));
+        let store = Arc::new(Store::new(root.clone()).unwrap());
+        let discovery = LocalSwarmManager::new(store.clone(), CancellationToken::new()).unwrap();
+        let client = SharedLibraryClient::new(store.clone(), discovery.clone());
+        let (mut grant, probe) = test_download_grant(store.clone(), 128);
+        drop(probe);
+        Arc::get_mut(&mut grant.inner).unwrap().discovery = Some((discovery.clone(), "selected.local".into()));
+        let now = Instant::now();
+        let old = now + RECEIPT_TTL * 2;
+        client.state.lock().unwrap().1.insert("list".into(), receipt(&grant, now));
+
+        // Not listed: admitted while recent (Stop finding is not Stop all),
+        // refused with the actionable message once old.
+        assert!(discovery.selected_library_peer("selected.local").await.unwrap().is_none());
+        assert!(client.admit("list", "book", now).await.is_ok());
+        assert!(client.admit("list", "book", now + RECEIPT_TTL - Duration::from_secs(1)).await.is_ok());
+        assert_eq!(client.admit("list", "book", old).await.err().unwrap(), REVOKED);
+        // The refusal is about this request only: the grant keeps its
+        // authority, so a download already running from it is not cut.
+        assert!(!grant.inner.revoked.is_cancelled());
+        grant.check().await.unwrap();
+
+        // Listed again with the same identity: admitted however old.
+        let descriptor = &grant.inner.descriptor;
+        discovery.discovered_for_test(crate::localswarm::discovery::Peer {
+            id: "selected.local".into(), peer_id: descriptor.peer_id.clone(), swarm_id: String::new(),
+            name: "Shared library".into(), publisher_name: None, total_bytes: 0, chunk_count: 0,
+            host: descriptor.addresses[0].clone(), port: descriptor.port, locked: false, transport: "quic-library".into(),
+            addresses: descriptor.addresses.clone(), library_session_id: Some(descriptor.session_id.clone()),
+            library_generation: Some(1), library_count: Some(1),
+        }).await;
+        assert!(discovery.selected_library_peer("selected.local").await.unwrap().is_some());
+        assert!(client.admit("list", "book", old).await.is_ok());
+        assert!(client.admit("list", "book", now + RECEIPT_TTL * 100).await.is_ok());
+        drop(grant); drop(client); drop(discovery); drop(store);
         std::fs::remove_dir_all(root).unwrap();
     }
 

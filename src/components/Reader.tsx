@@ -41,12 +41,13 @@ import {
   Plus,
   Printer,
   Search,
-  Settings2,
   Share2,
   ShieldAlert,
   ShieldCheck,
   Shuffle,
   Square,
+  Type,
+  Volume2,
   X,
 } from "lucide-react";
 import {
@@ -55,7 +56,9 @@ import {
   createSearchRequest,
   getReaderPreferences,
   isDesktop,
+  isMacos,
   isMobile,
+  isNative,
   isWindows,
   isAndroid,
   isIOS,
@@ -93,6 +96,7 @@ import {
 } from "../sensor-policy";
 import {
   canNavigateReaderStorage,
+  discardQuarantinedReaderStorage,
   quarantineReaderStorage,
   registerReaderStorage,
   retireReaderDocuments,
@@ -155,7 +159,7 @@ export type ReaderProps = {
   // The frame's privacy generation travels with the request so the root can
   // refuse or re-establish stale authority instead of trusting a session copy.
   onOpenInNewTab: (location: TabLocation, generation: number) => void;
-  onError: (error: unknown, severity?: ErrorSeverity) => void;
+  onError: (error: unknown, severity?: ErrorSeverity, showGlobally?: boolean) => void;
   onOpenLibrary?: () => void;
   onShortcutHandler?: (handler: ((action: string) => void) | null) => void;
   /** The root can flush the trailing scroll before closing or snapshotting the tab. */
@@ -263,6 +267,7 @@ export type ReaderWorkspace = {
   query: string;
   searchMode: "title" | "fulltext";
   searchBooks: string[];
+  searchScopeInitialized: boolean;
   searchResults: SearchResults | null;
   searchOffset: number;
   searchError: string;
@@ -282,6 +287,7 @@ export function createReaderWorkspace(): ReaderWorkspace {
     query: "",
     searchMode: "title",
     searchBooks: [],
+    searchScopeInitialized: false,
     searchResults: null,
     searchOffset: 0,
     searchError: "",
@@ -549,6 +555,25 @@ function sameHistoryStack(left: TabLocation[], right: TabLocation[]): boolean {
   }
   return true;
 }
+// A tab's back and forward stacks are saved with every session write and
+// rendered as one menu entry each; keep the nearest entries only. The bridge
+// refuses longer single traversals as well.
+const MAX_TAB_HISTORY = 200;
+function boundedHistory(stack: TabLocation[]): TabLocation[] {
+  return stack.length > MAX_TAB_HISTORY ? stack.slice(-MAX_TAB_HISTORY) : stack;
+}
+// How long the bridge of an unchanged document may take to prove itself after
+// a frame load that no new document announced. Unproven loads lose the session.
+const DOCUMENT_PROOF_TIMEOUT = 1000;
+// How long a page stays painted while its replacement re-sessions. A real
+// bridge answers within the handshake; anything slower is hidden again.
+const HELD_PAINT_LIMIT = 3000;
+// Desktop Windows, and not restricted mode: the only place an archive's photo
+// input is answered by the app's own chooser, and so the only place a photo
+// secret is issued or a photo request honoured.
+function photoChooserOffered(location: ReaderLocation): boolean {
+  return isWindows && location.restricted !== true;
+}
 function validExternal(value: string): boolean {
   try {
     return ["http:", "https:", "mailto:"].includes(new URL(value).protocol);
@@ -648,8 +673,35 @@ function IconButton({
 
 function HistoryDisclosure({ label, children }: { label: string; children: ReactNode }) {
   const [open, setOpen] = useState(false);
+  const detailsRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (event: PointerEvent) => {
+      const details = detailsRef.current;
+      if (details && event.target instanceof Node && !details.contains(event.target)) {
+        details.open = false;
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      const details = detailsRef.current;
+      if (details?.open) {
+        event.preventDefault();
+        event.stopPropagation();
+        details.open = false;
+        details.querySelector("summary")?.focus();
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open]);
   return (
     <details
+      ref={detailsRef}
       className="rw-history-menu"
       onToggle={(event) => setOpen(event.currentTarget.open)}
     >
@@ -684,22 +736,19 @@ function Dialog({
   dismissOnBackdrop?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
-  const returnFocus = useRef<HTMLElement | null>(null);
   // Keep the ownership check from this dialog's mount, including its reader
   // tab/interaction revision, rather than adopting a later destination.
   const focusOwner = useRef(canRestoreFocus);
   useEffect(() => {
     const dialog = ref.current;
-    const owner = dialog?.closest(".reader-workspace");
-    returnFocus.current =
-      document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
-    dialog?.showModal();
+    if (!dialog) return;
+    const owner = dialog.closest(".reader-workspace");
+    const target = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!dialog.open) dialog.showModal();
     return () => {
-      const target = returnFocus.current;
       const focused = document.activeElement;
-      if (!dialog || !owner?.isConnected || !focusOwner.current() ||
+      if (dialog.open) dialog.close();
+      if (!owner?.isConnected || !focusOwner.current() ||
           !target?.isConnected || !owner.contains(target) ||
           target.closest("[inert], [hidden]") || target.matches(":disabled") ||
           !target.getClientRects().length ||
@@ -767,6 +816,7 @@ export default function Reader(props: ReaderProps) {
   const freshOrigin = useRef(false);
   const openSequence = useRef(0);
   const searchSequence = useRef(0);
+  const searchDebounce = useRef<number | undefined>(undefined);
   const searchRequest = useRef<SearchRequest | null>(null);
   const navigationSequence = useRef(0);
   const previewSequence = useRef(0);
@@ -910,7 +960,16 @@ export default function Reader(props: ReaderProps) {
   );
   const [controlsOpen, setControlsOpen] = useState(false);
   const [panHidden, setPanHidden] = useState(false);
-  const panAuthority = useRef<{ sessionId: string; token: string; sequence: number } | null>(null);
+  // The token a session's bridge bound while answering reader-init, and the
+  // frame it was bound in. An empty token means two different tokens were
+  // claimed for the session: neither is trusted.
+  const panAuthority = useRef<{
+    sessionId: string;
+    token: string;
+    sequence: number;
+    contextId: string;
+    origin: string;
+  } | null>(null);
   // The bridge announces its private token before archive code runs. Only that
   // first announcement of a document may authorize gestures.
   const gestureHello = useRef<{ frameId: string; token: string } | null>(null);
@@ -924,10 +983,16 @@ export default function Reader(props: ReaderProps) {
   const [cameraSupported, setCameraSupported] = useState(false);
   const cameraAvailable = cameraSupported && photoRequest !== null && cameraAccepts(photoRequest.accept);
   const photoCancelButton = useRef<HTMLButtonElement>(null);
-  // One secret per reader session, sent only in reader-init (which the bridge
-  // hides from archive scripts); a photo request must carry it.
+  // One secret per reader session, sent only in reader-init; a photo request
+  // must carry it. The bridge reads reader-init through natives captured before
+  // archive scripts ran, removes the secret from the message and stops the
+  // event, so archive script cannot read it while the bridge's listener exists.
+  // reader-init is therefore only posted to a document a bridge vouched for.
   const photoSecrets = useRef(new Map<string, string>());
   const photoSecretFor = useCallback((sessionId: string) => {
+    // Only the session being initialised can still ask; earlier ones are gone.
+    for (const known of [...photoSecrets.current.keys()])
+      if (known !== sessionId) photoSecrets.current.delete(known);
     let secret = photoSecrets.current.get(sessionId);
     if (!secret) {
       secret = crypto.randomUUID();
@@ -936,6 +1001,45 @@ export default function Reader(props: ReaderProps) {
     return secret;
   }, []);
   const awaitingGestureHello = useRef(true);
+  // WebKit fires the frame's load event for same-document (fragment)
+  // navigations too, so a load alone is not a new document. Every document's
+  // bridge announces a private token at bootstrap and binds that same token to
+  // the session it is handed. The latest announced token therefore names the
+  // newest document: when it is not the session's own, the session's document
+  // was replaced. Announcement and load arrive in either order, so a load that
+  // no other document has announced keeps the session only once the bridge
+  // holding it proves, with that token, that it is still listening.
+  //
+  // What this does and does not establish: it tells a same-document load from
+  // a replaced document for pages whose bridge is intact. It is not an
+  // authority boundary against archive script. Script in the frame can forge
+  // an announcement, and a page that destroys its own bridge listener and then
+  // announces itself is indistinguishable from a new document.
+  const documentAnnounced = useRef<string | null>(null);
+  // A bridge has vouched for the frame's document since reader-init was last
+  // posted: it announced itself, or the bridge already initialised in this
+  // frame proved it is still listening. reader-init, which carries the session
+  // id and the photo secret, is never posted without it.
+  const bridgeVouched = useRef(false);
+  // The session whose reader-init is withheld until a bridge vouches.
+  const pendingInit = useRef("");
+  // `nonce` null: the session has no bound token yet, so nothing is asked until
+  // its bridge binds one. `kept` false: the probed session already lost
+  // admission (or belongs to an earlier open); its proof only vouches.
+  const documentProbe = useRef<{
+    nonce: string | null;
+    sessionId: string;
+    frameId: string;
+    node: HTMLIFrameElement;
+    painted: boolean;
+    kept: boolean;
+    timer?: number;
+  } | null>(null);
+  const heldPaintTimer = useRef<number | undefined>(undefined);
+  // The frame whose paint is kept while a child navigation re-sessions: the
+  // page was already on screen under the previous session, so hiding it for
+  // the handshake would only blink. Admission and controls stay withheld.
+  const [heldPaint, setHeldPaint] = useState("");
   const readingViewport = useRef<{ sessionId: string; url: string; top: number; hidden: boolean } | null>(null);
   const panCanHide = useRef(false);
   const revealReadingControls = useCallback(() => setPanHidden(false), []);
@@ -1049,6 +1153,7 @@ export default function Reader(props: ReaderProps) {
   ) => {
     latest.current.onWorkspaceChange((previous) => ({
       ...previous,
+      searchScopeInitialized: true,
       searchBooks:
         typeof value === "function" ? value(previous.searchBooks) : value,
     }));
@@ -1163,10 +1268,11 @@ export default function Reader(props: ReaderProps) {
   panCanHide.current = canHideReadingControls;
   const readingControlsHidden = panHidden && canHideReadingControls;
   useLayoutEffect(() => {
+    // Only a new document resets the compact reader's pan state. Do not reset
+    // it for lifecycle, focus or unrelated interaction updates: those arrive
+    // after scrolling settles and must not pull the controls back into view.
     setPanHidden(false);
-  }, [compact, tab.id, tab.bookId, tab.path, frame?.sessionId, frame?.location.url,
-    props.suspended, props.interactive, props.interactionRevision, props.mobileTabs?.expanded,
-    canHideReadingControls, fullscreen]);
+  }, [compact, tab.id, tab.bookId, tab.path, frame?.sessionId, frame?.location.url]);
   useLayoutEffect(() => {
     latest.current.onReaderChromeHiddenChange?.(readingControlsHidden);
   }, [readingControlsHidden]);
@@ -1191,16 +1297,8 @@ export default function Reader(props: ReaderProps) {
   useEffect(() => {
     if (!compact || isDesktop) return;
     document.addEventListener("keydown", revealReadingControls, true);
-    document.addEventListener("focusin", revealReadingControls, true);
-    document.addEventListener("visibilitychange", revealReadingControls);
-    window.addEventListener("blur", revealReadingControls);
-    window.visualViewport?.addEventListener("resize", revealReadingControls);
     return () => {
       document.removeEventListener("keydown", revealReadingControls, true);
-      document.removeEventListener("focusin", revealReadingControls, true);
-      document.removeEventListener("visibilitychange", revealReadingControls);
-      window.removeEventListener("blur", revealReadingControls);
-      window.visualViewport?.removeEventListener("resize", revealReadingControls);
     };
   }, [compact, revealReadingControls]);
   useEffect(() => {
@@ -1397,7 +1495,7 @@ export default function Reader(props: ReaderProps) {
         // The API boundary retries a suspended refresh on resume; it is not a
         // user-visible failure even if the retry is refused again.
         if (!isSuspendedError(value)) setError(message(value));
-        latest.current.onError(value);
+        latest.current.onError(value, undefined, false);
       })
       .finally(() => {
         authorityRefresh.current = {
@@ -1417,10 +1515,8 @@ export default function Reader(props: ReaderProps) {
       latest.current.onError(value, severity);
       return;
     }
-    latest.current.onError(value, severity);
-    // The root records every failure. The in-reader band follows the same
-    // visibility rule as the global band: blocking always, recoverable only
-    // when the user asked for technical details.
+    // The root records the failure; the active reader owns its visible notice.
+    latest.current.onError(value, severity, false);
     if (shouldRenderError(severity, latest.current.settings.showTechnicalErrors))
       setError(message(value));
     // A refused generation is not a user error and not a dead end: the reader
@@ -1653,11 +1749,15 @@ export default function Reader(props: ReaderProps) {
   // read-aloud is an audible surface even though no media element exists.
   const publishMedia = useCallback(() => {
     latest.current.onMediaState?.({
-      audible: frameMedia.current.audible ||
-        (isMobile && (speaking || nativeSpeech.pending || nativeSpeech.paused)),
-      pictureInPicture: frameMedia.current.pictureInPicture,
+      // Rust retains an exact started capability. Android has no archive-media
+      // exemption, so only an admitted speech start keeps its reader; iOS also
+      // retains pending speech and archive media through its native exemption.
+      audible: speaking || nativeSpeech.paused ||
+        (isAndroid && nativeSpeech.startAdmitted) ||
+        (isIOS && (frameMedia.current.audible || nativeSpeech.pending || nativeSpeech.startAdmitted)),
+      pictureInPicture: isIOS && frameMedia.current.pictureInPicture,
     });
-  }, [speaking, nativeSpeech.pending, nativeSpeech.paused]);
+  }, [speaking, nativeSpeech.pending, nativeSpeech.paused, nativeSpeech.startAdmitted]);
   useEffect(() => { publishMedia(); }, [publishMedia]);
   // Retire the shell's audible exemption when the reader leaves the screen.
   // WebKit owns archive audio activation and release; this is bookkeeping,
@@ -1731,9 +1831,29 @@ export default function Reader(props: ReaderProps) {
     },
     [send],
   );
+  // Derive a content-addressed key for only the highlights belonging to the
+  // active passage document so unrelated snapshot refreshes never tear down
+  // and re-anchor highlights inside the article iframe.
+  const passageHighlightsKey = useMemo(() => {
+    if (!passageDocument) return "";
+    return JSON.stringify(
+      applicablePassages(bookmarks, passageDocument)
+        .slice(0, MAX_DOCUMENT_HIGHLIGHTS)
+        .map(({ bookmark, highlight }) => [
+          bookmark.id,
+          highlight.id,
+          highlight.documentPath,
+          highlight.exact,
+          highlight.prefix,
+          highlight.suffix,
+          highlight.start,
+          highlight.end,
+        ]),
+    );
+  }, [bookmarks, passageDocument]);
   useEffect(() => {
     if (frameReady && passageDocument) sendHighlights(passageDocument);
-  }, [bookmarks, frameReady, passageDocument, sendHighlights]);
+  }, [frameReady, passageDocument, passageHighlightsKey, sendHighlights]);
   useEffect(() => {
     setCommentDrafts({});
     setPassageSelection(null);
@@ -1827,12 +1947,21 @@ export default function Reader(props: ReaderProps) {
       setConsentBusy(false);
     }
   }, []);
+  const clearDocumentProbe = useCallback(() => {
+    const probe = documentProbe.current;
+    if (probe) clearTimeout(probe.timer);
+    documentProbe.current = null;
+  }, []);
   const deactivateFrame = useCallback((): Promise<void> => {
     clearHistoryTraversal();
+    clearDocumentProbe();
     navigationSequence.current++;
     openSequence.current++;
     const session = activeFrame.current;
-    if (alive.current) setLinkContext(null);
+    if (alive.current) {
+      setLinkContext(null);
+      setHeldPaint("");
+    }
     resetFind();
     if (!session) return Promise.resolve();
     send({ command: "stop-speech" });
@@ -1844,7 +1973,274 @@ export default function Reader(props: ReaderProps) {
     return lifecycle(() =>
       api("sensor_deactivate", { sessionId: session.sessionId }),
     ).then(() => undefined);
-  }, [cancelSensors, clearHistoryTraversal, resetFind, send]);
+  }, [cancelSensors, clearDocumentProbe, clearHistoryTraversal, resetFind, send]);
+  // The one place a session and its photo secret are handed to the frame. The
+  // bridge keeps both from archive scripts for as long as its listener exists;
+  // callers therefore reach this only through admitDocument.
+  const initializeDocument = useCallback((session: FrameSession) => {
+    bridgeVouched.current = false;
+    pendingInit.current = "";
+    // The photo secret exists only where the app's photo chooser does. A page
+    // that erased its own bridge listener can still read reader-init, so the
+    // secret is not handed out where nothing honest could use it.
+    const photoChooser = photoChooserOffered(session.location);
+    if (!photoChooser) photoSecrets.current.clear();
+    // A proof that would only have vouched for this initialisation is spent.
+    if (documentProbe.current && !documentProbe.current.kept) clearDocumentProbe();
+    frameRef.current?.contentWindow?.postMessage(
+      {
+        channel: "kiwix-reader",
+        version: 1,
+        type: "reader-init",
+        sessionId: session.sessionId,
+        sensorStatus: session.status,
+        linkPreviews: latest.current.settings.linkPreviews,
+        photoChooser,
+        ...(photoChooser ? { photoSecret: photoSecretFor(session.sessionId) } : {}),
+        mediaNotice: {
+          text: t(
+            "This video uses a format this device cannot play smoothly. It may stutter. The same video plays smoothly in the desktop app.",
+          ),
+          dismiss: t("Dismiss"),
+        },
+      },
+      session.location.origin,
+    );
+  }, [clearDocumentProbe, photoSecretFor]);
+  // A document that no bridge has vouched for is never initialised: a page
+  // without a bridge, or one whose bridge listener is gone, would read the
+  // session id and the photo secret directly. It stays unadmitted and hidden
+  // until a bridge vouches, and otherwise ends in the connection watchdog.
+  const admitDocument = useCallback((session: FrameSession) => {
+    if (bridgeVouched.current) initializeDocument(session);
+    else pendingInit.current = session.sessionId;
+  }, [initializeDocument]);
+  const settlePendingInit = useCallback(() => {
+    const active = activeFrame.current;
+    const node = frameRef.current;
+    if (
+      !alive.current ||
+      !bridgeVouched.current ||
+      !active ||
+      !node ||
+      pendingInit.current !== active.sessionId ||
+      displayedFrame.current?.frameId !== active.frameId ||
+      !canNavigateReaderStorage() ||
+      active.privacyGeneration !== latest.current.privacyGeneration ||
+      frameNavigation.current?.node !== node ||
+      frameNavigation.current.frameId !== active.frameId
+    )
+      return;
+    initializeDocument(active);
+  }, [initializeDocument]);
+  // Another document's bridge announced itself after the one this session is
+  // bound to (or the binding is contested). Archive code can forge that, which
+  // only costs it a re-session, but cannot learn the bound token.
+  const documentReplaced = useCallback((session: FrameSession) => {
+    const authority = panAuthority.current;
+    return (
+      documentAnnounced.current !== null &&
+      authority?.sessionId === session.sessionId &&
+      authority.token !== documentAnnounced.current
+    );
+  }, []);
+  // The session's document was replaced, or nothing proved otherwise: retire
+  // that session and prepare a new one for whichever document vouches.
+  const resessionFrame = useCallback(
+    (node: HTMLIFrameElement, active: FrameSession, painted: boolean) => {
+      setLinkContext(null);
+      latest.current.clearMediaCheckpoint();
+      retainedActivation.current = null;
+      cancelSensors(active.sessionId);
+      const sequence = ++openSequence.current;
+      activeFrame.current = null;
+      // The outgoing page was on screen and usable until now. When a bridge in
+      // this frame announced the replacement, keep it painted through the
+      // handshake, for a bounded time; anything else hides it again.
+      setHeldPaint(painted ? active.frameId : "");
+      const releasePaint = () => {
+        if (alive.current)
+          setHeldPaint((held) => (held === active.frameId ? "" : held));
+      };
+      clearTimeout(heldPaintTimer.current);
+      heldPaintTimer.current = painted
+        ? window.setTimeout(releasePaint, HELD_PAINT_LIMIT)
+        : undefined;
+      setFrameReady(false);
+      setLoading(true);
+      void lifecycle(async () => {
+        await api("sensor_deactivate", {
+          sessionId: active.sessionId,
+        });
+        if (
+          !alive.current ||
+          !canNavigateReaderStorage() ||
+          openSequence.current !== sequence ||
+          frameRef.current !== node ||
+          node.dataset.frameId !== active.frameId ||
+          latest.current.privacyGeneration !==
+            active.privacyGeneration
+        ) {
+          releasePaint();
+          return;
+        }
+        const sessionId = crypto.randomUUID();
+        const status = await api<SensorStatus>("sensor_activate", {
+          sessionId,
+          archiveId: active.location.bookId,
+          origin: active.location.origin,
+        }).catch((value) => {
+          if (
+            !alive.current ||
+            openSequence.current !== sequence ||
+            frameRef.current !== node ||
+            node.dataset.frameId !== active.frameId
+          )
+            throw value;
+          report(value, ERROR_SITES["reader.sensor-activate"]);
+          return {
+            camera: "notAsked",
+            location: "notAsked",
+            nativeLocation: false,
+          } satisfies SensorStatus;
+        });
+        if (
+          !alive.current ||
+          !canNavigateReaderStorage() ||
+          latest.current.privacyGeneration !==
+            active.privacyGeneration ||
+          openSequence.current !== sequence ||
+          frameRef.current !== node ||
+          node.dataset.frameId !== active.frameId
+        ) {
+          releasePaint();
+          await api("sensor_deactivate", { sessionId });
+          return;
+        }
+        const updated = { ...active, sessionId, status };
+        activeFrame.current = updated;
+        setFrame(updated);
+        admitDocument(updated);
+      }).catch((value) => {
+        releasePaint();
+        if (alive.current && openSequence.current === sequence) {
+          setLoading(false);
+          report(value);
+        }
+      });
+    },
+    [admitDocument, cancelSensors, report],
+  );
+  // The session a probe was opened for loses admission, provided the frame is
+  // still the one that was probed.
+  const resessionUnproven = useCallback(
+    (probe: NonNullable<typeof documentProbe.current>, painted: boolean) => {
+      const active = activeFrame.current;
+      if (
+        !alive.current ||
+        !active ||
+        active.sessionId !== probe.sessionId ||
+        active.frameId !== probe.frameId ||
+        displayedFrame.current?.frameId !== active.frameId ||
+        !canNavigateReaderStorage() ||
+        active.privacyGeneration !== latest.current.privacyGeneration ||
+        frameRef.current !== probe.node ||
+        frameNavigation.current?.node !== probe.node ||
+        frameNavigation.current.frameId !== active.frameId
+      )
+        return false;
+      resessionFrame(probe.node, active, painted);
+      return true;
+    },
+    [resessionFrame],
+  );
+  // Ask the bridge bound to `sessionId` to prove it is still listening. Only a
+  // session that already has a bound token is ever named to the frame.
+  const postDocumentProbe = useCallback(
+    (probe: NonNullable<typeof documentProbe.current>, origin: string) => {
+      const nonce = crypto.randomUUID();
+      probe.nonce = nonce;
+      if (probe.kept)
+        probe.timer = window.setTimeout(() => {
+          const current = documentProbe.current;
+          if (current !== probe || current.nonce !== nonce) return;
+          // Unproven: the session loses admission, and the page is hidden
+          // because nothing shows it is still the document that was admitted.
+          // A late answer no longer keeps the session; it can only vouch that
+          // the bridge is alive, so the replacement session reaches it.
+          probe.kept = false;
+          probe.timer = undefined;
+          if (!resessionUnproven(probe, false)) documentProbe.current = null;
+        }, DOCUMENT_PROOF_TIMEOUT);
+      probe.node.contentWindow?.postMessage(
+        {
+          channel: "kiwix-reader",
+          version: 1,
+          type: "document-probe",
+          sessionId: probe.sessionId,
+          nonce,
+        },
+        origin,
+      );
+    },
+    [resessionUnproven],
+  );
+  const probeDocument = useCallback(
+    (node: HTMLIFrameElement, active: FrameSession, painted: boolean) => {
+      clearDocumentProbe();
+      const probe: NonNullable<typeof documentProbe.current> = {
+        nonce: null,
+        sessionId: active.sessionId,
+        frameId: active.frameId,
+        node,
+        painted,
+        kept: true,
+      };
+      if (panAuthority.current?.sessionId === active.sessionId) {
+        documentProbe.current = probe;
+        postDocumentProbe(probe, active.location.origin);
+        return;
+      }
+      // No bridge has bound a token to this session yet, so there is nothing
+      // to prove it with, and its id is not disclosed to whichever document
+      // reads the probe. A document that announced itself since reader-init
+      // went out gets a new session; otherwise wait for the binding.
+      if (bridgeVouched.current) resessionFrame(node, active, painted);
+      else documentProbe.current = probe;
+    },
+    [clearDocumentProbe, postDocumentProbe, resessionFrame],
+  );
+  // The first load of a frame the shell navigated. Initialisation waits for a
+  // bridge to vouch for the document. A same-document reopen makes no new
+  // announcement, so the bridge initialised earlier in this frame is asked to
+  // prove that it is still the one listening.
+  const admitLoadedDocument = useCallback(
+    (node: HTMLIFrameElement, active: FrameSession) => {
+      clearDocumentProbe();
+      admitDocument(active);
+      const authority = panAuthority.current;
+      if (
+        pendingInit.current !== active.sessionId ||
+        !authority ||
+        !authority.token ||
+        authority.sessionId === active.sessionId ||
+        authority.contextId !== active.contextId ||
+        authority.origin !== active.location.origin
+      )
+        return;
+      const probe: NonNullable<typeof documentProbe.current> = {
+        nonce: null,
+        sessionId: authority.sessionId,
+        frameId: active.frameId,
+        node,
+        painted: false,
+        kept: false,
+      };
+      documentProbe.current = probe;
+      postDocumentProbe(probe, active.location.origin);
+    },
+    [admitDocument, clearDocumentProbe, postDocumentProbe],
+  );
   const restoreFrame = useCallback(
     (url: string) => {
       const previous = displayedFrame.current;
@@ -1910,8 +2306,9 @@ export default function Reader(props: ReaderProps) {
       }
       latest.current.onMediaState?.({ audible: false, pictureInPicture: false });
       activeFrame.current = null;
+      clearDocumentProbe();
     };
-  }, [cancelSensors, clearHistoryTraversal, persistVisit, stopSearch]);
+  }, [cancelSensors, clearDocumentProbe, clearHistoryTraversal, persistVisit, stopSearch]);
 
   useLayoutEffect(() => {
     const session = displayedFrame.current;
@@ -1956,6 +2353,8 @@ export default function Reader(props: ReaderProps) {
         privacyGeneration: session.privacyGeneration,
         url: session.location.url,
       });
+      // Whatever vouched before this navigation vouched for another document.
+      bridgeVouched.current = false;
       // Reusing the context still runs the outgoing document's real pagehide.
       node.src = session.location.url;
     }).catch((value) => {
@@ -1996,26 +2395,60 @@ export default function Reader(props: ReaderProps) {
         !latest.current.settings.privateMode && !latest.current.settings.readOnly &&
         latest.current.books.some((book) => book.id === retained.location.bookId &&
           book.installationId === retained.installationId) && canNavigateReaderStorage();
+      // A late reply can arrive after suspension/interactivity changes but
+      // while this exact document is still the retained owner. Deactivating
+      // that session would retire valid background media; only a replaced
+      // document or policy retirement releases it.
+      const retainedOwner = () => alive.current &&
+        retainedActivation.current === retained &&
+        activeFrame.current === retained &&
+        displayedFrame.current?.frameId === retained.frameId &&
+        frameRef.current === node && node.contentWindow === source &&
+        latest.current.privacyGeneration === retained.privacyGeneration &&
+        !latest.current.settings.privateMode && !latest.current.settings.readOnly &&
+        latest.current.books.some((book) => book.id === retained.location.bookId &&
+          book.installationId === retained.installationId);
       // Native background handling deactivates sensors even when media keeps
       // the DOM alive. Restore that exact owner, never a fresh reader session.
       void lifecycle(async () => {
         if (!current()) return;
-        const status = await api<SensorStatus>(isAndroid ? "mobile_speech_restore_reader" : "sensor_activate", {
+        const status = await api<SensorStatus>("mobile_speech_restore_reader", {
           sessionId: retained.sessionId, archiveId: retained.location.bookId,
           installationId: retained.installationId,
           origin: retained.location.origin, privacyGeneration: retained.privacyGeneration,
         }, current);
+        // Native restoration is fenced by the exact retained session. A late
+        // reply cannot deactivate a newer foreground owner.
         if (!current()) {
-          // Android restoration is atomic with native lifecycle retirement;
-          // ordinary deactivation would also stop its retained speech.
-          if (!isAndroid) await api("sensor_deactivate", { sessionId: retained.sessionId });
+          if (!retainedOwner())
+            void lifecycle(() => api("sensor_deactivate", { sessionId: retained.sessionId }))
+              .catch((value) => latest.current.onError(value, ERROR_SITES["reader.sensor-deactivate"]));
           return;
         }
         retained.status = status;
         retainedActivation.current = null;
         setFrame((previous) => previous?.frameId === retained.frameId ? { ...previous, status } : previous);
         setFrameReady(true);
-      }).catch((value) => { if (current()) report(value); });
+      }).catch((value) => {
+        if (!current()) {
+          // A failed restore after retirement/privacy still needs to release
+          // any native owner the old session retained. A background media
+          // handoff keeps that owner for the next foreground.
+          if (!retainedOwner())
+            void lifecycle(() => api("sensor_deactivate", { sessionId: retained.sessionId }))
+              .catch((error) => latest.current.onError(error, ERROR_SITES["reader.sensor-deactivate"]));
+          return;
+        }
+        // The retained owner is gone (or Rust never retained it). Drop the
+        // stale activation and run a normal fresh open instead of leaving the
+        // frame permanently unready.
+        retainedActivation.current = null;
+        resolvedKey.current = "";
+        setFrame(null);
+        setFrameReady(false);
+        setReload((value) => value + 1);
+        report(value);
+      });
       return () => { cancelled = true; };
     }
     // A destination accepted while the document was stale is replayed once,
@@ -2065,6 +2498,8 @@ export default function Reader(props: ReaderProps) {
       retained.privacyGeneration === props.privacyGeneration &&
       !freshOrigin.current;
     if (!reuseContext) setFrame(null);
+    clearDocumentProbe();
+    setHeldPaint("");
     setFrameReady(false);
     setToc([]);
     setSelection("");
@@ -2144,13 +2579,35 @@ export default function Reader(props: ReaderProps) {
           // A checkpoint can begin while this operation waits its queue turn.
           // No native activation has run; defer admission, not the request.
           if (!canNavigateReaderStorage()) return undefined;
+          const activate = () => api<SensorStatus>("sensor_activate", {
+            sessionId, archiveId: location.bookId, origin: location.origin,
+          });
           try {
-            return await api<SensorStatus>("sensor_activate", {
-              sessionId, archiveId: location.bookId, origin: location.origin,
-            });
+            return await activate();
           } catch (value) {
             if (cancelled || !alive.current || openSequence.current !== sequence ||
                 latest.current.privacyGeneration !== requestedPrivacy) throw value;
+            // Opening a fresh origin can briefly replace the native listener
+            // while the previous reader is retiring. Retry that handoff once;
+            // if it still fails, keep reading and let the next explicit sensor
+            // request report the real error instead of showing a loading banner.
+            if (String(value).includes("Sensor origin is not an active archive listener")) {
+              await new Promise((resolve) => setTimeout(resolve, 120));
+              if (cancelled || !alive.current || openSequence.current !== sequence ||
+                  latest.current.privacyGeneration !== requestedPrivacy) throw value;
+              try {
+                return await activate();
+              } catch (retry) {
+                if (String(retry).includes("Sensor origin is not an active archive listener"))
+                  return {
+                    camera: "notAsked", location: "notAsked", nativeLocation: false,
+                  } satisfies SensorStatus;
+                report(retry, ERROR_SITES["reader.sensor-activate"]);
+                return {
+                  camera: "notAsked", location: "notAsked", nativeLocation: false,
+                } satisfies SensorStatus;
+              }
+            }
             report(value, ERROR_SITES["reader.sensor-activate"]);
             return {
               camera: "notAsked", location: "notAsked", nativeLocation: false,
@@ -2253,6 +2710,7 @@ export default function Reader(props: ReaderProps) {
     props.interactive,
     reload,
     cancelSensors,
+    clearDocumentProbe,
     clearHistoryTraversal,
     persistVisit,
     publishTab,
@@ -2302,7 +2760,7 @@ export default function Reader(props: ReaderProps) {
       publishTab({
         ...current,
         ...location,
-        back: previous ? [...current.back, previous] : current.back,
+        back: previous ? boundedHistory([...current.back, previous]) : current.back,
         forward: [],
       });
     },
@@ -2398,11 +2856,11 @@ export default function Reader(props: ReaderProps) {
         ...current,
         ...destination,
         [direction]: stack.slice(0, -count),
-        [direction === "back" ? "forward" : "back"]: [
+        [direction === "back" ? "forward" : "back"]: boundedHistory([
           ...current[direction === "back" ? "forward" : "back"],
           ...(previous ? [previous] : []),
           ...stack.slice(stack.length - count + 1).reverse(),
-        ],
+        ]),
       };
       const session = activeFrame.current;
       const locations = stack.slice(-count).reverse();
@@ -2560,11 +3018,12 @@ export default function Reader(props: ReaderProps) {
     const voiceURI = (isMobile || neural) && !matchingSpeechVoices(speechContext.current.voices, language)
       .some((candidate) => candidate.voiceURI === voice?.voiceURI) ? "" : voice?.voiceURI ?? "";
     const options = { lang: language, rate: preference.rate, voice: voiceURI };
-    if (isMobile) { void nativeSpeech.preferences(options); return; }
+    const nativeOptions = { ...options, title: tabRef.current.title };
+    if (isMobile) { void nativeSpeech.preferences(nativeOptions); return; }
     // Desktop: each engine applies its own preferences live; a change that
     // moves reading to the other engine stops it (the next play uses it).
     if (nativeReadingRef.current) {
-      if (neural && voiceURI) void nativeSpeech.preferences(options);
+      if (neural && voiceURI) void nativeSpeech.preferences(nativeOptions);
       else void nativeSpeech.stop();
       return;
     }
@@ -3065,12 +3524,83 @@ export default function Reader(props: ReaderProps) {
   useLayoutEffect(() => {
     gestureHello.current = null;
     awaitingGestureHello.current = true;
+    documentAnnounced.current = null;
+    bridgeVouched.current = false;
   }, [frame?.contextId]);
 
   useEffect(() => {
     const receive = (event: MessageEvent<unknown>) => {
       const session = activeFrame.current;
       const source = frameRef.current?.contentWindow;
+      // The frame's own window at the displayed origin. Announcements and
+      // proofs are taken here, before the session gate: they matter while a
+      // re-session is in flight and for sessions that are no longer admitted.
+      const framed =
+        source &&
+        event.source === source &&
+        event.isTrusted &&
+        event.origin === displayedFrame.current?.location.origin &&
+        object(event.data) &&
+        event.data.channel === "kiwix-reader" &&
+        event.data.version === 1
+          ? event.data
+          : null;
+      if (
+        framed?.type === "reading-gesture-hello" &&
+        text(framed.token, 36) &&
+        /^[0-9a-f-]{36}$/.test(framed.token)
+      ) {
+        // Every archive document's bridge announces itself at bootstrap,
+        // before archive scripts, and again when restored from the
+        // back-forward cache.
+        const authority = panAuthority.current;
+        const own =
+          session !== null &&
+          authority?.sessionId === session.sessionId &&
+          authority.token === framed.token;
+        documentAnnounced.current = framed.token;
+        // The admitted session's own bridge repeating itself vouches for
+        // nothing new: that document already has its session.
+        if (!own) bridgeVouched.current = true;
+        const probe = documentProbe.current;
+        if (
+          probe?.kept &&
+          session &&
+          probe.sessionId === session.sessionId &&
+          (probe.nonce === null || documentReplaced(session))
+        ) {
+          // The load being proved belonged to this other document: its
+          // announcement can follow its load.
+          clearDocumentProbe();
+          resessionUnproven(probe, probe.painted);
+        } else settlePendingInit();
+      } else if (framed?.type === "document-proof") {
+        // Only the bridge that answered a session's reader-init holds the token
+        // bound to it, and it answers with the nonce of the latest probe. For
+        // an admitted session the proof settles that one load. For a session
+        // that already lost admission it only vouches that this bridge is
+        // still listening, so the replacement session may be handed to it.
+        const probe = documentProbe.current;
+        const authority = panAuthority.current;
+        if (
+          probe &&
+          probe.nonce !== null &&
+          text(framed.nonce, 36) &&
+          framed.nonce === probe.nonce &&
+          framed.sessionId === probe.sessionId &&
+          authority?.sessionId === probe.sessionId &&
+          authority.token !== "" &&
+          text(framed.token, 36) &&
+          framed.token === authority.token
+        ) {
+          if (!probe.kept) {
+            clearDocumentProbe();
+            bridgeVouched.current = true;
+            settlePendingInit();
+          } else if (session?.sessionId === probe.sessionId) clearDocumentProbe();
+        }
+        return;
+      }
       if (
         !session ||
         !source ||
@@ -3155,10 +3685,11 @@ export default function Reader(props: ReaderProps) {
             session.location.origin,
           );
         // Only the bridge can ask: it proves itself with this session's secret,
-        // which archive scripts never see. One request at a time. Any refusal
+        // which it keeps from archive scripts. One request at a time. Any refusal
         // is answered, so the bridge never leaves the input dead.
         if (
           !event.isTrusted ||
+          !photoChooserOffered(session.location) ||
           !photoSecrets.current.get(session.sessionId) ||
           data.secret !== photoSecrets.current.get(session.sessionId) ||
           photoRequestRef.current
@@ -3189,10 +3720,32 @@ export default function Reader(props: ReaderProps) {
         if (
           event.isTrusted &&
           text(data.token, 36) &&
-          /^[0-9a-f-]{36}$/.test(data.token) &&
-          panAuthority.current?.sessionId !== session.sessionId
-        )
-          panAuthority.current = { sessionId: session.sessionId, token: data.token, sequence: 0 };
+          /^[0-9a-f-]{36}$/.test(data.token)
+        ) {
+          const authority = panAuthority.current;
+          if (authority?.sessionId !== session.sessionId) {
+            panAuthority.current = {
+              sessionId: session.sessionId,
+              token: data.token,
+              sequence: 0,
+              contextId: session.contextId,
+              origin: session.location.origin,
+            };
+            // This document's own announcement has now been answered; it does
+            // not vouch for whatever the frame holds next.
+            if (documentAnnounced.current === data.token) bridgeVouched.current = false;
+            // A load that arrived before this binding can be put to proof now.
+            const probe = documentProbe.current;
+            if (probe?.kept && probe.nonce === null && probe.sessionId === session.sessionId)
+              postDocumentProbe(probe, session.location.origin);
+          } else if (authority.token !== data.token) {
+            // The bridge binds exactly once per session, before any archive
+            // script can know the session. A second, different claim means one
+            // of the two was not the bridge: trust neither, so no proof and no
+            // gesture is accepted for this session and its next load re-sessions.
+            authority.token = "";
+          }
+        }
         return;
       }
       if (data.type === "reading-pan") {
@@ -3346,7 +3899,8 @@ export default function Reader(props: ReaderProps) {
             document.querySelector('dialog[open], [role="dialog"], .app-shell[hidden]') ||
             !text(data.url, 16_384)) return;
         const path = articlePath(data.url, session.location);
-        if (!path || path === tabRef.current.path) return;
+        // A link into the page already on screen has nothing to preview.
+        if (!path || path.split("#", 1)[0] === tabRef.current.path.split("#", 1)[0]) return;
         previewQueued.current = {
           session,
           path,
@@ -3469,6 +4023,8 @@ export default function Reader(props: ReaderProps) {
             ];
           }
         }
+        next.back = boundedHistory(next.back);
+        next.forward = boundedHistory(next.forward);
         resolvedKey.current = `${next.id}\n${next.bookId ?? ""}\n${next.path}\n${reload}\n${session.privacyGeneration}`;
         publishTab(next);
         if (changed) {
@@ -3492,6 +4048,8 @@ export default function Reader(props: ReaderProps) {
                   object(entry) &&
                   text(entry.id, 4096) &&
                   text(entry.title, 4096) &&
+                  // An entry without visible text would be an unnamed button.
+                  entry.title.trim() !== "" &&
                   typeof entry.level === "number" &&
                   Number.isInteger(entry.level) &&
                   entry.level >= 1 &&
@@ -3517,6 +4075,7 @@ export default function Reader(props: ReaderProps) {
           }
           setLoading(false);
           setFrameReady(true);
+          setHeldPaint("");
           setProviderUnavailable((previous) => {
             const book = latest.current.books.find((item) => item.id === session.location.bookId);
             return book?.installationId === session.installationId &&
@@ -3662,12 +4221,17 @@ export default function Reader(props: ReaderProps) {
           return;
         }
         if (!validExternal(data.url)) {
-          report(new Error(t("This type of external link is not permitted.")));
+          // Nothing failed and nothing needs reloading: say so quietly.
+          setNotice(t("This type of external link is not permitted."));
           return;
         }
         setExternal({
           url: data.url,
         });
+      } else if (data.type === "unsupported-link") {
+        // The bridge blocked a link whose scheme (tel:, sms:, geo:, ...) neither
+        // the shell nor the native opener accepts. It carries no address.
+        setNotice(t("This type of external link is not permitted."));
       } else if (
         data.type === "find-result" &&
         typeof data.found === "boolean"
@@ -3823,6 +4387,11 @@ export default function Reader(props: ReaderProps) {
     send,
     sendHighlights,
     stepZoom,
+    clearDocumentProbe,
+    documentReplaced,
+    postDocumentProbe,
+    resessionUnproven,
+    settlePendingInit,
   ]);
 
   const changeSensorDecision = async (sensor: Sensor, reset = false) => {
@@ -3968,6 +4537,20 @@ export default function Reader(props: ReaderProps) {
       if (isCurrent()) setSearchBusy(false);
     }
   };
+  // Search while typing, without a submit key. The 300 ms delay coalesces
+  // keystrokes; an unchanged completed query is not searched twice.
+  useEffect(() => {
+    if (panel !== "search" && tab.bookId) return;
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    window.clearTimeout(searchDebounce.current);
+    searchDebounce.current = window.setTimeout(() => {
+      const state = latest.current.workspace;
+      if (state.searchedQuery === trimmed && state.searchResults) return;
+      if (!latest.current.suspended && alive.current) void runSearch(0, trimmed);
+    }, 300);
+    return () => window.clearTimeout(searchDebounce.current);
+  }, [query, panel, searchBooks, searchMode, tab.bookId]);
   const updateSpellingStatus = useCallback((status: SpellingIndexStatus) => {
     latest.current.onWorkspaceChange((previous) => {
       if (!previous.searchResults) return previous;
@@ -4370,6 +4953,62 @@ export default function Reader(props: ReaderProps) {
         setExportBusy(false);
     }
   };
+  // Reopen the article as a genuinely new document. Assigning the live frame
+  // the address it already shows is only a same-document navigation whenever
+  // that address carries a fragment: nothing is fetched and the old document,
+  // with the policy it was served under, stays. So retire the document through
+  // its real pagehide and storage handoff, drop the browsing context, and let
+  // the open effect build a new one. An unconfirmed handoff removes the frame
+  // rather than leave the old document presented as reloaded.
+  const reopenFreshDocument = async () => {
+    const current = tabRef.current;
+    const privacyGeneration = latest.current.privacyGeneration;
+    const source = frameRef.current?.contentWindow;
+    // Whatever interrupts this still reopens instead of keeping the old key.
+    resolvedKey.current = "";
+    // A frame that never registered storage is not deactivated by retirement.
+    void deactivateFrame().catch(report);
+    setFrameReady(false);
+    setLoading(true);
+    const retirement = retireReaderDocuments({ restoreOnFailure: false });
+    const sequence = openSequence.current;
+    let retirementFailure: unknown = null;
+    try {
+      await retirement;
+    } catch (value) {
+      retirementFailure = value;
+    }
+    if (retirementFailure !== null) {
+      if (source) quarantineReaderStorage(source);
+      // The band this message appears in carries "Reload article", which
+      // discards the quarantine this just created and reopens the page.
+      const message = t("Kiwix could not confirm that this page finished saving, so it was closed. Choose Reload article to open it again. Anything the page had not finished saving may be lost.");
+      // Still the frame this started with (or still none): never show the
+      // unretired document as reloaded, and never leave a spinner behind.
+      if (alive.current && frameRef.current?.contentWindow === source) {
+        // The storage host retains the old bounded authority; this is not an ack.
+        setFrame(null);
+        setFrameReady(false);
+        setSpeaking(false);
+        setLoading(false);
+        setError(message);
+      }
+      report(new Error(message, { cause: retirementFailure }));
+      return;
+    }
+    if (
+      alive.current &&
+      openSequence.current === sequence &&
+      !activeFrame.current &&
+      latest.current.privacyGeneration === privacyGeneration &&
+      tabRef.current.id === current.id &&
+      tabRef.current.bookId === current.bookId &&
+      tabRef.current.path === current.path
+    ) {
+      setFrame(null);
+      setReload((value) => value + 1);
+    }
+  };
   const [restrictedBusy, setRestrictedBusy] = useState(false);
   const restricted = frame?.location.restricted === true;
   const toggleRestricted = async () => {
@@ -4379,7 +5018,9 @@ export default function Reader(props: ReaderProps) {
     try {
       const next = await setReaderRestricted(current.bookId, !restricted);
       publishTab({ ...tabRef.current, restricted: next });
-      setReload((value) => value + 1);
+      // The policy is the Content-Security-Policy of a newly served document.
+      // The banner follows the frame, so it changes only with that document.
+      await reopenFreshDocument();
     } catch (value) {
       if (alive.current) report(value);
     } finally {
@@ -4387,16 +5028,20 @@ export default function Reader(props: ReaderProps) {
     }
   };
   // Desktop printing uses the admitted native export path and system dialog.
-  // Browser-only readers retain their own window.print() behavior.
+  // Android's PDF export is its system print dialog. A mobile webview does not
+  // implement window.print() for the archive frame, so only the browser-only
+  // preview keeps that behavior; iOS has no print path and says so.
   const printArticle = () => {
-    if (!canPrintArticlePdf) {
+    if (!isNative) {
       send({ command: "print" });
       return;
     }
     const source = activeFrame.current;
     if (!source || latest.current.settings.readOnly ||
         !isHtml(source.location.mime)) return;
-    void exportArticle("pdf", false, true);
+    if (canPrintArticlePdf) void exportArticle("pdf", false, true);
+    else if (isAndroid) void exportArticle("pdf");
+    else setNotice(t("Printing is not available on this device. Save or share the article as a PDF instead."));
   };
   const openAttachment = async () => {
     const target = attachment;
@@ -4489,6 +5134,9 @@ export default function Reader(props: ReaderProps) {
   const openSearch = useCallback(() => {
     const ownerTab = tabRef.current.id;
     const revision = latest.current.interactionRevision;
+    if (tabRef.current.bookId && !latest.current.workspace.searchScopeInitialized) {
+      setSearchBooks([tabRef.current.bookId]);
+    }
     setPanel("search");
     requestAnimationFrame(() => {
       if (!alive.current || latest.current.suspended || !latest.current.interactive ||
@@ -4694,6 +5342,8 @@ export default function Reader(props: ReaderProps) {
       )
         return;
       setLoading(false);
+      // A document that never authenticated is not left on screen.
+      setHeldPaint("");
       watchdogFrame.current = frameId;
       report(
         new Error(
@@ -4742,6 +5392,9 @@ export default function Reader(props: ReaderProps) {
   })();
   // The panel is rendered in the search aside, and inline on the empty page.
   // Anywhere else the whole tree is dead weight on every render.
+  const scopedBook = searchBooks.length === 1 && searchBooks[0] === tab.bookId
+    ? books.find((book) => book.id === tab.bookId)?.title || tab.bookId
+    : null;
   const searchContent =
     panel === "search" || (!tab.bookId && availableBooks.length > 0) ? (
     <div className="rw-search-content">
@@ -4758,7 +5411,9 @@ export default function Reader(props: ReaderProps) {
         }}
       >
         <label htmlFor={`reader-search-${tab.id}`}>
-          {t("Search your offline library")}
+          {searchBooks.length === 1 && searchBooks[0] === tab.bookId
+            ? t("Search this book")
+            : t("Search your offline library")}
         </label>
         <div className="rw-search-input">
           <Search size={18} aria-hidden="true" />
@@ -4783,6 +5438,25 @@ export default function Reader(props: ReaderProps) {
             </button>
           )}
         </div>
+        {tab.bookId && (
+          <button
+            type="button"
+            onClick={() => {
+              const bookId = tab.bookId;
+              if (!bookId) return;
+              setSearchBooks(
+                searchBooks.length === 1 && searchBooks[0] === bookId
+                  ? []
+                  : [bookId],
+              );
+              invalidateSearch();
+            }}
+          >
+            {searchBooks.length === 1 && searchBooks[0] === tab.bookId
+              ? t("Search all books")
+              : t("Search this book")}
+          </button>
+        )}
         <details className="rw-secondary-controls rw-search-settings">
           <summary>
             <span>{t("Search options")}</span>
@@ -4877,6 +5551,9 @@ export default function Reader(props: ReaderProps) {
           aria-label={t("Search results")}
           aria-busy={searchBusy}
         >
+          {scopedBook && (
+            <p className="rw-search-scope">{t("Searching {book}", { book: scopedBook })}</p>
+          )}
           <div className="rw-result-count">
             {t("About {count} results", { count: searchResults.total })}
           </div>
@@ -4979,10 +5656,12 @@ export default function Reader(props: ReaderProps) {
                 >
                   {hit.title}
                 </button>
-                <span className="rw-result-book">
-                  {books.find((item) => item.id === hit.bookId)?.title ||
-                    hit.bookId}
-                </span>
+                {!scopedBook && (
+                  <span className="rw-result-book">
+                    {books.find((item) => item.id === hit.bookId)?.title ||
+                      hit.bookId}
+                  </span>
+                )}
                 {hit.snippet && <p>{hit.snippet}</p>}
               </div>
               <IconButton
@@ -5249,7 +5928,7 @@ export default function Reader(props: ReaderProps) {
               setPanel(panel === "appearance" ? null : "appearance")
             }
           >
-            <Settings2 size={18} />
+            <Type size={18} />
           </IconButton>
           <IconButton
             label={readingSpeech
@@ -5275,7 +5954,7 @@ export default function Reader(props: ReaderProps) {
             disabled={!frameReady}
             onClick={() => setPanel(panel === "speech" ? null : "speech")}
           >
-            <Settings2 size={18} />
+            <Volume2 size={18} />
           </IconButton>
           {frame && !isHtml(frame.location.mime) && (
             <IconButton
@@ -5498,9 +6177,9 @@ export default function Reader(props: ReaderProps) {
           <button
             type="button"
             onClick={() => {
+              discardQuarantinedReaderStorage();
               leaveDocument();
-              resolvedKey.current = "";
-              setReload((value) => value + 1);
+              void reopenFreshDocument();
             }}
           >
             {t("Reload article")}
@@ -5656,8 +6335,8 @@ export default function Reader(props: ReaderProps) {
                   })}
                   <input
                     type="range"
-                    min="12"
-                    max="32"
+                    min="10"
+                    max="48"
                     step="1"
                     value={readerSettings.fontSize}
                     onChange={(event) =>
@@ -5739,6 +6418,9 @@ export default function Reader(props: ReaderProps) {
                 <details className="rw-secondary-controls">
                   <summary>{t("Print and export")}</summary>
                   <div className="rw-secondary-content">
+                    {/* Mobile has no separate print path: Android's print
+                        dialog is the PDF row below, and iOS has none. */}
+                    {!isMobile && (
                     <button
                       className="rw-action-row"
                       type="button"
@@ -5757,6 +6439,7 @@ export default function Reader(props: ReaderProps) {
                         </small>
                       </span>
                     </button>
+                    )}
                     <button
                       className="rw-action-row"
                       type="button"
@@ -5923,10 +6606,8 @@ export default function Reader(props: ReaderProps) {
                       <ChevronLeft size={16} />
                       {t("Previous paragraph")}
                     </button>
-                    {/* Android's engine and desktop Kokoro (the only native reader
-                        on desktop) both implement next and ±15 s; iOS's system
-                        voice bridge has only previous. */}
-                    {(isAndroid || isDesktop) && (
+                    {/* iOS system voices support only previous; Kokoro owns all transports. */}
+                    {(isAndroid || isDesktop || nativeSpeech.kokoroActive) && (
                       <>
                         <button type="button" onClick={() => void nativeSpeech.next()}>
                           <ChevronRight size={16} />{t("Next paragraph")}
@@ -6387,7 +7068,7 @@ export default function Reader(props: ReaderProps) {
             <iframe
               key={frame.contextId}
               ref={bindFrame}
-              className={`rw-archive-frame${frameReady ? "" : " is-pending"}`}
+              className={`rw-archive-frame${frameReady || heldPaint === frame.frameId ? "" : " is-pending"}`}
               title={t("Article: {title}", {
                 title: tab.title || book?.title || t("Archive"),
               })}
@@ -6416,109 +7097,19 @@ export default function Reader(props: ReaderProps) {
                 resetFind();
                 if (initializedFrame.current !== frame.frameId) {
                   initializedFrame.current = frame.frameId;
-                  frameRef.current?.contentWindow?.postMessage(
-                    {
-                      channel: "kiwix-reader",
-                      version: 1,
-                      type: "reader-init",
-                      sessionId: active.sessionId,
-                      sensorStatus: active.status,
-                      linkPreviews: latest.current.settings.linkPreviews,
-                      photoChooser: isWindows && active.location.restricted !== true,
-                      photoSecret: photoSecretFor(active.sessionId),
-                      mediaNotice: {
-                        text: t(
-                          "This video uses a format this device cannot play smoothly. It may stutter. The same video plays smoothly in the desktop app.",
-                        ),
-                        dismiss: t("Dismiss"),
-                      },
-                    },
-                    active.location.origin,
-                  );
+                  admitLoadedDocument(node, active);
                   return;
                 }
-                setLinkContext(null);
-                latest.current.clearMediaCheckpoint();
-                retainedActivation.current = null;
-                cancelSensors(active.sessionId);
-                const sequence = ++openSequence.current;
-                activeFrame.current = null;
-                setFrameReady(false);
-                setLoading(true);
-                void lifecycle(async () => {
-                  await api("sensor_deactivate", {
-                    sessionId: active.sessionId,
-                  });
-                  if (
-                    !alive.current ||
-                    !canNavigateReaderStorage() ||
-                    openSequence.current !== sequence ||
-                    frameRef.current !== node ||
-                    node.dataset.frameId !== active.frameId ||
-                    latest.current.privacyGeneration !==
-                      active.privacyGeneration
-                  )
-                    return;
-                  const sessionId = crypto.randomUUID();
-                  const status = await api<SensorStatus>("sensor_activate", {
-                    sessionId,
-                    archiveId: active.location.bookId,
-                    origin: active.location.origin,
-                  }).catch((value) => {
-                    if (
-                      !alive.current ||
-                      openSequence.current !== sequence ||
-                      frameRef.current !== node ||
-                      node.dataset.frameId !== active.frameId
-                    )
-                      throw value;
-                    report(value, ERROR_SITES["reader.sensor-activate"]);
-                    return {
-                      camera: "notAsked",
-                      location: "notAsked",
-                      nativeLocation: false,
-                    } satisfies SensorStatus;
-                  });
-                  if (
-                    !alive.current ||
-                    !canNavigateReaderStorage() ||
-                    latest.current.privacyGeneration !==
-                      active.privacyGeneration ||
-                    openSequence.current !== sequence ||
-                    frameRef.current !== node ||
-                    node.dataset.frameId !== active.frameId
-                  ) {
-                    await api("sensor_deactivate", { sessionId });
-                    return;
-                  }
-                  const updated = { ...active, sessionId, status };
-                  activeFrame.current = updated;
-                  setFrame(updated);
-                  frameRef.current?.contentWindow?.postMessage(
-                    {
-                      channel: "kiwix-reader",
-                      version: 1,
-                      type: "reader-init",
-                      sessionId,
-                      sensorStatus: status,
-                      linkPreviews: latest.current.settings.linkPreviews,
-                      photoChooser: isWindows && active.location.restricted !== true,
-                      photoSecret: photoSecretFor(sessionId),
-                      mediaNotice: {
-                        text: t(
-                          "This video uses a format this device cannot play smoothly. It may stutter. The same video plays smoothly in the desktop app.",
-                        ),
-                        dismiss: t("Dismiss"),
-                      },
-                    },
-                    active.location.origin,
-                  );
-                }).catch((value) => {
-                  if (alive.current && openSequence.current === sequence) {
-                    setLoading(false);
-                    report(value);
-                  }
-                });
+                // Still waiting for a bridge to vouch: nothing was handed out,
+                // so there is nothing to prove or retire.
+                if (pendingInit.current === active.sessionId) return;
+                // A later load of an initialised frame is a child navigation
+                // when another document has announced itself. Otherwise the
+                // session survives solely on its own bridge's proof.
+                if (documentReplaced(active)) {
+                  clearDocumentProbe();
+                  resessionFrame(node, active, frameReady);
+                } else probeDocument(node, active, frameReady);
               }}
               data-frame-id={frame.frameId}
             />
@@ -7000,14 +7591,15 @@ export default function Reader(props: ReaderProps) {
               [t("Find in article"), t("⌘ / Ctrl F")],
               [t("Save article as PDF / original media"), t("⌘ / Ctrl S")],
               [t("Bookmark and notes"), t("⌘ / Ctrl D")],
-              [t("Print / save as PDF"), t("⌘ / Ctrl P")],
+              ...(isIOS ? [] : [[t("Print / save as PDF"), t("⌘ / Ctrl P")]]),
               [t("Zoom in / out"), t("⌘ / Ctrl + / −")],
               [t("Reset zoom"), t("⌘ / Ctrl 0")],
               [t("Read-aloud speed down / up"), isDesktop
                 ? t("< / > in app controls; ⌘ / Ctrl Shift , / . in article")
                 : t("< / > in app controls")],
               [t("Back / forward"), t("Alt ← / →")],
-              [t("Fullscreen"), t("F11")],
+              // macOS reserves F11 for Show Desktop; its menu uses Control-Command-F.
+              [t("Fullscreen"), isMacos ? t("⌃⌘F") : t("F11")],
               [t("Close panel or find"), t("Esc")],
             ].map(([label, key]) => (
               <div key={label}>

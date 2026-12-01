@@ -283,6 +283,11 @@ pub(super) enum PartialRecovery {
     Reclaimed,
     Published(PathBuf),
     Preserved,
+    /// Declined on ownership grounds that no retry changes: the journal and
+    /// the journaled directory disagree, so nothing was touched (or what was
+    /// captured has been put back). Carries the detail for callers that report
+    /// it and for the log; like `Preserved`, it means "keep the record".
+    Refused(String),
 }
 
 /// Capture a public entry before inspecting it for deletion. The checkpoint
@@ -315,7 +320,7 @@ pub(super) fn reclaim_owned_file(
         && final_name.file_name() == Some(final_name.as_os_str())
         && matches!(final_name.components().next(), Some(std::path::Component::Normal(_)));
     if !partial_name(&record.name) && !allowed_final {
-        return Err("This partial map download has an unexpected name, so Kiwix left it alone. Delete the map download, then start it again".into());
+        return Ok(PartialRecovery::Refused("This partial map download has an unexpected name, so Kiwix left it alone. Delete the map download, then start it again".into()));
     }
     let directory = MapDirectory::open(&record.destination).map_err(|e| e.to_string())?;
     if directory.identity != record.directory_identity {
@@ -346,7 +351,7 @@ pub(super) fn reclaim_owned_file(
                 Some(std::path::Component::Normal(_))
             )
         {
-            return Err("Invalid saved map publication filename; nothing was removed".into());
+            return Ok(PartialRecovery::Refused("Invalid saved map publication filename; nothing was removed".into()));
         }
         let matches_owned = |name: &str| -> Result<bool, String> {
             match directory.directory.symlink_metadata(name) {
@@ -384,13 +389,13 @@ pub(super) fn reclaim_owned_file(
             ));
         }
         if !matches_owned(&record.name)? {
-            return Err(format!(
+            return Ok(PartialRecovery::Refused(format!(
                 "Map publication remains unresolved at {} (directory {:?}, file {:?}, size {}); all entries were preserved",
                 directory.path.join(&publication.name).display(),
                 record.directory_identity,
                 record.identity,
                 publication.size
-            ));
+            )));
         }
         // The verified inode still has its partial name: the exclusive rename
         // never committed. Persist that conclusion before ordinary owned cleanup.
@@ -405,7 +410,9 @@ pub(super) fn reclaim_owned_file(
             }
             Err(error) => return Err(error.to_string()),
         };
-        if !metadata.is_file() || metadata.is_symlink() || &FileIdentity::of(&metadata) != identity
+        // A second link means the bytes would outlive our name: not ours alone.
+        if !metadata.is_file() || metadata.is_symlink() || metadata.nlink() != 1
+            || &FileIdentity::of(&metadata) != identity
         {
             return Ok(PartialRecovery::Preserved);
         }
@@ -445,7 +452,7 @@ pub(super) fn reclaim_owned_file(
             Uuid::parse_str(id).is_ok_and(|id| saved.name == format!(".streetzim-cleanup-{id}"))
         })
     {
-        return Err("Invalid map cleanup capability name".into());
+        return Ok(PartialRecovery::Refused("Invalid map cleanup capability name".into()));
     }
     let staging = match directory.directory.open_dir_nofollow(&saved.name) {
         Ok(staging) => staging,
@@ -454,29 +461,69 @@ pub(super) fn reclaim_owned_file(
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     Ok(PartialRecovery::Reclaimed)
                 }
-                _ => Err(
+                _ => Ok(PartialRecovery::Refused(
                     "Map cleanup capability disappeared; remaining entries were preserved".into(),
-                ),
+                )),
             };
         }
         Err(error) => return Err(error.to_string()),
     };
     if FileIdentity::of(&staging.dir_metadata().map_err(|e| e.to_string())?) != saved.identity {
-        return Err("Map cleanup capability was replaced; nothing was removed".into());
+        return Ok(PartialRecovery::Refused("Map cleanup capability was replaced; nothing was removed".into()));
     }
     // Both successful paths end by removing the (now empty) private capability;
     // that removal runs below, after this closure, so Windows can release it.
+    let mut refused = false;
     let result: Result<(), String> = (|| {
+        // The exclusive move between the public directory and the capability,
+        // in either direction, under the library guard when one is supplied.
+        let mut exclusive_move = |from: &Dir, to: &Dir| -> Result<(), String> {
+            if let Some(store) = store {
+                let paths = [directory.path.join(&record.name), directory.path.join(&saved.name).join(&record.name)];
+                store.with_acquisition_destinations(&paths, || capture(from, &record.name, to, &record.name))
+            } else {
+                capture(from, &record.name, to, &record.name)
+            }
+        };
         if !map_entry_exists(&staging, &record.name)? {
             if !map_entry_exists(&directory.directory, &record.name)? {
                 return Ok(());
             }
             directory.unchanged().map_err(|e| e.to_string())?;
-            if let Some(store) = store {
-                let paths = [directory.path.join(&record.name), directory.path.join(&saved.name).join(&record.name)];
-                store.with_acquisition_destinations(&paths, || capture(&directory.directory, &record.name, &staging, &record.name))?;
-            } else {
-                capture(&directory.directory, &record.name, &staging, &record.name)?;
+            exclusive_move(&directory.directory, &staging)?;
+        }
+        // On a filesystem without an exclusive rename the capture links the
+        // new name before it retires the old one (`publication.rs`,
+        // `exclusive_rename_fallback`). Interrupted in between, the captured
+        // entry is one of two names for the file. Retire the other one, or the
+        // unlink below would report the bytes reclaimed while they stay on disk.
+        let captured = staging.symlink_metadata(&record.name).map_err(|e| e.to_string())?;
+        // Confirm the captured entry is the journaled inode before touching
+        // any other name on its behalf: nothing is unlinked for an entry that
+        // is then declined.
+        if !captured.is_file() || Some(&FileIdentity::of(&captured)) != record.identity.as_ref() {
+            refused = true;
+            return Err(
+                "Captured map partial changed identity or size; entry was preserved".into(),
+            );
+        }
+        if captured.nlink() == 2 {
+            let captured = FileIdentity::of(&captured);
+            let twin = |name: &str| match directory.directory.symlink_metadata(name) {
+                Ok(metadata) => Ok(metadata.is_file() && FileIdentity::of(&metadata) == captured),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(error) => Err(error.to_string()),
+            };
+            // The private name that move gives the old name before unlinking it.
+            let renamed = format!(".kiwix-renamed-{:x}-{:x}", captured.device, captured.inode);
+            if twin(&record.name)? {
+                // Still under its public name: asking for the same move again
+                // finishes it, because the destination already is this file.
+                directory.unchanged().map_err(|e| e.to_string())?;
+                exclusive_move(&directory.directory, &staging)?;
+            } else if twin(&renamed)? {
+                directory.directory.remove_file(&renamed).map_err(|e| e.to_string())?;
+                sync_map_directory(&directory.directory)?;
             }
         }
         sync_map_directory(&staging)?;
@@ -484,12 +531,15 @@ pub(super) fn reclaim_owned_file(
         let metadata = staging
             .symlink_metadata(&record.name)
             .map_err(|e| e.to_string())?;
+        // Exactly one name, published or not: unlinking one of two would
+        // report the bytes reclaimed while they stay reachable elsewhere.
         if !metadata.is_file()
             || metadata.is_symlink()
-            || (published && metadata.nlink() != 1)
+            || metadata.nlink() != 1
             || Some(&FileIdentity::of(&metadata)) != record.identity.as_ref()
             || metadata.len() != saved.size
         {
+            refused = true;
             return Err(
                 "Captured map partial changed identity or size; entry was preserved".into(),
             );
@@ -536,11 +586,15 @@ pub(super) fn reclaim_owned_file(
             let _ = sync_map_directory(staging);
         }
         let _ = sync_map_directory(&directory.directory);
-        return Err(format!(
+        let detail = format!(
             "{error}. Retained entries are recoverable at {} (directory {:?}). {restoration}",
             directory.path.join(&saved.name).display(),
             saved.identity
-        ));
+        );
+        // What was captured is not provably ours alone: an ownership refusal,
+        // which trying again does not change. It was put back above, or stays
+        // preserved in the capability when its name was taken meanwhile.
+        return if refused { Ok(PartialRecovery::Refused(detail)) } else { Err(detail) };
     }
     result
 }
@@ -573,13 +627,83 @@ pub(super) fn reclaim_published_map(
     if published.sha256.is_none() {
         return Err("This older map cannot be checked for damage. Remove the map from your library, then download it again".into());
     }
-    let recovery = reclaim_owned_file(
+    match reclaim_owned_file(
         &mut published.record, checkpoint, capture_partial, true, published.sha256, Some(store),
-    )?;
-    if !matches!(recovery, PartialRecovery::Reclaimed) {
-        return Err("Published map ownership changed; no bytes were deleted".into());
+    )? {
+        PartialRecovery::Reclaimed => Ok(()),
+        PartialRecovery::Refused(reason) => Err(reason),
+        _ => Err("Published map ownership changed; no bytes were deleted".into()),
     }
-    Ok(())
+}
+
+/// True when the journaled destination directory itself holds none of the
+/// entries the record names: its partial, its publication name and its cleanup
+/// capability. Only then is nothing left to report.
+///
+/// The directory must be the journaled one, as for every other conclusion
+/// drawn here. A different directory at the same path (a folder the user
+/// recreated, or a mount point whose volume is absent) says nothing about the
+/// entries, and neither does an unreachable destination or any other error.
+pub(super) fn record_vanished(record: &OwnedPartial) -> bool {
+    let Ok(directory) = MapDirectory::open(&record.destination) else { return false };
+    if directory.identity != record.directory_identity { return false; }
+    std::iter::once(record.name.as_str())
+        .chain(record.publication.as_ref().map(|publication| publication.name.as_str()))
+        .chain(record.capture.as_ref().map(|capture| capture.name.as_str()))
+        .all(|name| matches!(directory.directory.symlink_metadata(name),
+            Err(error) if error.kind() == io::ErrorKind::NotFound))
+}
+
+/// Why explicit cleanup kept an entry, in terms the person can act on. The
+/// reclaim's own error (operating-system text, device and inode numbers) is
+/// for the log; none of it belongs on the download's card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Kept {
+    /// The destination cannot be opened: typically its drive is not connected.
+    Unavailable,
+    /// The path now leads to a different directory than the journaled one.
+    FolderReplaced,
+    /// The journaled directory is there, but what it holds is not provably
+    /// ours alone, or the journal no longer describes it.
+    Unconfirmed,
+    /// Removing it did not complete this time, for a reason a retry can change.
+    Busy,
+}
+
+impl Kept {
+    /// Classify a reclaim that kept the record, by the same checks in the same
+    /// order as the reclaim: the destination must open, then be the journaled
+    /// directory; after that the reclaim either declined the entry or failed.
+    pub(super) fn of(record: &OwnedPartial, declined: bool) -> Self {
+        match MapDirectory::open(&record.destination) {
+            Err(_) => Self::Unavailable,
+            Ok(directory) if directory.identity != record.directory_identity => Self::FolderReplaced,
+            Ok(_) if declined => Self::Unconfirmed,
+            Ok(_) => Self::Busy,
+        }
+    }
+
+    /// Whether pressing Delete again can succeed once the cause is gone. The
+    /// other outcomes are only ever reported: nothing there is ours to remove.
+    pub(super) fn retryable(self) -> bool {
+        matches!(self, Self::Unavailable | Self::Busy)
+    }
+
+    /// `again` is true when the message answers a Delete the person pressed.
+    pub(super) fn sentence(self, again: bool) -> String {
+        match self {
+            Self::Unavailable => format!(
+                "Its folder cannot be opened right now. If it is on a drive that is not connected, reconnect it and {}. If the folder is gone, dismiss this warning",
+                if again { "press Delete again" } else { "delete this download" }),
+            Self::FolderReplaced =>
+                "Its folder was moved or replaced, so Kiwix left the file alone".into(),
+            Self::Unconfirmed =>
+                "It could not be confirmed as the file this download wrote, so Kiwix left it alone".into(),
+            Self::Busy => format!(
+                "It could not be removed just now. {}; if it keeps failing, free some space or close programs using that folder",
+                if again { "Press Delete again" } else { "Delete this download to try again" }),
+        }
+    }
 }
 
 pub(super) fn map_entry_exists(directory: &Dir, name: &str) -> Result<bool, String> {
@@ -636,8 +760,12 @@ pub(super) fn sync_map_directory(directory: &Dir) -> Result<(), String> {
     Ok(())
 }
 
-// Like library migration cleanup, capture and restoration use exclusive native
-// renames between capabilities, never a link/unlink or ambient-path fallback.
+// Like library migration cleanup, capture and restoration use exclusive
+// renames between capabilities, never an ambient-path fallback. Where the
+// filesystem has no RENAME_NOREPLACE (NFS, FUSE) the shared primitive moves
+// the entry by an exclusive link and a captured unlink through the same two
+// capabilities; an interruption there can leave the file a second name
+// (`.kiwix-renamed-<device>-<inode>` in the source directory).
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
 pub(super) fn capture_partial(source: &Dir, from: &str, destination: &Dir, to: &str) -> Result<(), String> {
     let from = std::ffi::CString::new(from).map_err(|e| e.to_string())?;

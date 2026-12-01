@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 //! Opt-in read-only sharing. Public listeners never expose app IPC or sensors.
 //! Each shared book gets a root-serving listener so root-relative assets work.
 //! Service-worker registration is rejected at the HTTP edge, not merely by CSP.
@@ -45,7 +46,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, TcpStream},
-    sync::{watch, Semaphore},
+    sync::{watch, OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
 };
 use uuid::Uuid;
@@ -64,12 +65,39 @@ const RESULTS_PER_BOOK: u32 = 20;
 const RESULTS_TOTAL: usize = 100;
 const OPDS_PAGE_DEFAULT: usize = 50;
 const OPDS_PAGE_MAX: usize = 200;
+#[cfg(not(mobile))]
+const LIBRARY_ARCHIVE_CACHE: usize = 32;
+#[cfg(mobile)]
 const LIBRARY_ARCHIVE_CACHE: usize = 8;
+#[cfg(not(mobile))]
+const MAX_LIBRARY_HOSTS: usize = 32;
+#[cfg(mobile)]
+const MAX_LIBRARY_HOSTS: usize = 8;
 /// Availability results are reused for this long, then re-stat'ed, so a file
 /// removed or replaced while sharing is refused within two seconds.
 const LIBRARY_AVAILABILITY_TTL: Duration = Duration::from_secs(2);
 const LIBRARY_AVAILABILITY_MAX: usize = 8192;
 const BOOTSTRAP_BODY_BYTES: usize = 256;
+const SHARING_MAX_CONNECTIONS: usize = 128;
+/// Longest silence tolerated inside a response body. A stalled client stops
+/// making progress, not merely elapsed time, so a slow link keeps streaming.
+const SHARING_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Absolute budget for delivering a complete request head. Connections are
+/// admitted before a client is authenticated, so a slowloris must not hold one
+/// of the bounded permits for the long body deadline.
+const SHARING_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Absolute budget for a declared request body once its head arrived. Sharing
+/// only accepts small PIN/bootstrap forms; handlers also bound these bodies.
+const SHARING_BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Request head bytes kept for framing. Hyper's default HTTP/1 read buffer
+/// accepts a head up to about 408 KiB, so a head that outgrows this storage cap
+/// is not rejected here: the scan keeps looking for its terminator without
+/// keeping the bytes, and a completed oversized head is treated as unaccounted
+/// rather than misparsed.
+const SHARING_HEAD_BYTES: usize = 16 * 1024;
+/// HTTP/2 clients (prior knowledge) multiplex requests on one connection, so
+/// the HTTP/1 request-phase machine does not apply to them.
+const HTTP2_PREFACE: &[u8] = b"PRI * HTTP/2.0";
 const PIN_ATTEMPTS: usize = 5;
 const PIN_WINDOW: Duration = Duration::from_secs(30);
 /// A spent PIN budget locks the form for this long, doubling on each new
@@ -164,16 +192,36 @@ pub fn interfaces() -> Result<Vec<SharingInterface>, String> {
 /// wildcard, loopback or unscoped link-local address. Advanced bindings remain
 /// available as explicit choices.
 pub fn default_binding() -> Result<SharingBinding, String> {
-    let available = crate::localswarm::reachable_addresses()?;
-    auto_lan_binding(&available)
+    let (available, switches) = crate::localswarm::local_candidates()?;
+    auto_lan_binding(&available, crate::localswarm::routed_local_address(), &switches, cfg!(windows))
 }
 
-fn auto_lan_binding(available: &[IpAddr]) -> Result<SharingBinding, String> {
-    available.iter().find_map(|address| {
-        let IpAddr::V4(address) = address else { return None; };
-        (address.is_private() && !address.is_loopback() && safe_interface((*address).into()))
-            .then(|| SharingBinding::Interface { address: address.to_string() })
-    }).ok_or_else(|| "Connect to a trusted local Wi-Fi or Ethernet network before sharing, or choose an advanced network binding".into())
+/// `available` holds only real LAN interfaces. Among them, the address the
+/// system is actually routing traffic from wins, so a second private adapter
+/// that merely sorts first is not handed to the other device as a dead link.
+/// `routed` grants nothing by itself: an address that is not a private LAN
+/// candidate (a VPN or carrier source address) is ignored.
+///
+/// `switches` are addresses on a host virtual switch. They are never a LAN by
+/// name, so one is used only when no LAN adapter has an address at all and it
+/// is the very address the system routes from: a Hyper-V external switch,
+/// which holds the machine's only LAN address. Without that, such a machine
+/// would be told to connect to a network it is already on.
+///
+/// `windows`: there the routed address is not preferred. A full-tunnel VPN
+/// adapter on Windows is neither flagged point-to-point nor recognisable by
+/// name ("Ethernet 3"), so it stays in `available`, and it owns the default
+/// route: preferring the routed address would pick it over the real LAN even
+/// when the LAN sorts first. Windows keeps the plain order instead.
+fn auto_lan_binding(available: &[IpAddr], routed: Option<IpAddr>, switches: &[IpAddr], windows: bool) -> Result<SharingBinding, String> {
+    let eligible = |address: &IpAddr| matches!(address, IpAddr::V4(ip) if ip.is_private() && !ip.is_loopback())
+        && safe_interface(*address);
+    let prefer_routed = !windows;
+    routed.filter(|address| prefer_routed && eligible(address) && available.contains(address))
+        .or_else(|| available.iter().copied().find(eligible))
+        .or_else(|| routed.filter(|address| eligible(address) && switches.contains(address)))
+        .map(|address| SharingBinding::Interface { address: address.to_string() })
+        .ok_or_else(|| "Connect to a trusted local Wi-Fi or Ethernet network before sharing, or choose an advanced network binding".into())
 }
 
 fn binding_addresses(
@@ -280,6 +328,7 @@ struct CancellationState {
     workers: Arc<ArchiveWorkers>,
     search_cancel: tokio_util::sync::CancellationToken,
     searches: Arc<Semaphore>,
+    connections: Arc<Semaphore>,
 }
 impl SharingCancellation {
     fn new() -> Self {
@@ -290,6 +339,7 @@ impl SharingCancellation {
             workers: Arc::new(ArchiveWorkers::default()),
             search_cancel: tokio_util::sync::CancellationToken::new(),
             searches: Arc::new(Semaphore::new(2)),
+            connections: Arc::new(Semaphore::new(SHARING_MAX_CONNECTIONS)),
         }))
     }
     fn is_cancelled(&self) -> bool {
@@ -313,11 +363,13 @@ impl SharingCancellation {
         }
         Ok(work())
     }
-    fn cancel(&self) {
+    fn begin_cancel(&self) {
         self.0.search_cancel.cancel();
         self.0.workers.close();
         self.0.stopped.store(true, Ordering::Release);
         self.0.signal.send_replace(true);
+    }
+    fn drain_native(&self) {
         // No native work can begin after revocation, including work whose
         // spawn_blocking task had not started. Finish any in-flight call before
         // sharing_stop/privacy/read-only can report that sharing is off.
@@ -327,6 +379,10 @@ impl SharingCancellation {
                 .write()
                 .unwrap_or_else(|error| error.into_inner()),
         );
+    }
+    fn cancel(&self) {
+        self.begin_cancel();
+        self.drain_native();
     }
 }
 
@@ -339,15 +395,16 @@ impl axum::serve::Listener for SharingListener {
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (socket, address) = axum::serve::Listener::accept(&mut self.listener).await;
-        (
-            SharingIo {
-                socket,
-                stopped: Box::pin(self.cancellation.clone().cancelled()),
-                cancelled: false,
-            },
-            address,
-        )
+        loop {
+            let (socket, address) = axum::serve::Listener::accept(&mut self.listener).await;
+            if let Ok(permit) = self.cancellation.0.connections.clone().try_acquire_owned() {
+                return (SharingIo::new(socket, &self.cancellation, permit, SHARING_TIMEOUTS), address);
+            }
+            // Do not let one listener queue an unbounded number of sockets
+            // or spin while the session's active connections are saturated.
+            drop(socket);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -355,24 +412,362 @@ impl axum::serve::Listener for SharingListener {
     }
 }
 
+/// The index just past an HTTP/1 request head terminator, tolerating a bare
+/// line feed so a hand-written client is not misclassified.
+fn request_head_end(head: &[u8]) -> Option<usize> {
+    head.windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|at| at + 4)
+        .or_else(|| {
+            head.windows(2)
+                .position(|window| window == b"\n\n")
+                .map(|at| at + 2)
+        })
+}
+
+/// What the request head declared about its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeclaredBody {
+    /// No body, or an explicit zero length.
+    None,
+    /// A declared number of body bytes.
+    Length(u64),
+    /// Chunked, repeated, malformed or beyond the head storage cap. Reads can
+    /// no longer be attributed to the next request, so the connection never
+    /// re-enters a request phase.
+    Unaccounted,
+}
+
+/// A request body framing decision. Hyper rejects repeated or malformed
+/// lengths itself; a handler that still reads such a body bounds it with its
+/// own body limit and timeout.
+fn declared_body(head: &[u8]) -> DeclaredBody {
+    let Ok(text) = std::str::from_utf8(head) else {
+        return DeclaredBody::Unaccounted;
+    };
+    let mut length = None;
+    for line in text.split('\n') {
+        let line = line.trim_end_matches('\r');
+        let Some((name, value)) = line.split_once(':') else { continue };
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value.to_ascii_lowercase().contains("chunked") {
+                return DeclaredBody::Unaccounted;
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            // A repeated length is ambiguous and Hyper rejects it.
+            if length.is_some() {
+                return DeclaredBody::Unaccounted;
+            }
+            let Ok(declared) = value.trim().parse::<u64>() else {
+                return DeclaredBody::Unaccounted;
+            };
+            length = Some(declared);
+        }
+    }
+    match length {
+        Some(0) | None => DeclaredBody::None,
+        Some(declared) => DeclaredBody::Length(declared),
+    }
+}
+
+/// Per-connection deadlines. A client must deliver its request head and any
+/// declared body within short absolute windows; only a response in progress
+/// uses the long idle deadline. Time a handler spends between the request and
+/// its first response byte is therefore not charged against the client.
+#[derive(Clone, Copy)]
+struct SharingTimeouts {
+    request: Duration,
+    body: Duration,
+    idle: Duration,
+}
+const SHARING_TIMEOUTS: SharingTimeouts = SharingTimeouts {
+    request: SHARING_REQUEST_TIMEOUT,
+    body: SHARING_BODY_TIMEOUT,
+    idle: SHARING_IDLE_TIMEOUT,
+};
+
+/// Result of feeding request-head bytes.
+enum HeadFeed {
+    /// The head terminator has not arrived yet.
+    Pending,
+    /// The client speaks HTTP/2 with prior knowledge.
+    Http2,
+    /// The head is complete; `arrived` bytes of the following section came in
+    /// the same read.
+    Complete { declared: DeclaredBody, arrived: u64 },
+}
+
+#[derive(Clone, Copy)]
+enum RequestState {
+    /// A request head is being read under the short absolute budget.
+    Head,
+    /// A declared body is still outstanding under the absolute body budget.
+    Body { remaining: u64 },
+    /// The current request is fully framed; further bytes are the next
+    /// request, which gets a fresh head budget.
+    Framed,
+    /// The current request's body framing cannot be accounted for (chunked,
+    /// malformed, oversized head), so reads may be a body drain and are never
+    /// treated as the next request. The response idle bound governs.
+    Unaccounted,
+}
+
 /// Wake and abort the connection even if its client is not polling the body
 /// (for example, a download blocked by TCP backpressure).
 struct SharingIo {
     socket: TcpStream,
+    _permit: OwnedSemaphorePermit,
+    timeouts: SharingTimeouts,
+    request: RequestState,
+    /// Head/body budget while a request is still incomplete.
+    request_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Response idle bound. Armed at the first response byte, reset on write
+    /// progress, and kept until the next request's head completes.
+    response_idle: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Request head bytes kept for framing, at most `SHARING_HEAD_BYTES`.
+    head: Vec<u8>,
+    /// Last bytes seen after the storage cap, for terminator detection only.
+    head_tail: Vec<u8>,
+    /// The head outgrew the storage cap, so its framing is unknown.
+    head_truncated: bool,
+    /// A response byte was already written for the current request.
+    responded: bool,
+    /// The current response has been flushed; bytes after a framed request may
+    /// now be treated as the next request.
+    response_done: bool,
+    /// Pipelined bytes held until the current response is flushed.
+    next_request: Vec<u8>,
+    /// This connection speaks HTTP/2 and keeps the plain idle bound.
+    http2: bool,
     stopped: Pin<Box<dyn Future<Output = ()> + Send>>,
     cancelled: bool,
 }
 impl SharingIo {
-    fn poll_stopped(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+    fn new(socket: TcpStream, cancellation: &SharingCancellation, permit: OwnedSemaphorePermit, timeouts: SharingTimeouts) -> Self {
+        Self {
+            socket,
+            _permit: permit,
+            timeouts,
+            request: RequestState::Head,
+            request_deadline: Some(Box::pin(tokio::time::sleep(timeouts.request))),
+            response_idle: None,
+            head: Vec::new(),
+            head_tail: Vec::new(),
+            head_truncated: false,
+            responded: false,
+            response_done: true,
+            next_request: Vec::new(),
+            http2: false,
+            stopped: Box::pin(cancellation.clone().cancelled()),
+            cancelled: false,
+        }
+    }
+
+    // The arm/reset helpers read the period inside the method: calling
+    // `self.arm_request(self.timeouts.request)` would borrow `self` both
+    // mutably (the `Pin<&mut Self>` deref) and immutably (the argument).
+    fn arm_request(&mut self) {
+        let request = self.timeouts.request;
+        self.request_deadline = Some(Box::pin(tokio::time::sleep(request)));
+    }
+
+    fn arm_body(&mut self) {
+        let body = self.timeouts.body;
+        self.request_deadline = Some(Box::pin(tokio::time::sleep(body)));
+    }
+
+    fn disarm_request(&mut self) {
+        self.request_deadline = None;
+    }
+
+    fn arm_response(&mut self) {
+        let idle = self.timeouts.idle;
+        self.response_idle = Some(Box::pin(tokio::time::sleep(idle)));
+    }
+
+    fn reset_response(&mut self) {
+        let idle = self.timeouts.idle;
+        match self.response_idle.as_mut() {
+            Some(deadline) => deadline.as_mut().reset(tokio::time::Instant::now() + idle),
+            None => self.arm_response(),
+        }
+    }
+
+    fn disarm_response(&mut self) {
+        self.response_idle = None;
+    }
+
+    /// Account for request bytes. A fully framed request may be followed by the
+    /// next request; an unaccounted body may not, because its bytes could be a
+    /// chunked body still being drained.
+    fn received(&mut self, bytes: &[u8]) {
+        if self.http2 {
+            self.reset_response();
+            return;
+        }
+        match self.request {
+            RequestState::Head => match self.feed_head(bytes) {
+                HeadFeed::Pending => {}
+                HeadFeed::Http2 => {
+                    self.http2 = true;
+                    self.head.clear();
+                    self.head_tail.clear();
+                    self.request = RequestState::Unaccounted;
+                    self.disarm_request();
+                    // An idle multiplexed connection is still bounded.
+                    self.arm_response();
+                }
+                HeadFeed::Complete { declared, arrived } => self.head_complete(declared, arrived),
+            },
+            RequestState::Body { remaining } => {
+                let remaining = remaining.saturating_sub(bytes.len() as u64);
+                if remaining > 0 {
+                    self.request = RequestState::Body { remaining };
+                } else {
+                    // The declared body is complete; the handler owns the
+                    // connection until it writes, with no connection budget.
+                    self.request = RequestState::Framed;
+                    self.disarm_request();
+                }
+            }
+            RequestState::Framed => {
+                // Do not let a pipelined request start a fresh head budget
+                // while the previous response is still streaming.
+                if !self.response_done {
+                    if self.next_request.len().saturating_add(bytes.len())
+                        > SHARING_HEAD_BYTES.saturating_mul(4)
+                    {
+                        self.next_request.clear();
+                        self.request = RequestState::Unaccounted;
+                        self.disarm_request();
+                    } else {
+                        self.next_request.extend_from_slice(bytes);
+                    }
+                    return;
+                }
+                // The next request may only start after the previous response
+                // completed. Keep that response's idle bound armed until this
+                // head completes, then hand the connection to the new handler.
+                self.request = RequestState::Head;
+                self.head.clear();
+                self.head_tail.clear();
+                self.head_truncated = false;
+                self.arm_request();
+                self.received(bytes);
+            }
+            RequestState::Unaccounted => {
+                // Never re-enter a request phase here: these bytes may be an
+                // unread chunked body. The response idle bound governs.
+            }
+        }
+    }
+
+    /// Feed request-head bytes, keeping at most `SHARING_HEAD_BYTES` for
+    /// framing while still finding the terminator of a larger head.
+    fn feed_head(&mut self, bytes: &[u8]) -> HeadFeed {
+        if !self.head_truncated {
+            let room = SHARING_HEAD_BYTES.saturating_sub(self.head.len());
+            let stored = bytes.len().min(room);
+            self.head.extend_from_slice(&bytes[..stored]);
+            if self.head.starts_with(HTTP2_PREFACE) {
+                return HeadFeed::Http2;
+            }
+            if let Some(end) = request_head_end(&self.head) {
+                let declared = declared_body(&self.head[..end]);
+                // Body bytes may arrive in the same read as the head; the
+                // declared length must not outlive them.
+                let arrived = (self.head.len() - end + (bytes.len() - stored)) as u64;
+                return HeadFeed::Complete { declared, arrived };
+            }
+            if stored < bytes.len() {
+                // The head continues past the storage cap. Seed the tail from
+                // the stored bytes so a terminator spanning the boundary is
+                // still seen, then keep scanning without keeping the bytes.
+                self.head_truncated = true;
+                self.head_tail.clear();
+                let tail = &self.head[self.head.len().saturating_sub(3)..];
+                self.head_tail.extend_from_slice(tail);
+                return self.feed_truncated(&bytes[stored..]);
+            }
+            return HeadFeed::Pending;
+        }
+        self.feed_truncated(bytes)
+    }
+
+    fn feed_truncated(&mut self, bytes: &[u8]) -> HeadFeed {
+        let mut window = Vec::with_capacity(self.head_tail.len() + bytes.len());
+        window.extend_from_slice(&self.head_tail);
+        window.extend_from_slice(bytes);
+        if let Some(end) = request_head_end(&window) {
+            let arrived = (window.len() - end) as u64;
+            return HeadFeed::Complete {
+                declared: DeclaredBody::Unaccounted,
+                arrived,
+            };
+        }
+        self.head_tail.clear();
+        self.head_tail.extend_from_slice(&window[window.len().saturating_sub(3)..]);
+        HeadFeed::Pending
+    }
+
+    /// A request head completed. HTTP/1.1 serializes responses, so a new head
+    /// means the previous response is complete: its idle bound ends here.
+    fn head_complete(&mut self, declared: DeclaredBody, arrived: u64) {
+        self.responded = false;
+        let response_done = self.response_done;
+        self.response_done = false;
+        if response_done {
+            self.disarm_response();
+        }
+        match declared {
+            DeclaredBody::Length(remaining) if remaining > arrived => {
+                self.request = RequestState::Body {
+                    remaining: remaining - arrived,
+                };
+                self.arm_body();
+            }
+            DeclaredBody::Length(_) | DeclaredBody::None => {
+                self.request = RequestState::Framed;
+                self.disarm_request();
+            }
+            DeclaredBody::Unaccounted => {
+                self.request = RequestState::Unaccounted;
+                self.disarm_request();
+            }
+        }
+    }
+
+    fn poll_available(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
         if self.cancelled || self.stopped.as_mut().poll(cx).is_ready() {
             self.cancelled = true;
-            Err(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::ConnectionAborted,
                 "Sharing stopped",
-            ))
-        } else {
-            Ok(())
+            ));
         }
+        if let Some(deadline) = self.request_deadline.as_mut() {
+            if deadline.as_mut().poll(cx).is_ready() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    match self.request {
+                        RequestState::Head => "Sharing request head timed out",
+                        RequestState::Body { .. } => "Sharing request body timed out",
+                        RequestState::Framed | RequestState::Unaccounted => {
+                            "Sharing request timed out"
+                        }
+                    },
+                ));
+            }
+        }
+        if let Some(idle) = self.response_idle.as_mut() {
+            if idle.as_mut().poll(cx).is_ready() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Sharing connection is idle",
+                ));
+            }
+        }
+        Ok(())
     }
 }
 impl AsyncRead for SharingIo {
@@ -381,10 +776,15 @@ impl AsyncRead for SharingIo {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if let Err(error) = self.poll_stopped(cx) {
+        if let Err(error) = self.poll_available(cx) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.socket).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.socket).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.received(&buf.filled()[before..]);
+        }
+        result
     }
 }
 impl AsyncWrite for SharingIo {
@@ -393,16 +793,35 @@ impl AsyncWrite for SharingIo {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if let Err(error) = self.poll_stopped(cx) {
+        if let Err(error) = self.poll_available(cx) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.socket).poll_write(cx, buf)
+        // The first response byte starts the long idle bound; nothing before
+        // it may charge the handler's own time against the client.
+        if !self.responded {
+            self.responded = true;
+            self.response_done = false;
+            self.arm_response();
+        }
+        let result = Pin::new(&mut self.socket).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Ok(written)) if written > 0) {
+            self.reset_response();
+        }
+        result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if let Err(error) = self.poll_stopped(cx) {
+        if let Err(error) = self.poll_available(cx) {
             return Poll::Ready(Err(error));
         }
-        Pin::new(&mut self.socket).poll_flush(cx)
+        let result = Pin::new(&mut self.socket).poll_flush(cx);
+        if matches!(result, Poll::Ready(Ok(()))) && !self.response_done {
+            self.response_done = true;
+            if !self.next_request.is_empty() {
+                let pending = std::mem::take(&mut self.next_request);
+                self.received(&pending);
+            }
+        }
+        result
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_shutdown(cx)
@@ -432,6 +851,13 @@ pub struct SharingServer {
     // Library mode allocates one listener per book lazily, when the index or a
     // reader first asks for it. Selected mode keeps every listener for its life.
     library: Option<LibraryHosts>,
+    // The same host set every listener of this session checks `Host` against.
+    // Status reads it so the links shown are the ones the server answers on.
+    hosts: SessionHosts,
+    // When an interface binding's address was last looked for on this device,
+    // and how many consecutive looks did not find it. A status poll does not
+    // enumerate interfaces every time, and one miss is not yet a loss.
+    address_lost: Mutex<(Option<Instant>, u8)>,
 }
 impl Drop for SharingServer {
     fn drop(&mut self) {
@@ -477,10 +903,13 @@ impl BookArchive {
 struct SharedBook {
     archive: BookArchive,
     token: String,
-    authorities: Arc<Vec<(IpAddr, String)>>,
+    authorities: AcceptedAuthorities,
     port: u16,
     store: Arc<Store>,
     cancellation: SharingCancellation,
+    /// Tracks active reading traffic on library-mode per-book listeners so LRU
+    /// eviction retires idle listeners instead of actively read books.
+    activity: Option<(Arc<std::sync::atomic::AtomicU64>, Arc<std::sync::atomic::AtomicU64>)>,
 }
 #[derive(Clone)]
 struct IndexBook {
@@ -493,7 +922,7 @@ struct IndexBook {
 #[derive(Clone)]
 struct Index {
     token: String,
-    authorities: Arc<Vec<(IpAddr, String)>>,
+    authorities: AcceptedAuthorities,
     entries: Arc<Vec<IndexBook>>,
     store: Arc<Store>,
     cancellation: SharingCancellation,
@@ -540,13 +969,30 @@ struct LibraryBook {
 /// Bounded, re-validated handles for library archives. Every request first
 /// checks the live library record and the file stamp, so a removed or replaced
 /// archive is refused even while a handle from an earlier request is cached.
-#[derive(Default)]
 struct LibraryArchives {
     cached: Mutex<VecDeque<CachedLibraryArchive>>,
+    capacity: usize,
     #[cfg(test)]
     opens: std::sync::atomic::AtomicUsize,
 }
+impl Default for LibraryArchives {
+    fn default() -> Self {
+        Self {
+            cached: Mutex::new(VecDeque::new()),
+            capacity: LIBRARY_ARCHIVE_CACHE,
+            #[cfg(test)]
+            opens: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
 impl LibraryArchives {
+    #[cfg(test)]
+    fn with_capacity(capacity: usize) -> Self {
+        Self {
+            capacity,
+            ..Self::default()
+        }
+    }
     fn record_open(&self) {
         #[cfg(test)]
         self.opens
@@ -683,13 +1129,18 @@ fn library_archive(book: &LibraryBook) -> Result<Arc<Archive>, ResolveError> {
         .ok_or_else(|| {
             ResolveError::gone("This archive is no longer in the library")
         })?;
-    library_archive_checked(book, &current)
+    library_archive_checked(book, &current, LibraryArchiveAccess::Direct)
+}
+
+enum LibraryArchiveAccess {
+    Direct,
+    Search,
 }
 
 /// Resolve a cached or fresh handle from a live library record the caller has
 /// already read, so listing the library does not scan the store again per
 /// archive.
-fn library_archive_checked(book: &LibraryBook, current: &Book) -> Result<Arc<Archive>, ResolveError> {
+fn library_archive_checked(book: &LibraryBook, current: &Book, access: LibraryArchiveAccess) -> Result<Arc<Archive>, ResolveError> {
     if !current.available {
         return Err(ResolveError::gone(
             "This archive is no longer available in the library",
@@ -707,18 +1158,19 @@ fn library_archive_checked(book: &LibraryBook, current: &Book) -> Result<Arc<Arc
             .cached
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        if let Some(index) = cached.iter().position(|item| {
-            item.id == book.id
-                && item.installation_id == book.installation_id
+        if let Some(index) = cached.iter().position(|item| item.id == book.id) {
+            let item = cached.remove(index).expect("cached library archive");
+            if item.installation_id == book.installation_id
                 && item.path == book.path
                 && stamp.as_ref().is_none_or(|(size, modified)| {
                     item.size == *size && item.modified == *modified
                 })
-        }) {
-            let item = cached.remove(index).expect("cached library archive");
-            let archive = item.archive.clone();
-            cached.push_back(item);
-            return Ok(archive);
+            {
+                let archive = item.archive.clone();
+                cached.push_back(item);
+                return Ok(archive);
+            }
+            // A stale handle must not indefinitely occupy a warmed search slot.
         }
     }
     book.archives.record_open();
@@ -744,7 +1196,15 @@ fn library_archive_checked(book: &LibraryBook, current: &Book) -> Result<Arc<Arc
         .cached
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if cached.len() >= LIBRARY_ARCHIVE_CACHE {
+    // Two concurrent searches can open the same miss before either inserts.
+    // Keep one cache slot per archive without accepting another request's stamp.
+    cached.retain(|item| item.id != book.id);
+    if cached.len() >= book.archives.capacity {
+        if matches!(access, LibraryArchiveAccess::Search) {
+            // An all-library query may walk every archive in a fixed order.
+            // Its misses must not evict the handles the next query can reuse.
+            return Ok(archive);
+        }
         cached.pop_front();
     }
     cached.push_back(CachedLibraryArchive {
@@ -772,6 +1232,7 @@ fn library_archive_record(
             archives: state.archives.clone(),
         },
         book,
+        LibraryArchiveAccess::Search,
     )
 }
 
@@ -782,17 +1243,19 @@ struct LibraryHosts {
     token: String,
     bind: IpAddr,
     binding: SharingBinding,
-    hosts: Arc<Vec<IpAddr>>,
+    hosts: SessionHosts,
     store: Arc<Store>,
     cancellation: SharingCancellation,
     archives: Arc<LibraryArchives>,
     entries: Arc<Mutex<HashMap<String, LibraryHost>>>,
+    seq: Arc<std::sync::atomic::AtomicU64>,
     retired: RetiredLibraryHosts,
 }
 struct LibraryHost {
     port: u16,
     installation_id: String,
     path: String,
+    used_seq: Arc<std::sync::atomic::AtomicU64>,
     handle: JoinHandle<Result<(), String>>,
 }
 impl LibraryHosts {
@@ -801,9 +1264,21 @@ impl LibraryHosts {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
     }
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+    }
+    fn push_retired(&self, handle: JoinHandle<Result<(), String>>) {
+        let mut retired = self
+            .retired
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        retired.retain(|existing| !existing.is_finished());
+        retired.push(handle);
+    }
     /// Retire hosts whose book disappeared, then bind a listener only for the
     /// books a reader actually asked to open. Index and feed requests stay
-    /// allocation-free even for a large library.
+    /// allocation-free even for a large library, and idle listeners are evicted
+    /// LRU above `MAX_LIBRARY_HOSTS`.
     fn ensure(
         &self,
         available: &[Book],
@@ -817,6 +1292,10 @@ impl LibraryHosts {
             .iter()
             .map(|book| book.metadata.id.as_str())
             .collect();
+        let requested_ids: HashSet<_> = requested
+            .iter()
+            .map(|book| book.metadata.id.as_str())
+            .collect();
         let stale: Vec<_> = entries
             .keys()
             .filter(|id| !current.contains(id.as_str()))
@@ -825,24 +1304,38 @@ impl LibraryHosts {
         for id in stale {
             if let Some(host) = entries.remove(&id) {
                 host.handle.abort();
-                self.retired.lock().unwrap_or_else(|error| error.into_inner()).push(host.handle);
+                self.push_retired(host.handle);
             }
         }
         let mut ports = HashMap::new();
         for book in requested {
             let id = book.metadata.id.clone();
-            if let Some(host) = entries.get(&id) {
+            if let Some(host) = entries.get_mut(&id) {
                 if host.installation_id == book.installation_id && host.path == book.path {
+                    host.used_seq.store(self.next_seq(), std::sync::atomic::Ordering::Relaxed);
                     ports.insert(id, host.port);
                     continue;
                 }
                 if let Some(host) = entries.remove(&id) {
                     host.handle.abort();
-                    self.retired.lock().unwrap_or_else(|error| error.into_inner()).push(host.handle);
+                    self.push_retired(host.handle);
+                }
+            }
+            while entries.len() >= MAX_LIBRARY_HOSTS {
+                let evict = entries
+                    .iter()
+                    .filter(|(candidate, _)| !requested_ids.contains(candidate.as_str()))
+                    .min_by_key(|(_, host)| host.used_seq.load(std::sync::atomic::Ordering::Relaxed))
+                    .map(|(candidate, _)| candidate.clone());
+                let Some(evict) = evict else { break };
+                if let Some(host) = entries.remove(&evict) {
+                    host.handle.abort();
+                    self.push_retired(host.handle);
                 }
             }
             let listener = bind_listener(self.bind, 0, &self.binding)?;
             let port = listener.local_addr().map_err(|error| error.to_string())?.port();
+            let used_seq = Arc::new(std::sync::atomic::AtomicU64::new(self.next_seq()));
             let state = SharedBook {
                 archive: BookArchive::Library(Arc::new(LibraryBook {
                     id: id.clone(),
@@ -852,10 +1345,11 @@ impl LibraryHosts {
                     archives: self.archives.clone(),
                 })),
                 token: self.token.clone(),
-                authorities: authorities(&self.hosts, port),
+                authorities: self.hosts.for_port(port),
                 port,
                 store: self.store.clone(),
                 cancellation: self.cancellation.clone(),
+                activity: Some((self.seq.clone(), used_seq.clone())),
             };
             let router = Router::new().fallback(any(shared_request)).with_state(state);
             let listener = SharingListener {
@@ -875,6 +1369,7 @@ impl LibraryHosts {
                     port,
                     installation_id: book.installation_id.clone(),
                     path: book.path.clone(),
+                    used_seq,
                     handle,
                 },
             );
@@ -917,7 +1412,7 @@ impl LibraryHosts {
 #[derive(Clone)]
 struct LibraryIndex {
     token: String,
-    authorities: Arc<Vec<(IpAddr, String)>>,
+    authorities: AcceptedAuthorities,
     port: u16,
     store: Arc<Store>,
     hosts: LibraryHosts,
@@ -1018,7 +1513,17 @@ impl SharingServer {
     /// visible until this returns, so a concurrent library removal cannot
     /// unlink an archive that is still being streamed.
     pub(crate) async fn shutdown(&mut self) -> Result<(), String> {
-        self.cancellation.cancel();
+        // Close admission and fire graceful-shutdown signals synchronously so
+        // no new request can enter while waiting for the blocking pool, then
+        // drain in-flight native archive searches off the Tokio async thread.
+        self.cancellation.begin_cancel();
+        let cancellation = self.cancellation.clone();
+        if tokio::task::spawn_blocking(move || cancellation.drain_native())
+            .await
+            .is_err()
+        {
+            self.cancellation.drain_native();
+        }
         let mut errors = Vec::new();
         if let Some(library) = &self.library {
             if let Err(error) = library.shutdown().await {
@@ -1118,6 +1623,7 @@ impl SharingServer {
         let mut prepared = Vec::new();
         let mut archives = Vec::new();
         let cancellation = SharingCancellation::new();
+        let session_hosts = SessionHosts::new(&hosts, &binding);
         // Prepare every archive and socket before spawning anything. Any error
         // drops all sockets, rather than leaving a partially started collection.
         for book in books {
@@ -1153,10 +1659,11 @@ impl SharingServer {
                 SharedBook {
                     archive: BookArchive::Selected { archive: Arc::downgrade(&archive), owner, store: service.store.clone(), stamp },
                     token: token.clone(),
-                    authorities: authorities(&hosts, book_port),
+                    authorities: session_hosts.for_port(book_port),
                     port: book_port,
                     store: service.store.clone(),
                     cancellation: cancellation.clone(),
+                    activity: None,
                 },
             ));
             archives.push(archive);
@@ -1183,16 +1690,18 @@ impl SharingServer {
             token: token.clone(),
             bind,
             binding: binding.clone(),
-            hosts: Arc::new(hosts.clone()),
+            hosts: session_hosts.clone(),
             store: service.store.clone(),
             cancellation: cancellation.clone(),
             archives: Arc::new(LibraryArchives::default()),
             entries: Arc::new(Mutex::new(HashMap::new())),
+            seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             retired: Arc::new(Mutex::new(Vec::new())),
         };
+        let index_authorities = session_hosts.for_port(port);
         let library_index = LibraryIndex {
             token: token.clone(),
-            authorities: authorities(&hosts, port),
+            authorities: index_authorities.clone(),
             port,
             store: service.store.clone(),
             hosts: library.clone(),
@@ -1203,7 +1712,7 @@ impl SharingServer {
         };
         let index = Index {
             token: token.clone(),
-            authorities: authorities(&hosts, port),
+            authorities: index_authorities,
             entries: Arc::new(entries),
             store: service.store.clone(),
             cancellation: cancellation.clone(),
@@ -1243,6 +1752,8 @@ impl SharingServer {
             servers,
             archives,
             library: Some(library),
+            hosts: session_hosts,
+            address_lost: Mutex::new((None, 0)),
         })
     }
 
@@ -1270,20 +1781,22 @@ impl SharingServer {
         let port = index_address.port();
         let token = Uuid::new_v4().simple().to_string();
         let cancellation = SharingCancellation::new();
+        let session_hosts = SessionHosts::new(&hosts, &binding);
         let library = LibraryHosts {
             token: token.clone(),
             bind,
             binding: binding.clone(),
-            hosts: Arc::new(hosts.clone()),
+            hosts: session_hosts.clone(),
             store: service.store.clone(),
             cancellation: cancellation.clone(),
             archives: Arc::new(LibraryArchives::default()),
             entries: Arc::new(Mutex::new(HashMap::new())),
+            seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             retired: Arc::new(Mutex::new(Vec::new())),
         };
         let index = LibraryIndex {
             token: token.clone(),
-            authorities: authorities(&hosts, port),
+            authorities: session_hosts.for_port(port),
             port,
             store: service.store.clone(),
             hosts: library.clone(),
@@ -1337,11 +1850,13 @@ impl SharingServer {
             servers: vec![handle],
             archives: Vec::new(),
             library: Some(library),
+            hosts: session_hosts,
+            address_lost: Mutex::new((None, 0)),
         })
     }
 
     pub fn status(&self) -> Value {
-        json!({
+        let mut status = json!({
             "running": true,
             "scope": self.scope,
             "sessionId": self.session_id,
@@ -1357,8 +1872,75 @@ impl SharingServer {
             "catalogUrl": self.catalog_url,
             "catalogUrls": self.catalog_urls,
             "libraryCount": self.library_count,
-        })
+        });
+        // The listener outlives the network it started on: a laptop changes
+        // Wi-Fi or its lease while this still says "running". Report what is
+        // true now. This describes the server only; which `Host` values it
+        // answers is decided by `SessionHosts`, and is not changed here.
+        match &self.binding {
+            SharingBinding::Interface { address } => {
+                status["addressLost"] = json!(self.interface_address_lost(address));
+            }
+            SharingBinding::Ipv4All {} | SharingBinding::Ipv6All {} | SharingBinding::DualStackAll {} => {
+                // A wildcard listener already answers on the refreshed set.
+                let hosts = self.hosts.current();
+                // Still running, but with no address of the family it listens
+                // on (no network at all, or an IPv6-only share on an IPv4
+                // network): only this device can open the links. Say so
+                // instead of presenting loopback links as a usable share.
+                status["localOnly"] = json!(loopback_only(&hosts));
+                if !hosts.is_empty() {
+                    let links = |port: u16, path: &str| -> Vec<String> {
+                        hosts.iter().map(|host| access_url(*host, port, path)).collect()
+                    };
+                    let urls = links(self.port, &format!("/nearby/{}", self.session_id));
+                    status["url"] = json!(urls[0]);
+                    status["urls"] = json!(urls);
+                    if self.catalog_url.is_some() {
+                        let catalogs = links(self.port, &format!("/{}/catalog/v2/root.xml", self.token));
+                        status["catalogUrl"] = json!(catalogs[0]);
+                        status["catalogUrls"] = json!(catalogs);
+                    }
+                    if let Some(books) = status["books"].as_array_mut() {
+                        for book in books {
+                            let port = book["port"].as_u64().and_then(|port| u16::try_from(port).ok());
+                            if let Some(port) = port {
+                                book["urls"] = json!(links(port, &format!("/.kiwix-access/{}", self.token)));
+                            }
+                        }
+                    }
+                }
+            }
+            SharingBinding::Loopback {} | SharingBinding::Hotspot {} => {}
+        }
+        status
     }
+
+    /// An interface binding names one literal address. When that address is
+    /// no longer on any local interface the listener cannot be reached, and
+    /// only stopping and starting again can bind the new one. The address
+    /// briefly disappears while a lease is renewed after sleep, so it counts
+    /// as lost only when two looks in a row, a refresh interval apart, miss it.
+    fn interface_address_lost(&self, address: &str) -> bool {
+        let mut seen = self.address_lost.lock().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        if !seen.0.is_some_and(|at| now.saturating_duration_since(at) < AUTHORITY_REFRESH_TTL) {
+            seen.0 = Some(now);
+            // An enumeration failure proves nothing; keep the last answer.
+            if let Ok(current) = interfaces() {
+                seen.1 = if address_absent(address, &current) { seen.1.saturating_add(1) } else { 0 };
+            }
+        }
+        seen.1 >= ADDRESS_LOST_AFTER
+    }
+}
+const ADDRESS_LOST_AFTER: u8 = 2;
+fn loopback_only(hosts: &[IpAddr]) -> bool {
+    hosts.iter().all(IpAddr::is_loopback)
+}
+fn address_absent(address: &str, current: &[SharingInterface]) -> bool {
+    let bound = address.parse::<IpAddr>().ok();
+    !current.iter().any(|interface| interface.address.parse::<IpAddr>().ok() == bound)
 }
 fn escape(s: &str) -> String {
     s.replace('&', "&amp;")
@@ -1417,6 +1999,104 @@ fn accepted_host(
         }
     }
     Some(host)
+}
+const AUTHORITY_REFRESH_TTL: Duration = Duration::from_secs(2);
+type HostList = Arc<Vec<IpAddr>>;
+type LiveHosts = Arc<std::sync::RwLock<(Option<Instant>, HostList)>>;
+
+/// Shared allowed-IP set for one sharing session. Explicit, loopback, and
+/// hotspot bindings stay pinned to their startup addresses; wildcard bindings
+/// share one TTL-refreshed live IP list across the index listener and every
+/// per-book listener so post-DHCP `/open/{id}` redirects succeed immediately
+/// on newly bound book ports without per-listener `get_if_addrs()` storms.
+#[derive(Clone)]
+struct SessionHosts {
+    binding: SharingBinding,
+    static_hosts: HostList,
+    live: Option<LiveHosts>,
+}
+
+impl SessionHosts {
+    fn new(hosts: &[IpAddr], binding: &SharingBinding) -> Self {
+        let host_list = Arc::new(hosts.to_vec());
+        let wildcard = matches!(
+            binding,
+            SharingBinding::Ipv4All {}
+                | SharingBinding::Ipv6All {}
+                | SharingBinding::DualStackAll {}
+        );
+        Self {
+            binding: binding.clone(),
+            static_hosts: host_list.clone(),
+            live: wildcard
+                .then(|| Arc::new(std::sync::RwLock::new((Some(Instant::now()), host_list)))),
+        }
+    }
+
+    #[cfg(test)]
+    fn new_expired(hosts: &[IpAddr], binding: &SharingBinding) -> Self {
+        let this = Self::new(hosts, binding);
+        if let Some(live) = &this.live {
+            if let Ok(mut guard) = live.write() {
+                guard.0 = None;
+            }
+        }
+        this
+    }
+
+    fn current(&self) -> HostList {
+        let Some(live) = &self.live else {
+            return self.static_hosts.clone();
+        };
+        let now = Instant::now();
+        {
+            let guard = live.read().unwrap_or_else(|error| error.into_inner());
+            if guard
+                .0
+                .is_some_and(|at| now.saturating_duration_since(at) < AUTHORITY_REFRESH_TTL)
+            {
+                return guard.1.clone();
+            }
+        }
+        let mut guard = live.write().unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        if !guard
+            .0
+            .is_some_and(|at| now.saturating_duration_since(at) < AUTHORITY_REFRESH_TTL)
+        {
+            guard.0 = Some(now);
+            if let Ok((_, hosts)) = binding_addresses(None, &self.binding) {
+                guard.1 = Arc::new(hosts);
+            }
+        }
+        guard.1.clone()
+    }
+
+    fn for_port(&self, port: u16) -> AcceptedAuthorities {
+        AcceptedAuthorities {
+            hosts: self.clone(),
+            port,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct AcceptedAuthorities {
+    hosts: SessionHosts,
+    port: u16,
+}
+
+impl AcceptedAuthorities {
+    #[cfg(test)]
+    fn new(hosts: &[IpAddr], binding: &SharingBinding, port: u16) -> Self {
+        SessionHosts::new(hosts, binding).for_port(port)
+    }
+
+    fn check(&self, headers: &HeaderMap, uri: &Uri) -> Option<IpAddr> {
+        let hosts = self.hosts.current();
+        let accepted = authorities(&hosts, self.port);
+        accepted_host(headers, uri, &accepted)
+    }
 }
 fn service_worker_request(headers: &HeaderMap) -> bool {
     headers.contains_key("service-worker")
@@ -1532,33 +2212,48 @@ fn inventory(state: &LibraryIndex) -> Result<Vec<Value>, String> {
     })).collect())
 }
 
-fn bootstrap_page(state: &LibraryIndex, headers: &HeaderMap) -> Response {
+fn bootstrap_page(state: &LibraryIndex, headers: &HeaderMap, status: StatusCode, pin_error: Option<&str>) -> Response {
     let locale = match request_locale(&state.store, headers) {
         Ok(locale) => locale,
         Err(error) => return (StatusCode::INTERNAL_SERVER_ERROR, error).into_response(),
     };
     let t = |text: &str| escape(&locale.text(text, &[]));
     let action = if state.session.locked() {
-        format!("<form method=\"post\" action=\"/nearby/{}\"><label for=\"pin\">{}</label><input id=\"pin\" name=\"pin\" type=\"password\" inputmode=\"numeric\" pattern=\"[0-9]{{{PIN_MIN_DIGITS},{PIN_MAX_DIGITS}}}\" minlength=\"{PIN_MIN_DIGITS}\" maxlength=\"{PIN_MAX_DIGITS}\" autocomplete=\"off\" required><button type=\"submit\">{}</button></form>",
+        let (error, invalid) = match pin_error {
+            Some(message) => (format!("<p id=\"pin-error\" role=\"alert\">{}</p>", t(message)), " aria-invalid=\"true\" aria-describedby=\"pin-error\""),
+            None => (String::new(), ""),
+        };
+        format!("{error}<form method=\"post\" action=\"/nearby/{}\"><label for=\"pin\">{}</label><input id=\"pin\" name=\"pin\" type=\"password\" inputmode=\"numeric\" pattern=\"[0-9]{{{PIN_MIN_DIGITS},{PIN_MAX_DIGITS}}}\" minlength=\"{PIN_MIN_DIGITS}\" maxlength=\"{PIN_MAX_DIGITS}\" autocomplete=\"off\"{invalid} required><button type=\"submit\">{}</button></form>",
             state.session.id, t("Sharing PIN"), t("Open shared library"))
     } else {
         format!("<a href=\"/{}/\" rel=\"noreferrer\">{}</a>", state.token, t("Open shared library"))
     };
-    page(format!("<!doctype html><html lang=\"{}\" dir=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{max-width:38rem;margin:10vh auto;padding:2rem;background:#f6f2e8;color:#183b35;font:19px/1.6 Georgia,serif}}h1{{border-top:8px solid;padding-top:1rem}}label{{display:block}}input,button,a{{font:inherit;padding:.5rem}}a{{color:inherit}}</style></head><body><h1>{}</h1><p>{}</p>{}</body></html>",
+    let mut response = page(format!("<!doctype html><html lang=\"{}\" dir=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{max-width:38rem;margin:10vh auto;padding:2rem;background:#f6f2e8;color:#183b35;font:19px/1.6 Georgia,serif}}h1{{border-top:8px solid;padding-top:1rem}}label{{display:block}}input,button,a{{font:inherit;padding:.5rem}}a{{color:inherit}}</style></head><body><h1>{}</h1><p>{}</p>{}</body></html>",
         escape(locale.lang()), escape(locale.dir()), t(state.session.name()), t(state.session.name()),
-        t("Read-only sharing over an unencrypted local connection. Use only a trusted network."), action))
+        t("Read-only sharing over an unencrypted local connection. Use only a trusted network."), action));
+    *response.status_mut() = status;
+    response
 }
 
 async fn bootstrap_request(state: &LibraryIndex, method: Method, uri: &Uri, headers: &HeaderMap, body: Body) -> Response {
     if uri.query().is_some() { return (StatusCode::BAD_REQUEST, "Unexpected bootstrap query").into_response(); }
-    if method == Method::GET { return bootstrap_page(state, headers); }
+    if method == Method::GET { return bootstrap_page(state, headers, StatusCode::OK, None); }
     if method != Method::POST { return deny(); }
     if headers.get_all("sec-fetch-site").iter().any(|value| value.as_bytes().eq_ignore_ascii_case(b"cross-site")) {
         return deny();
     }
+    let content_type = headers.get("content-type").and_then(|value| value.to_str().ok())
+        .unwrap_or("application/json").split(';').next().unwrap_or("").trim();
+    let browser_form = content_type == "application/x-www-form-urlencoded";
     if state.session.locked() && !state.session.attempt() {
         let retry = state.session.retry_after().to_string();
-        return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", retry)], "Too many PIN attempts; try again shortly").into_response();
+        const LOCKED_OUT: &str = "Too many PIN attempts; try again shortly";
+        if browser_form {
+            let mut response = bootstrap_page(state, headers, StatusCode::TOO_MANY_REQUESTS, Some(LOCKED_OUT));
+            response.headers_mut().insert("Retry-After", retry.parse().expect("number of seconds"));
+            return response;
+        }
+        return (StatusCode::TOO_MANY_REQUESTS, [("Retry-After", retry)], LOCKED_OUT).into_response();
     }
     if headers.get_all("content-length").iter().any(|value| {
         value.to_str().ok().and_then(|value| value.parse::<usize>().ok()).is_none_or(|length| length > BOOTSTRAP_BODY_BYTES)
@@ -1570,9 +2265,6 @@ async fn bootstrap_request(state: &LibraryIndex, method: Method, uri: &Uri, head
         Ok(Err(_)) => return (StatusCode::PAYLOAD_TOO_LARGE, "Bootstrap body is too large").into_response(),
         Err(_) => return (StatusCode::REQUEST_TIMEOUT, "Bootstrap body timed out").into_response(),
     };
-    let content_type = headers.get("content-type").and_then(|value| value.to_str().ok())
-        .unwrap_or("application/json").split(';').next().unwrap_or("").trim();
-    let browser_form = content_type == "application/x-www-form-urlencoded";
     let credentials: BootstrapCredentials = if browser_form {
         let mut pin = None;
         for (key, value) in url::form_urlencoded::parse(&bytes) {
@@ -1588,7 +2280,12 @@ async fn bootstrap_request(state: &LibraryIndex, method: Method, uri: &Uri, head
     } else {
         return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "Use JSON or a PIN form").into_response();
     };
-    if !state.session.authenticates(credentials.pin.as_deref()) { return deny(); }
+    if !state.session.authenticates(credentials.pin.as_deref()) {
+        if browser_form {
+            return bootstrap_page(state, headers, StatusCode::FORBIDDEN, Some("The PIN was not accepted. Try again."));
+        }
+        return deny();
+    }
     // A correct PIN restores the initial budget instead of carrying a lockout
     // escalation into the rest of the session.
     state.session.succeeded();
@@ -1617,7 +2314,7 @@ async fn index_request(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let Some(host) = accepted_host(&headers, &uri, &state.authorities) else {
+    let Some(host) = state.authorities.check(&headers, &uri) else {
         return deny();
     };
     if state.cancellation.is_cancelled() || service_worker_request(&headers) { return deny(); }
@@ -1905,7 +2602,7 @@ async fn library_request(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let Some(host) = accepted_host(&headers, &uri, &state.authorities) else {
+    let Some(host) = state.authorities.check(&headers, &uri) else {
         return deny();
     };
     if state.cancellation.is_cancelled()
@@ -2714,7 +3411,7 @@ async fn shared_request(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    if accepted_host(&headers, &uri, &state.authorities).is_none()
+    if state.authorities.check(&headers, &uri).is_none()
         || state.cancellation.is_cancelled()
         || service_worker_request(&headers)
         || !matches!(method, Method::GET | Method::HEAD)
@@ -2747,6 +3444,10 @@ async fn shared_request(
         .any(|c| c.split(';').any(|c| c.trim() == cookie))
     {
         return deny();
+    }
+    if let Some((seq, last_used)) = &state.activity {
+        let next = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        last_used.store(next, std::sync::atomic::Ordering::Relaxed);
     }
     let path = match percent_encoding::percent_decode_str(uri.path().trim_start_matches('/'))
         .decode_utf8()

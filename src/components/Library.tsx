@@ -64,11 +64,13 @@ import KokoroDownloadPrompt from "./KokoroDownloadPrompt";
 import { SwipeRow } from "./SwipeRow";
 import SelectedStorageActions from "./SelectedStorageActions";
 import {
+  ArchiveTags,
   BookCover,
   BookFacts,
   Empty,
   ErrorNotice,
   Loading,
+  PagedResults,
   Modal,
   PageHeader,
   type SurfaceProps,
@@ -142,6 +144,8 @@ export default function Library({
   const [pinBusy, setPinBusy] = useState(false);
   const pinPending = useRef(false);
   const [detail, setDetail] = useState<Book | null>(null);
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
   const integrity = useIntegritySnapshot(settings.privateMode, settings.readOnly, onError);
   const [removal, setRemoval] = useState<{
     book: Book; deleteFile: boolean; message: string; privacy: PrivacyContext;
@@ -305,7 +309,16 @@ export default function Library({
   const [suggestions, setSuggestions] = useState<TitleSuggestion[]>([]);
   const [suggestionToken, setSuggestionToken] = useState<string | null>(null);
   const [suggestionOpen, setSuggestionOpen] = useState(false);
-  const [searchFocused, setSearchFocused] = useState(false);
+  const [searchInputFocused, setSearchFocused] = useState(false);
+  const [searchSubmitted, setSearchSubmitted] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const resultsRegion = useRef<HTMLDivElement>(null);
+  const focusResults = useRef(false);
+  // Suggestions follow the focused search field but never supersede an
+  // explicit search: search and suggest share one request, so a suggestion
+  // would cancel the running search, and a list opened over its results (or
+  // its error) hides them. The next keystroke brings suggestions back.
+  const searchFocused = searchInputFocused && !busy && !searchSubmitted;
   const [suggestionActive, setSuggestionActive] = useState(-1);
   const [suggestionLoading, setSuggestionLoading] = useState(false);
   const suggestionId = useRef(0);
@@ -402,8 +415,11 @@ export default function Library({
       return;
     }
     closeSuggestions();
+    // A search submitted before the debounce elapses retires this timer
+    // through closeSuggestions, before React re-runs this effect.
+    const scheduled = suggestionId.current;
     const timer = window.setTimeout(() => {
-      void loadSuggestions(prefix, [...selected]);
+      if (scheduled === suggestionId.current) void loadSuggestions(prefix, [...selected]);
     }, SUGGESTION_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
   }, [search, selected, searchOpen, searchFocused]);
@@ -456,7 +472,7 @@ export default function Library({
         ),
         pinned,
       ),
-    [books, sort, direction, pinned],
+    [books, sort, direction, pinned, locale],
   );
   const needle = query.toLocaleLowerCase();
   const filtered = useMemo(
@@ -488,6 +504,16 @@ export default function Library({
       pinPending.current = false;
       setPinBusy(false);
     }
+  }
+  /** The removal and detail dialogs paint `removalError` themselves; without
+   * either open (a swipe from the list) the shell's surface is the one owner. */
+  function removalFailed(error: unknown, shownInline: boolean) {
+    if (!shownInline) {
+      onError(error);
+      return;
+    }
+    setRemovalError(errorText(error));
+    onError(error, "blocking", false);
   }
   async function remove(book: Book, deleteFile: boolean) {
     const privacy = capturePrivacyContext();
@@ -524,10 +550,8 @@ export default function Library({
       if (alive.current && isPrivacyContextCurrent(privacy))
         setRemoval({ book, deleteFile, message, privacy });
     } catch (e) {
-      if (alive.current && isPrivacyContextCurrent(privacy)) {
-        setRemovalError(errorText(e));
-        onError(e);
-      }
+      if (alive.current && isPrivacyContextCurrent(privacy))
+        removalFailed(e, detailRef.current?.installationId === book.installationId);
     } finally {
       removalPending.current = false;
       if (alive.current) setRemovalBusy(false);
@@ -537,9 +561,8 @@ export default function Library({
     if (!removal || removalPending.current) return;
     if (!isPrivacyContextCurrent(removal.privacy)) {
       setRemoval(null);
-      const message = t("Browsing session expired after a privacy transition");
-      setRemovalError(message);
-      onError(new Error(message));
+      removalFailed(new Error(t("Browsing session expired after a privacy transition")),
+        detailRef.current?.installationId === removal.book.installationId);
       return;
     }
     removalPending.current = true;
@@ -556,7 +579,8 @@ export default function Library({
       setDetail(null);
       onRefresh();
     } catch (e) {
-      if (alive.current) { setRemovalError(errorText(e)); onError(e); }
+      // The removal dialog stays open and shows the failure.
+      if (alive.current) removalFailed(e, true);
     } finally {
       removalPending.current = false;
       if (alive.current) setRemovalBusy(false);
@@ -586,16 +610,21 @@ export default function Library({
     setShareError("");
     setShareCopied(false);
     setSharing(null);
+    // Once the share dialog is open it shows the failure itself.
+    let shown = false;
     try {
       let job = await api<DownloadJob>("share_torrent", { bookId: book.id });
       if (!alive.current || request !== shareRequest.current || !isPrivacyContextCurrent(privacy)) return;
       setSharing(job);
+      shown = true;
       setDetail(null);
       onRefresh();
-      // Leaving the library retires the poll; the accepted torrent job keeps
-      // running server-side, but no invoke or state update outlives this tree.
-      for (let attempt = 0; attempt < 240 && alive.current && !job.magnet &&
-        !["error", "completed", "paused", "cancelled"].includes(job.status); attempt++) {
+      // Hashing a large archive can take far longer than any fixed wait, and
+      // the worker keeps going: follow it until it settles. Closing the dialog,
+      // a privacy change or leaving the library retires the poll; the accepted
+      // torrent job keeps running server-side, but no invoke or state update
+      // outlives this tree.
+      while (!shareSettled(job)) {
         // Promise.withResolvers is unavailable in this project's TS lib target.
         await new Promise<void>((resolve) => window.setTimeout(resolve, 750));
         if (!alive.current || request !== shareRequest.current || !isPrivacyContextCurrent(privacy)) return;
@@ -603,7 +632,6 @@ export default function Library({
         if (!alive.current || request !== shareRequest.current || !isPrivacyContextCurrent(privacy)) return;
         setSharing(job);
       }
-      if (!alive.current || request !== shareRequest.current) return;
       if (!job.magnet) {
         setShareError(job.error
           ? errorText(job.error)
@@ -611,12 +639,18 @@ export default function Library({
       }
     } catch (e) {
       if (request === shareRequest.current && alive.current) {
-        setShareError(errorText(e));
-        onError(e);
+        if (shown) {
+          setShareError(errorText(e));
+          onError(e, "blocking", false);
+        } else onError(e);
       }
     } finally {
       if (request === shareRequest.current && alive.current) setShareBusy(false);
     }
+  }
+  /** A share has its magnet link or has stopped without one. */
+  function shareSettled(job: DownloadJob) {
+    return !!job.magnet || ["error", "completed", "paused", "cancelled"].includes(job.status);
   }
   async function toggleShare(job: DownloadJob) {
     const enabled = !job.seeding;
@@ -731,6 +765,7 @@ export default function Library({
     const request = searchRequest.current;
     if (!privacy || !request) return;
     const id = ++searchId.current;
+    setSearchSubmitted(true);
     const parameters = { bookIds: [...selected], query, mode };
     searchParameters.current = { parameters, privacy };
     const isCurrent = () =>
@@ -757,6 +792,25 @@ export default function Library({
       if (isCurrent()) setBusy(false);
     }
   }
+  /** A spelling correction replaces the results, the pressed button included.
+   * Desktop keeps focus on the field now holding the query; a phone would
+   * raise its keyboard over the results, so focus moves to them instead. */
+  function searchCorrection(query: string) {
+    if (isMobile) focusResults.current = true;
+    else searchInput.current?.focus();
+    setSearch(query);
+    // performSearch claims a search id synchronously when it starts; one that
+    // did not start must not leave a focus move for some later search.
+    const before = searchId.current;
+    void performSearch(query);
+    if (searchId.current === before) focusResults.current = false;
+  }
+  useEffect(() => {
+    if (!focusResults.current || busy) return;
+    focusResults.current = false;
+    // Absent after a failure, which the shell's surface reports.
+    resultsRegion.current?.focus();
+  }, [results, busy]);
   async function moreResults() {
     const request = searchRequest.current;
     if (!results || !searchParameters.current || busy || !request) return;
@@ -1166,8 +1220,9 @@ export default function Library({
           description={t("Try another search or adjust your filters.")}
         />
       ) : (
-        <div className={`book-collection ${view}`}>
-          {filtered.map((book) => (
+        <PagedResults items={filtered} criteria={JSON.stringify([query, filters, availability, sort, direction, locale])}
+          label={t("Library")} className={`book-collection ${view}`}>
+          {(book) => (
             <SwipeRow
               key={`${book.id}:${book.installationId}`}
               actionLabel={t("Remove from library")}
@@ -1292,8 +1347,8 @@ export default function Library({
               </div>
             </article>
             </SwipeRow>
-          ))}
-        </div>
+          )}
+        </PagedResults>
       )}
       {!!books.length && (
         <details ref={scopeSection} className="search-archives secondary-controls panel" open={searchOpen}
@@ -1344,9 +1399,11 @@ export default function Library({
               <label className="search-field">
                 <Search size={17} />
                 <input
+                  ref={searchInput}
                   value={search}
                   onChange={(e) => {
                     setSearch(e.target.value);
+                    setSearchSubmitted(false);
                     invalidateSearch();
                   }}
                   onKeyDown={onSearchKeyDown}
@@ -1360,7 +1417,7 @@ export default function Library({
                   role="combobox"
                   aria-autocomplete="list"
                   aria-expanded={suggestionOpen}
-                  aria-controls="library-search-suggestions"
+                  aria-controls={suggestionOpen ? "library-search-suggestions" : undefined}
                   aria-activedescendant={
                     suggestionOpen && suggestionActive >= 0
                       ? `library-suggestion-${suggestionActive}`
@@ -1383,7 +1440,11 @@ export default function Library({
                       role="option"
                       aria-selected={index === suggestionActive}
                       className={index === suggestionActive ? "active" : undefined}
-                      onMouseDown={(event) => event.preventDefault()}
+                      onPointerDown={(event) => {
+                        // Keep DOM focus on the combobox through a tap, including
+                        // touch/pen. Scrolling the list still cancels the click.
+                        if (event.isPrimary && event.button === 0) event.preventDefault();
+                      }}
                       onMouseEnter={() => setSuggestionActive(index)}
                       onClick={() => openSuggestion(suggestion)}
                     >
@@ -1445,7 +1506,7 @@ export default function Library({
           </form>
           {busy && <Loading />}
           {results && (
-            <div aria-live="polite">
+            <div aria-live="polite" ref={resultsRegion} tabIndex={-1}>
               <p className="muted">
                 {t("About {count} results", { count: results.total })}
                 {results.total > results.hits.length &&
@@ -1473,6 +1534,16 @@ export default function Library({
               ))}
               {!results.hits.length && (
                 <p>{t("No matching articles found.")}</p>
+              )}
+              {!results.hits.length && !!results.corrections?.length && (
+                <div className="toolbar compact-toolbar" role="group" aria-label={t("Spelling suggestions")}>
+                  {results.corrections.map((correction) => (
+                    <button type="button" key={correction.correctedQuery} disabled={busy || snippetSaving}
+                      onClick={() => searchCorrection(correction.correctedQuery)}>
+                      {t("Search instead for “{query}”", { query: correction.correctedQuery })}
+                    </button>
+                  ))}
+                </div>
               )}
               {results.hasMore && (
                 <button disabled={busy} onClick={moreResults}>
@@ -1579,7 +1650,7 @@ export default function Library({
               {t("Remove from library")}
             </button>
             <button
-              disabled={removalBusy || shareBusy || settings.readOnly || !detail.available}
+              disabled={removalBusy || shareBusy || settings.privateMode || settings.readOnly || !detail.available}
               onClick={() => void shareBook(detail)}
             >
               <Share2 size={16} />{t("Share as BitTorrent")}
@@ -1649,13 +1720,7 @@ export default function Library({
               </dd>
             </div>
           </dl>
-          <div className="tag-list">
-            {detail.tags.map((tag) => (
-              <span key={tag} className="badge">
-                {tag}
-              </span>
-            ))}
-          </div>
+          <ArchiveTags tags={detail.tags} />
           {detail.available && (
             <>
               <p className="muted">
@@ -1720,9 +1785,11 @@ export default function Library({
         }}>
           {shareError && <ErrorNotice message={shareError} />}
           {!sharing.magnet ? (
-            <Loading label={sharing.status === "creating"
-              ? t("Creating torrent metadata… Large archives can take several minutes.")
-              : t("Checking the shared item…")} />
+            !shareError && !shareSettled(sharing) && (
+              <Loading label={sharing.status === "creating"
+                ? t("Creating torrent metadata… Large archives can take several minutes.")
+                : t("Checking the shared item…")} />
+            )
           ) : (
             <>
               <p className="muted">

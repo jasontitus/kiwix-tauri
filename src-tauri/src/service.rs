@@ -100,6 +100,42 @@ struct LocalSwarmAdmission {
     generation: u64,
 }
 
+/// Test rendezvous inside a manual import, just before verification.
+#[cfg(test)]
+type ImportHook = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync>;
+
+/// The import cancellation token and how many cutovers are holding it
+/// cancelled.
+struct ImportCancel {
+    token: tokio_util::sync::CancellationToken,
+    cutovers: usize,
+}
+
+/// Cancels manual and monitored imports for a cutover (a policy change, or a
+/// mobile background retirement). Dropped once its privacy writer is held (or
+/// the cutover ends early). The last cutover to end installs a fresh token,
+/// unless Quit has begun: Quit's cancellation must stay in force, and an
+/// overlapping cutover still waiting for its writer must not see imports
+/// admitted under a fresh token.
+struct ImportCutover<'a>(&'a Service);
+impl<'a> ImportCutover<'a> {
+    fn begin(service: &'a Service) -> Self {
+        let mut state = service.import_cancel.lock().unwrap_or_else(|error| error.into_inner());
+        state.cutovers += 1;
+        state.token.cancel();
+        Self(service)
+    }
+}
+impl Drop for ImportCutover<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.import_cancel.lock().unwrap_or_else(|error| error.into_inner());
+        state.cutovers = state.cutovers.saturating_sub(1);
+        if state.cutovers == 0 && !self.0.stopping.load(Ordering::SeqCst) {
+            state.token = tokio_util::sync::CancellationToken::new();
+        }
+    }
+}
+
 struct LocalSwarmRetirement<'a> {
     service: &'a Service,
     retired: bool,
@@ -164,6 +200,8 @@ pub struct Service {
     privacy_generation: Arc<std::sync::atomic::AtomicU64>,
     privacy_policy_generation: std::sync::atomic::AtomicU64,
     privacy_gate: Arc<tokio::sync::RwLock<()>>,
+    /// Serializes settings transactions without excluding ordinary readers.
+    settings_writes: tokio::sync::Mutex<()>,
     launch_locations: Mutex<Vec<Value>>,
     /// "Look up in Kiwix": only the latest external search request is kept, so
     /// a flood of launches can never accumulate work for the shell.
@@ -176,13 +214,29 @@ pub struct Service {
     pdf_jobs: Mutex<HashMap<Uuid, (String, tokio_util::sync::CancellationToken)>>,
     pdf_idle: tokio::sync::Notify,
     integrity: crate::integrity::IntegrityManager,
-    readers: tokio::sync::Mutex<HashMap<String, ReaderServer>>,
+    readers: tokio::sync::Mutex<ReaderRegistry>,
+    #[cfg(any(desktop, test))]
+    reader_origins: Arc<std::sync::RwLock<HashSet<String>>>,
     sensors: Mutex<HashMap<String, SensorManager>>,
     shell_origins: Mutex<HashSet<String>>,
     imports: Mutex<Arc<ImportManager>>,
+    /// Cancels manual, monitored-folder and intake verification. Quit cancels
+    /// it for good; a cutover cancels it, and the last cutover to hold its
+    /// privacy writer replaces it (no import is running then).
+    import_cancel: Mutex<ImportCancel>,
+    #[cfg(test)]
+    import_hook: Mutex<Option<ImportHook>>,
     spelling: Arc<SpellingManager>,
+    /// When the spelling cache was last garbage-collected.
+    spelling_swept_at: Mutex<Option<std::time::Instant>>,
+    /// Article-PDF scratch left by an earlier process is swept once per run.
+    pdf_scratch_swept: AtomicBool,
     stopping: AtomicBool,
     startup_warnings: Mutex<Vec<String>>,
+    /// Archives (UUID, else canonical path) whose manual import a cutover
+    /// cancelled and that have not been added since: the cancellation notice
+    /// stays while any remains.
+    cancelled_imports: Mutex<HashSet<String>>,
     #[cfg(test)]
     mutation_test_gate: Mutex<
         Option<(
@@ -204,6 +258,10 @@ pub struct Service {
     watcher: Mutex<Option<crate::watch::FolderWatch>>,
     #[cfg(desktop)]
     watch_failures: Arc<Mutex<crate::watch::FailureLog>>,
+    /// Per monitored folder, the device it was on when this run last saw
+    /// archives in it, so an unmounted mount point is not read as deletions.
+    #[cfg(desktop)]
+    watched_devices: Mutex<HashMap<PathBuf, u64>>,
     /// Throttles the on-demand session snapshot so a forced Quit still has a
     /// recent restorable session without writing on every scroll tick.
     #[cfg(desktop)]
@@ -275,21 +333,74 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| format!("Background operation stopped: {e}"))?
 }
 
+/// The async reader lease protects listener lifecycle and archive operations.
+/// Its origin index is changed only with the registry, never under I/O, so a
+/// WebView navigation can check exact live authority without taking that lease.
+struct ReaderRegistry {
+    entries: HashMap<String, ReaderServer>,
+    #[cfg(any(desktop, test))]
+    origins: Arc<std::sync::RwLock<HashSet<String>>>,
+}
+
+impl std::ops::Deref for ReaderRegistry {
+    type Target = HashMap<String, ReaderServer>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl ReaderRegistry {
+    fn insert(&mut self, key: String, reader: ReaderServer) {
+        #[cfg(any(desktop, test))]
+        let mut origins = self.origins.write().ok();
+        #[cfg(any(desktop, test))]
+        let origin = reader.origin.clone();
+        let previous = self.entries.insert(key, reader);
+        #[cfg(any(desktop, test))]
+        if let Some(origins) = origins.as_mut() {
+            if let Some(previous) = &previous {
+                origins.remove(&previous.origin);
+            }
+            origins.insert(origin);
+        }
+        debug_assert!(previous.is_none(), "retire the previous reader before replacement");
+    }
+
+    fn remove(&mut self, key: &str) -> Option<ReaderServer> {
+        #[cfg(any(desktop, test))]
+        let mut origins = self.origins.write().ok();
+        let reader = self.entries.remove(key)?;
+        #[cfg(any(desktop, test))]
+        if let Some(origins) = origins.as_mut() {
+            origins.remove(&reader.origin);
+        }
+        Some(reader)
+    }
+
+    fn take_matching(&mut self, mut matches: impl FnMut(&str, &ReaderServer) -> bool) -> Vec<ReaderServer> {
+        #[cfg(any(desktop, test))]
+        let mut origins = self.origins.write().ok();
+        self.entries.extract_if(|key, reader| matches(key, reader))
+            .map(|(_, reader)| {
+                #[cfg(any(desktop, test))]
+                if let Some(origins) = origins.as_mut() {
+                    origins.remove(&reader.origin);
+                }
+                reader
+            }).collect()
+    }
+}
+
 /// Remove listeners under the admission lock, then join every owned archive read.
 /// Keep the lock until retirement finishes so a replacement cannot race teardown.
 async fn retire_readers(
-    readers: &mut HashMap<String, ReaderServer>,
+    readers: &mut ReaderRegistry,
     installation: Option<&str>,
 ) -> Result<(), String> {
-    let retired: Vec<_> = if let Some(installation) = installation {
-        let keys: Vec<_> = readers.iter()
-            .filter(|(_, reader)| reader.installation_id == installation)
-            .map(|(key, _)| key.clone())
-            .collect();
-        keys.into_iter().filter_map(|key| readers.remove(&key)).collect()
-    } else {
-        readers.drain().map(|(_, reader)| reader).collect()
-    };
+    let retired = readers.take_matching(|_, reader| {
+        installation.is_none_or(|installation| reader.installation_id == installation)
+    });
     shutdown_readers(retired).await
 }
 
@@ -472,6 +583,50 @@ fn plan_session_restore(
     RestorePlan { plans, skipped }
 }
 
+fn settings_with_patch(
+    previous: &store::Settings,
+    patch: &serde_json::Map<String, Value>,
+) -> Result<store::Settings, String> {
+    let mut merged = serde_json::to_value(previous).map_err(|error| error.to_string())?;
+    let object = merged.as_object_mut().ok_or("Settings are not an object")?;
+    for (key, value) in patch {
+        object.insert(key.clone(), value.clone());
+    }
+    let settings: store::Settings =
+        serde_json::from_value(merged).map_err(|error| format!("Invalid settings: {error}"))?;
+    settings.validate()?;
+    Ok(settings)
+}
+
+/// Fields that only change presentation or this session's restore behavior.
+/// Every other field changes policy, permissions, files, network admission or
+/// diagnostics, and must stay behind the privacy writer.
+fn presentation_settings_only(patch: &serde_json::Map<String, Value>) -> bool {
+    !patch.is_empty()
+        && patch.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "theme"
+                    | "locale"
+                    | "restoreSession"
+                    | "openNewTabInBackground"
+                    | "linkPreviews"
+                    | "zoom"
+                    | "libraryFilters"
+                    | "catalogFilters"
+                    | "catalogFiltersCustomized"
+                    | "showTechnicalErrors"
+                    | "fontSize"
+                    | "fontFamily"
+                    | "readerWidth"
+                    | "readerTheme"
+                    | "expandSections"
+                    | "lastImportDirectory"
+                    | "lastSaveDirectory"
+            )
+        })
+}
+
 impl Service {
     pub fn launch_generation(&self) -> u64 {
         self.privacy_generation.load(Ordering::SeqCst)
@@ -596,8 +751,9 @@ impl Service {
         data_dir: PathBuf,
         private: bool,
         read_only: bool,
+        preloaded: Option<Vec<u8>>,
     ) -> Result<Arc<Self>, crate::store::StoreOpenError> {
-        let store = Arc::new(Store::new_with_mode_checked(data_dir, read_only)?);
+        let store = Arc::new(Store::new_with_mode_checked(data_dir, read_only, preloaded)?);
         Self::from_store(store, private, read_only).map_err(crate::store::StoreOpenError::Fatal)
     }
 
@@ -609,6 +765,7 @@ impl Service {
         private: bool,
         read_only: bool,
         lock_file: std::fs::File,
+        preloaded: Option<Vec<u8>>,
     ) -> Result<Arc<Self>, crate::store::StoreOpenError> {
         let store = Arc::new(Store::new_with_claimed_lock(
             data_dir,
@@ -616,6 +773,7 @@ impl Service {
             crate::portable::PortableProfile::detect()
                 .map_err(crate::store::StoreOpenError::Fatal)?,
             lock_file,
+            preloaded,
         )?);
         Self::from_store(store, private, read_only).map_err(crate::store::StoreOpenError::Fatal)
     }
@@ -628,23 +786,16 @@ impl Service {
         store.set_runtime_mode(private, read_only)?;
         #[cfg(not(mobile))]
         crate::crash::set_read_only(store.read_only()?);
-        // Persisted validation outcomes seed the crash reporter so a later
-        // reader panic can name the archive's last known state without a new
-        // filesystem read on the panic path.
-        if let Ok(state) = store.read() {
-            for book in &state.books {
-                if let Some(record) = book.integrity.as_ref().filter(|record| record.matches(book)) {
-                    crate::crash::note_archive_validation(
-                        &book.metadata.id,
-                        &book.installation_id,
-                        match record.status {
-                            crate::integrity::IntegrityStatus::Valid => "valid",
-                            crate::integrity::IntegrityStatus::Invalid => "invalid",
-                        },
-                    );
-                }
-            }
-        }
+        let books_with_integrity: Vec<_> = store
+            .read()
+            .map(|state| {
+                state
+                    .books
+                    .into_iter()
+                    .filter(|book| book.integrity.is_some() && book.source_reference.is_none())
+                    .collect()
+            })
+            .unwrap_or_default();
         let settings = store.settings()?;
         let load_warnings = store.load_warnings().to_vec();
         #[cfg(mobile)]
@@ -658,8 +809,10 @@ impl Service {
         #[cfg(not(mobile))]
         let startup_warnings: Vec<String> = Vec::new();
         if !load_warnings.is_empty() {
-            // Recoverable record skips are recorded in Troubleshooting only.
-            // They must not paint the blocking migration band on every launch.
+            // Each skipped record is logged here without its content. The
+            // profile keeps a copy of the original, and the snapshot carries
+            // the store's current notice naming that copy (see "snapshot"),
+            // not the blocking migration band.
             crate::diagnostics::record(
                 &store,
                 "application_operation",
@@ -670,6 +823,8 @@ impl Service {
         spelling.set_writable(
             settings.spelling_enabled && !settings.private_mode && !settings.read_only,
         )?;
+        #[cfg(any(desktop, test))]
+        let reader_origins = Arc::new(std::sync::RwLock::new(HashSet::new()));
         let service = Arc::new(Self {
             update_admission: crate::update_admission::AdmissionGate::default(),
             catalog_cache: crate::catalog::CatalogCache::new(store.clone()),
@@ -711,6 +866,7 @@ impl Service {
             #[cfg(target_os = "android")]
             bundled_voice: Default::default(),
             privacy_gate: Arc::new(tokio::sync::RwLock::new(())),
+            settings_writes: tokio::sync::Mutex::new(()),
             launch_locations: Mutex::new(Vec::new()),
             #[cfg(any(desktop, test))]
             launch_search: Mutex::new(None),
@@ -721,7 +877,13 @@ impl Service {
             pdf_jobs: Mutex::new(HashMap::new()),
             pdf_idle: tokio::sync::Notify::new(),
             integrity: crate::integrity::IntegrityManager::default(),
-            readers: tokio::sync::Mutex::new(HashMap::new()),
+            readers: tokio::sync::Mutex::new(ReaderRegistry {
+                entries: HashMap::new(),
+                #[cfg(any(desktop, test))]
+                origins: reader_origins.clone(),
+            }),
+            #[cfg(any(desktop, test))]
+            reader_origins,
             sensors: Mutex::new(HashMap::new()),
             shell_origins: Mutex::new(HashSet::from([
                 "tauri://localhost".into(),
@@ -730,9 +892,15 @@ impl Service {
                 "http://127.0.0.1:1420".into(),
             ])),
             imports: Mutex::new(Arc::new(ImportManager::new()?)),
+            import_cancel: Mutex::new(ImportCancel { token: tokio_util::sync::CancellationToken::new(), cutovers: 0 }),
+            #[cfg(test)]
+            import_hook: Mutex::new(None),
             spelling,
+            spelling_swept_at: Mutex::new(None),
+            pdf_scratch_swept: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             startup_warnings: Mutex::new(startup_warnings),
+            cancelled_imports: Mutex::new(HashSet::new()),
             #[cfg(test)]
             mutation_test_gate: Mutex::new(None),
             closed_windows: Mutex::new(HashSet::new()),
@@ -749,6 +917,8 @@ impl Service {
             watcher: Mutex::new(None),
             #[cfg(desktop)]
             watch_failures: Arc::new(Mutex::new(crate::watch::FailureLog::default())),
+            #[cfg(desktop)]
+            watched_devices: Mutex::new(HashMap::new()),
             #[cfg(desktop)]
             session_snapshot_at: Mutex::new(None),
             #[cfg(desktop)]
@@ -768,6 +938,36 @@ impl Service {
         });
         #[cfg(mobile)]
         if !private && !read_only { service.kokoro.ensure_performance_probe(); }
+        // Seed persisted local-file validation status off the startup path so
+        // slow/network volumes never stall launch. Stops promptly on shutdown,
+        // skips active Windows moves, and never overwrites a live validation.
+        if !books_with_integrity.is_empty() {
+            let weak = Arc::downgrade(&service);
+            let _ = std::thread::Builder::new()
+                .name("kiwix-crash-seed".into())
+                .spawn(move || {
+                    for book in &books_with_integrity {
+                        let Some(service) = weak.upgrade() else { break };
+                        if service.stopping.load(Ordering::SeqCst)
+                            || service.migration_active.load(Ordering::SeqCst) != 0
+                        {
+                            break;
+                        }
+                        if let Some(record) =
+                            book.integrity.as_ref().filter(|record| record.matches(book))
+                        {
+                            crate::crash::seed_archive_validation(
+                                &book.metadata.id,
+                                &book.installation_id,
+                                match record.status {
+                                    crate::integrity::IntegrityStatus::Valid => "valid",
+                                    crate::integrity::IntegrityStatus::Invalid => "invalid",
+                                },
+                            );
+                        }
+                    }
+                });
+        }
         Ok(service)
     }
     pub fn mark_frontend_ready(&self, label: &str) -> Result<(), String> {
@@ -799,6 +999,13 @@ impl Service {
         }
     }
 
+    /// Withdraw a notice that no longer applies.
+    fn forget_startup_warning(&self, message: &str) {
+        if let Ok(mut warnings) = self.startup_warnings.lock() {
+            warnings.retain(|warning| warning != message);
+        }
+    }
+
     #[cfg(any(desktop, test))]
     pub fn allow_shell_origin(&self, origin: String) -> Result<(), String> {
         self.shell_origins
@@ -808,14 +1015,10 @@ impl Service {
         Ok(())
     }
 
-    /// Exact origins of the readers currently open. The navigation policy uses
-    /// these to allow archive frames without trusting arbitrary loopback ports.
+    /// Exact reader authority, independent of archive I/O and storage flushes.
     #[cfg(any(desktop, test))]
-    pub fn reader_origins(&self) -> Vec<String> {
-        self.readers
-            .try_lock()
-            .map(|readers| readers.values().map(|reader| reader.origin.clone()).collect())
-            .unwrap_or_default()
+    pub fn has_reader_origin(&self, origin: &str) -> bool {
+        self.reader_origins.read().is_ok_and(|origins| origins.contains(origin))
     }
     // Lock order is window liveness, then Store. Storage/sensor commits retain
     // liveness through their Store transaction; never reacquire it inside one.
@@ -983,7 +1186,7 @@ impl Service {
                         let _mode = service.privacy_gate.read().await;
                         // Internal cleanup bypasses external admission, which is
                         // already closed, and cannot reacquire the lifetime gate.
-                        service.clone().dispatch_inner("close_window", json!({"__windowLabel":"main"}), None).await.map(|_| ())
+                        service.clone().dispatch_inner("close_window", json!({"__windowLabel":"main"})).await.map(|_| ())
                     };
                     let _ = completion.send_replace(Some(result));
                 });
@@ -1203,14 +1406,7 @@ impl Service {
         {
             return Err("Leave read-only mode before changing settings".into());
         }
-        let mut merged = serde_json::to_value(&previous).map_err(|e| e.to_string())?;
-        let object = merged.as_object_mut().ok_or("Settings are not an object")?;
-        for (k, v) in patch {
-            object.insert(k.clone(), v.clone());
-        }
-        let settings: store::Settings =
-            serde_json::from_value(merged).map_err(|e| format!("Invalid settings: {e}"))?;
-        settings.validate()?;
+        let settings = settings_with_patch(&previous, patch)?;
         #[cfg(any(mobile, test))]
         if settings.download_directory != previous.download_directory
             && crate::library_root::has_pending_operation(&self.store)?
@@ -1329,7 +1525,10 @@ impl Service {
         self.retire_private_sync();
         self.nearby.cancel_all();
         {
-            let mut admission = self.localswarm_admission.lock().unwrap();
+            let mut admission = self
+                .localswarm_admission
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
             admission.retirements += 1;
             admission.generation += 1;
             admission.cancel.cancel();
@@ -1484,12 +1683,12 @@ impl Service {
         // Publish the pending slot before opening, not the native handle after
         // opening. Same-key callers then share one initialization without
         // holding the global LRU lock during provider/native work.
-        let slot = {
+        let admit = || -> Result<Arc<OnceLock<Result<Archive, String>>>, String> {
             let mut cache = self
                 .archives
                 .lock()
                 .map_err(|_| "Archive cache unavailable")?;
-            if let Some(index) = cache.iter().position(|item| {
+            let slot = if let Some(index) = cache.iter().position(|item| {
                 item.id == id
                     && item.installation_id == book.installation_id
                     && item.path == book.path
@@ -1499,8 +1698,12 @@ impl Service {
                 cache.push_back(item);
                 slot
             } else {
+                #[cfg(mobile)]
+                const ARCHIVE_CACHE_SLOTS: usize = 4;
+                #[cfg(not(mobile))]
+                const ARCHIVE_CACHE_SLOTS: usize = 16;
                 let slot = Arc::new(OnceLock::new());
-                if cache.len() >= 16 {
+                if cache.len() >= ARCHIVE_CACHE_SLOTS {
                     cache.pop_front();
                 }
                 cache.push_back(CachedArchive {
@@ -1510,8 +1713,25 @@ impl Service {
                     archive: slot.clone(),
                 });
                 slot
-            }
+            };
+            Ok(slot)
         };
+        let mut slot = admit()?;
+        // A cached handle outlives its file: a volume that was unplugged and
+        // remounted, or a file touched or rewritten in place, fails every later
+        // read with "Reopen the archive". Probe the retained metadata (no
+        // decoder lock, no cache lock) and replace only this slot; the open
+        // below re-runs source retention and the identity check, so a
+        // different file at the same path is still refused.
+        if slot.get().is_some_and(|opened| {
+            opened.as_ref().is_ok_and(|archive| archive.retained_unchanged().is_err())
+        }) {
+            self.archives
+                .lock()
+                .map_err(|_| "Archive cache unavailable")?
+                .retain(|item| !Arc::ptr_eq(&item.archive, &slot));
+            slot = admit()?;
+        }
         #[cfg(test)]
         {
             // A per-Service rendezvous lets regressions hold every caller after
@@ -1554,25 +1774,94 @@ impl Service {
         }
         Ok(())
     }
+    /// Every opened archive in the cache, with the entry it was opened for.
+    fn cached_archives(&self) -> Vec<(String, String, String, Archive)> {
+        let Ok(cache) = self.archives.lock() else { return Vec::new() };
+        cache
+            .iter()
+            .filter_map(|item| match item.archive.get() {
+                Some(Ok(archive)) => Some((item.id.clone(), item.installation_id.clone(), item.path.clone(), archive.clone())),
+                _ => None,
+            })
+            .collect()
+    }
     fn invalidate(&self, id: &str) {
         if let Ok(mut cache) = self.archives.lock() {
             cache.retain(|item| item.id != id);
         }
     }
+    /// The token that stops verification for the current import admission.
+    fn import_cancellation(&self) -> Result<tokio_util::sync::CancellationToken, String> {
+        Ok(self.import_cancel.lock().map_err(|_| "Import state unavailable")?.token.clone())
+    }
+    /// Stop every manual and monitored verification now. Readers of the
+    /// privacy lease finish promptly, so a writer queued next is not held for
+    /// a whole-archive checksum. (Quit's; Android has no terminal shutdown.)
+    #[cfg(any(desktop, target_os = "ios", test))]
+    fn cancel_imports(&self) {
+        self.import_cancel.lock().unwrap_or_else(|error| error.into_inner()).token.cancel();
+    }
+    /// An already-registered, present file at this exact path: opening it
+    /// again must not re-run a whole-archive checksum. The reader still checks
+    /// the archive's identity when it opens the file.
+    fn registered_at_path(&self, path: &str, managed: bool) -> Result<Option<Book>, String> {
+        let Ok(canonical) = std::fs::canonicalize(path) else { return Ok(None) };
+        if !canonical.is_file() {
+            return Ok(None);
+        }
+        // The cheap probe first: a desktop folder scan must not copy the whole
+        // profile once per new file. (Mobile has no such probe; its imports
+        // come from the app's own staging and are few.)
+        #[cfg(not(mobile))]
+        if !self.store.has_book_at_path(&canonical).unwrap_or(false) {
+            return Ok(None);
+        }
+        let Some(book) = self.store.read()?.books.into_iter().find(|book| {
+            book.source_reference.is_none() && Path::new(&book.path) == canonical
+        }) else {
+            return Ok(None);
+        };
+        // A different file now at that path, or one that cannot be opened,
+        // takes the full verified import, which reports what is wrong.
+        if !book.available || (managed && !book.managed) {
+            return Ok(None);
+        }
+        let Ok(archive) = self.archive_for_book(book.clone()) else { return Ok(None) };
+        // A cached handle survives a rename over its path with its own size
+        // and mtime, so the open alone does not prove this is still the file
+        // that was verified: compare the handle with what the path names now.
+        let current = crate::library_files::archive_content_identity(&book);
+        if !current.is_ok_and(|current| archive.content_identity().is_ok_and(|held| held == current)) {
+            return Ok(None);
+        }
+        Ok(Some(book))
+    }
     pub fn import_paths(&self, paths: Vec<String>, managed: bool) -> Result<Value, String> {
         self.writable()?;
         #[cfg(mobile)]
         let paths = crate::library_files::mobile_primary_archives(paths)?;
+        let cancel = self.import_cancellation()?;
         let mut books = Vec::new();
         let mut errors = Vec::new();
         for path in paths {
             let result = (|| {
                 #[cfg(mobile)]
                 crate::library_files::mobile_import_paths(self.store.data_dir(), std::iter::once(path.as_str()))?;
+                if let Some(book) = self.registered_at_path(&path, managed)? {
+                    return Ok(book);
+                }
+                #[cfg(test)]
+                {
+                    let hook = self.import_hook.lock().unwrap().clone();
+                    if let Some(hook) = hook { hook(&cancel); }
+                }
                 // A manually chosen file is admitted only after the same
                 // integrity check as a download. A corrupt copy must fail here,
                 // not when the reader opens it.
-                let book = load_book(&path, managed, true)?;
+                let book = crate::imports::load_book_cancellable(&path, managed, true, &cancel)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::imports::IMPORT_CANCELLED.to_owned());
+                }
                 self.register_books(std::slice::from_ref(&book), None)?;
                 self.store
                     .book(&book.metadata.id)?
@@ -1580,7 +1869,41 @@ impl Service {
             })();
             match result {
                 Ok(book) => books.push(book),
-                Err(error) => errors.push(json!({"path":path,"error":error})),
+                Err(error) => {
+                    // A privacy or read-only switch cancelled it, and the shell
+                    // drops replies from before that switch: say it where the
+                    // reloaded shell looks. (At Quit nobody is left to tell.)
+                    if error == crate::imports::IMPORT_CANCELLED && !self.stopping.load(Ordering::SeqCst) {
+                        // Remember which archive it was (before a staged copy
+                        // is discarded below), so the notice stays until that
+                        // archive, not just any archive, has been added.
+                        let key = cancelled_import_key(&path);
+                        if let Ok(mut cancelled) = self.cancelled_imports.lock() {
+                            cancelled.insert(key);
+                        }
+                        self.note_startup_warning(error.clone());
+                    }
+                    // Its staged copy is not kept for a retry, which copies again.
+                    #[cfg(any(mobile, test))]
+                    if error == crate::imports::IMPORT_CANCELLED {
+                        self.discard_cancelled_staged_copy(&path);
+                    }
+                    errors.push(json!({"path":path,"error":error}));
+                }
+            }
+        }
+        // "Add the archive again" is withdrawn once every archive it was about
+        // has been added (from wherever: a picker retry makes a new copy).
+        if !books.is_empty() {
+            if let Ok(mut cancelled) = self.cancelled_imports.lock() {
+                let before = cancelled.len();
+                for book in &books {
+                    cancelled.remove(&book.metadata.id);
+                    cancelled.remove(&book.path);
+                }
+                if before > 0 && cancelled.is_empty() {
+                    self.forget_startup_warning(crate::imports::IMPORT_CANCELLED);
+                }
             }
         }
         #[cfg(mobile)]
@@ -1655,6 +1978,7 @@ impl Service {
         #[cfg(mobile)]
         let paths = crate::library_files::mobile_primary_archives(paths)?;
         let claims = self.monitored_import_claims()?;
+        let cancel = self.import_cancellation()?;
         let mut books = Vec::new();
         let mut errors = Vec::new();
         for path in paths {
@@ -1672,7 +1996,10 @@ impl Service {
                 crate::library_files::mobile_import_paths(self.store.data_dir(), std::iter::once(path.as_str()))?;
                 // Verify before admission: a monitored folder is just another
                 // way for an unverified file to become a library entry.
-                let book = load_book(&path, false, true)?;
+                let book = crate::imports::load_book_cancellable(&path, false, true, &cancel)?;
+                if cancel.is_cancelled() {
+                    return Err(crate::imports::IMPORT_CANCELLED.to_owned());
+                }
                 // Metadata loading proves the candidate already exists. Every
                 // publisher retains its claim through final-file visibility, so
                 // checking now also closes the scan-versus-rename window.
@@ -1760,6 +2087,31 @@ impl Service {
                 if !crate::watch::is_settled(&path) {
                     return Ok(());
                 }
+                // A file was just written there. That shows which filesystem
+                // the folder is on only if none of its known books is missing
+                // (else this may be the directory under an unmounted volume).
+                if let Some(parent) = path.parent() {
+                    let device = watched_directory_device(parent);
+                    let recorded = self.watched_devices.lock().ok()
+                        .and_then(|devices| devices.get(parent).copied());
+                    // Already on the noted device, or no devices (Windows):
+                    // the answer does not depend on missing books, so skip the
+                    // profile read and the stats.
+                    let missing = if !cfg!(unix) || (device.is_some() && recorded == device) {
+                        false
+                    } else {
+                        let service = self.clone();
+                        let directory = parent.to_path_buf();
+                        blocking(move || Ok(service.store.read()?.books.iter().any(|book| {
+                            book.source_reference.is_none()
+                                && crate::watch::is_direct_child(Path::new(&book.path), &directory)
+                                && !Path::new(&book.path).exists()
+                        }))).await?
+                    };
+                    if self.watched_folder_evidence(parent, device, true, missing).0 {
+                        self.remember_watched_device(parent, device);
+                    }
+                }
                 {
                     let failures = self
                         .watch_failures
@@ -1818,6 +2170,11 @@ impl Service {
             let Some(path) = error.get("path").and_then(Value::as_str) else {
                 continue;
             };
+            // A cancelled verification says nothing about the file: the next
+            // scan must try it again.
+            if error.get("error").and_then(Value::as_str) == Some(crate::imports::IMPORT_CANCELLED) {
+                continue;
+            }
             failures.record(Path::new(path));
             eprintln!(
                 "Monitored folders: {path}: {}",
@@ -1845,10 +2202,11 @@ impl Service {
             let Ok(directory) = directory.canonicalize() else {
                 return Ok(None);
             };
-            Ok(scan_watched_directory(&directory, portable).map(|present| (directory, present)))
+            let device = watched_directory_device(&directory);
+            Ok(scan_watched_directory(&directory, portable).map(|present| (directory, present, device)))
         })
         .await?;
-        let Some((directory, present)) = scanned else {
+        let Some((directory, present, device)) = scanned else {
             return Ok(());
         };
         let state = self.store.read()?;
@@ -1894,13 +2252,39 @@ impl Service {
                 imports.push(path.to_string_lossy().into_owned());
             }
         }
+        let mut imported = false;
         if !imports.is_empty() {
             imports.sort();
             let service = self.clone();
             let result = blocking(move || service.import_monitored_paths(imports)).await?;
             self.record_watch_result(&result)?;
+            imported = result["books"].as_array().is_some_and(|books| !books.is_empty());
         }
 
+        // A monitored folder that is a mount point lists as an empty (or
+        // unrelated) directory while its volume or share is not mounted, and
+        // files may even be written underneath it. A missing book is retired
+        // only while the folder is on the filesystem this run last saw holding
+        // its archives with none missing; otherwise it is kept and the
+        // availability pass marks it missing.
+        let is_present = |book: &Book| {
+            present
+                .iter()
+                .any(|path| crate::watch::same_path(path, Path::new(&book.path)))
+        };
+        let missing = known.iter().any(|book| !is_present(book));
+        let (record, retire) = self.watched_folder_evidence(
+            &directory,
+            device,
+            imported || known.iter().any(is_present),
+            missing,
+        );
+        if record {
+            self.remember_watched_device(&directory, device);
+        }
+        if !retire {
+            return Ok(());
+        }
         for book in known {
             if present
                 .iter()
@@ -1916,6 +2300,31 @@ impl Service {
             self.retire_missing_watched_book(&book).await?;
         }
         Ok(())
+    }
+    /// Note the filesystem a monitored folder was on while it visibly held
+    /// archives (see `reconcile_watched_directory`).
+    #[cfg(desktop)]
+    fn remember_watched_device(&self, directory: &Path, device: Option<u64>) {
+        if let (Some(device), Ok(mut devices)) = (device, self.watched_devices.lock()) {
+            devices.insert(directory.to_path_buf(), device);
+        }
+    }
+    /// What one observation of a monitored folder allows: whether to note
+    /// its device now (`live`: archives were seen or admitted in it), and
+    /// whether its missing known books may be retired. Retirement needs the
+    /// device this run noted for the folder; a device is noted only when it
+    /// matches the noted one or no known book is missing. Never noted in this
+    /// run, nothing is retired. Windows has no portable device number here:
+    /// an unmounted drive or share there removes the folder itself, which the
+    /// scan already treats as unreachable, so retirement proceeds as before.
+    #[cfg(desktop)]
+    fn watched_folder_evidence(&self, directory: &Path, device: Option<u64>, live: bool, missing: bool) -> (bool, bool) {
+        if cfg!(not(unix)) {
+            return (false, true);
+        }
+        let recorded = self.watched_devices.lock().ok().and_then(|devices| devices.get(directory).copied());
+        let same = device.is_some() && recorded == device;
+        (live && (same || !missing), same)
     }
     /// Remove a library entry whose file vanished from a monitored folder.
     /// Nothing on disk is touched (there is nothing to delete) and the archive
@@ -1974,7 +2383,9 @@ impl Service {
                     || state.edition_transactions.iter().any(|transaction|
                         // A completed rollback retains history, not import
                         // authority over the preserved original after removal.
+                        // Nor does an original the person chose to delete.
                         transaction.rolled_back_installation_id.is_none()
+                            && !transaction.original_discarded
                             && (transaction.original.path == book.path || transaction.replacement.path == book.path
                                 || transaction.rollback_book.as_ref().is_some_and(|saved| saved.path == book.path)))
                 {
@@ -2085,6 +2496,286 @@ impl Service {
         self.register_books(&pending, receipt)?;
         Ok((resolved, duplicates))
     }
+    /// Verify and admit one native intake batch (`mobile_copy_incoming`). The
+    /// copies are checked like any other manual import, then a copy whose
+    /// library entry can no longer be opened replaces that entry, as Locate
+    /// would, before the batch resolves against the library. Only then is a
+    /// copy of a still-usable entry a duplicate that may be removed. A failure
+    /// returns the batch's errors and the native request stays pending. Copies
+    /// stay, except that a verification cancelled by a cutover or Quit
+    /// (`IMPORT_CANCELLED`) removes this attempt's own staged copies, which
+    /// nothing references yet; a retry copies again. It is not all-or-nothing: an entry
+    /// relinked before a later relink or the admission failed stays relinked
+    /// (to its verified copy), and a retry resolves that copy as already
+    /// installed.
+    #[cfg(any(mobile, test))]
+    pub(super) async fn admit_intake_batch(
+        self: &Arc<Self>,
+        paths: Vec<String>,
+        receipt: Option<String>,
+        label: &str,
+    ) -> Result<Value, String> {
+        let service = self.clone();
+        let verified = blocking(move || {
+            let cancel = service.import_cancellation()?;
+            let mut books = Vec::with_capacity(paths.len());
+            let mut errors = Vec::new();
+            for path in paths {
+                match crate::imports::load_book_cancellable(&path, true, true, &cancel) {
+                    Ok(book) => books.push(book),
+                    Err(error) => errors.push(json!({"path":path,"error":error})),
+                }
+            }
+            if errors.is_empty() && cancel.is_cancelled() {
+                errors.extend(books.iter().map(|book| json!({"path":book.path,"error":crate::imports::IMPORT_CANCELLED})));
+            }
+            // Cancelled (the app went to the background, Quit, a privacy
+            // switch): nothing of this attempt was admitted or relinked, and
+            // the request stays pending, so a retry copies afresh. This
+            // attempt's copies would otherwise be orphaned at full size.
+            if errors.iter().any(|error| error["error"] == crate::imports::IMPORT_CANCELLED) {
+                let staged = errors.iter().filter_map(|error| error["path"].as_str().map(str::to_owned))
+                    .chain(books.iter().map(|book| book.path.clone()))
+                    .collect::<HashSet<_>>();
+                for path in staged {
+                    service.discard_cancelled_staged_copy(&path);
+                }
+            }
+            if !errors.is_empty() {
+                return Ok(Err(errors));
+            }
+            let replacements = service.intake_replacements(&books)?;
+            Ok(Ok((books, replacements)))
+        }).await?;
+        let (books, replacements) = match verified {
+            Ok(verified) => verified,
+            Err(errors) => return Ok(json!({"books":[],"errors":errors})),
+        };
+        let mut errors = Vec::new();
+        for (book, installation) in replacements {
+            let path = book.path.clone();
+            let id = book.metadata.id.clone();
+            let relinked = async {
+                if self.active_torrent_share(&id)?.is_some() {
+                    return Err("Stop sharing this archive before relinking it".to_string());
+                }
+                self.relink_installation(&id, book, label, Some(&installation)).await
+            }.await;
+            if let Err(error) = relinked {
+                errors.push(json!({"path":path,"error":error}));
+            }
+        }
+        if !errors.is_empty() {
+            return Ok(json!({"books":[],"errors":errors}));
+        }
+        let service = self.clone();
+        blocking(move || {
+            let identities = books.iter().map(|book| (book.path.clone(), book.metadata.id.clone())).collect::<HashMap<_, _>>();
+            let paths = books.iter().map(|book| book.path.clone()).collect::<Vec<_>>();
+            let (books, duplicates) = match service.admit_incoming_books(books, receipt.as_deref()) {
+                Ok(result) => result,
+                Err(error) => return Ok(json!({"books":[],"errors":paths.into_iter().map(|path| json!({"path":path,"error":&error})).collect::<Vec<_>>()})),
+            };
+            for path in duplicates {
+                let Some(uuid) = identities.get(&path) else { continue };
+                if let Err(error) = crate::library_files::remove_duplicate_intake_copy(&path, uuid) {
+                    eprintln!("Kiwix mobile intake: removing a duplicate copy failed: {error}");
+                }
+            }
+            Ok(json!({"books":books.iter().map(Book::shell_value).collect::<Vec<_>>(),"errors":[]}))
+        }).await
+    }
+    /// Remove the staged copy of one archive whose verification was cancelled,
+    /// and then its attempt folder if that is now empty. Only a copy inside
+    /// this app's own `archives/mobile-imports-v1/<uuid>/` is touched, never
+    /// one a library entry points at, and only the exact files of that
+    /// archive (`remove_duplicate_intake_copy` proves the cohort and its
+    /// identity). Anything that cannot be proved stays. Off the async runtime.
+    #[cfg(any(mobile, test))]
+    fn discard_cancelled_staged_copy(&self, path: &str) {
+        let Ok(path) = std::fs::canonicalize(path) else { return };
+        let Some(attempt) = path.parent() else { return };
+        let owned_attempt = attempt.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name)
+        });
+        let staging = std::fs::canonicalize(self.store.data_dir().join("archives").join("mobile-imports-v1"));
+        if !owned_attempt || staging.ok().as_deref() != attempt.parent() {
+            return;
+        }
+        let Ok(state) = self.store.read() else { return };
+        if state.books.iter().any(|book| Path::new(&book.path) == path) {
+            return;
+        }
+        drop(state);
+        let Some(text) = path.to_str() else { return };
+        let uuid = match Archive::open(&path).and_then(|archive| archive.metadata()) {
+            Ok(metadata) => metadata.id,
+            Err(_) => return,
+        };
+        if let Err(error) = crate::library_files::remove_duplicate_intake_copy(text, &uuid) {
+            eprintln!("Kiwix import: removing a cancelled staged copy failed: {error}");
+            return;
+        }
+        // `remove_dir` removes only an empty directory: other copies of the
+        // same attempt (an admitted one, say) keep it in place.
+        let _ = std::fs::remove_dir(attempt);
+    }
+    /// Intake copies whose existing entry for the same archive cannot be
+    /// opened any more (a removed card, a revoked provider grant, a file gone
+    /// from app storage), with the installation each one replaces. Runs off
+    /// the async runtime: a provider probe can block.
+    #[cfg(any(mobile, test))]
+    fn intake_replacements(&self, books: &[Book]) -> Result<Vec<(Book, String)>, String> {
+        let state = self.store.read()?;
+        let mut replacements = Vec::new();
+        for book in books {
+            let Some(existing) = state.books.iter().find(|existing| existing.metadata.id == book.metadata.id) else {
+                continue;
+            };
+            if Path::new(&existing.path) == Path::new(&book.path) {
+                continue;
+            }
+            let unusable = if existing.source_reference.is_some() {
+                !existing.available || crate::archive_source::retain(existing).is_err()
+            } else {
+                #[cfg(mobile)]
+                { self.mobile_archive_unusable(existing) }
+                #[cfg(not(mobile))]
+                { !Path::new(&existing.path).is_file() }
+            };
+            if unusable {
+                replacements.push((book.clone(), existing.installation_id.clone()));
+            }
+        }
+        Ok(replacements)
+    }
+    /// Point a library entry at a verified file of the same archive: a new
+    /// installation (reader storage of the old one is dropped, as for any
+    /// relink), the old installation's readers, cache and per-installation
+    /// work retired. `expected` refuses if the entry changed since the caller
+    /// decided. The caller has refused an active torrent share.
+    async fn relink_installation(
+        self: &Arc<Self>,
+        id: &str,
+        mut replacement: Book,
+        label: &str,
+        expected: Option<&str>,
+    ) -> Result<Book, String> {
+        let _source_guards = self.localswarm_source_mutation(Some(id)).await?;
+        // A selected share pins its archive handles. Hold the slot for
+        // the whole mutation (after the source guard, matching the
+        // removal path's order) so a start cannot slip between this
+        // check and the store update and then serve the old archive.
+        let sharing = self.sharing.lock().await;
+        if Self::selected_share_serves(&sharing, id) {
+            return Err("Stop sharing this archive before relinking it".into());
+        }
+        // Reader acquisition, authenticated writes, and principal
+        // retirement share this lock: no stale listener can commit later.
+        let mut readers = self.readers.lock().await;
+        self.ensure_window_active(label)?;
+        let old = self.store.book(id)?.ok_or("Unknown archive")?;
+        if expected.is_some_and(|expected| expected != old.installation_id) {
+            return Err("Archive installation changed while relinking".into());
+        }
+        replacement.installation_id = store::new_installation_id();
+        replacement.added_at.clone_from(&old.added_at);
+        self.store.update(|state| {
+            let existing = state
+                .books
+                .iter_mut()
+                .find(|existing| {
+                    existing.metadata.id == id
+                        && existing.installation_id == old.installation_id
+                })
+                .ok_or("Archive installation changed while relinking")?;
+            *existing = replacement.clone();
+            state.reader_storage.remove(&old.installation_id);
+            Ok(())
+        })?;
+        retire_readers(&mut readers, Some(&old.installation_id)).await?;
+        self.forget_installation(&old.installation_id);
+        self.invalidate(id);
+        self.notify_library_changed();
+        #[cfg(mobile)]
+        {
+            drop(readers);
+            if let Some(reference) = old.source_reference {
+                if !self.store.retains_provider_reference(&reference.reference)? {
+                    blocking(move || crate::provider_reference::forget_registered(&reference)).await?;
+                }
+            }
+            self.mobile_apply_archive_backup_async().await?;
+        }
+        Ok(replacement)
+    }
+    /// Garbage-collect spelling dictionaries no library entry can use (removed
+    /// or relinked books, changed files, interrupted builds), at most hourly.
+    /// Skipped entirely while any entry is unavailable, so a dictionary on a
+    /// temporarily missing volume survives; the manager itself skips while a
+    /// build or load runs. Called off the async runtime.
+    fn sweep_spelling_cache(&self, state: &store::State) {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+        if !self.spelling.cache_present() || state.books.iter().any(|book| !book.available) {
+            return;
+        }
+        {
+            let Ok(mut swept) = self.spelling_swept_at.lock() else { return };
+            if swept.is_some_and(|at| at.elapsed() < INTERVAL) {
+                return;
+            }
+            *swept = Some(std::time::Instant::now());
+        }
+        // Each key needs the retained files' identity, exactly as a dictionary
+        // lookup computes it. If any entry cannot be identified, sweep nothing.
+        let live = state
+            .books
+            .iter()
+            .map(|book| {
+                crate::library_files::archive_content_identity(book).and_then(|content| {
+                    crate::spelling::Identity::from_content(&content, &book.metadata, &book.installation_id)
+                })
+            })
+            .collect::<Result<Vec<_>, String>>();
+        let Ok(live) = live else { return };
+        if let Err(error) = self.spelling.sweep(&live) {
+            eprintln!("Spelling cache cleanup: {error}");
+        }
+    }
+    /// Article-PDF scratch of an earlier process that was killed mid-export
+    /// holds a captured article (with any text typed into it). Remove what is
+    /// stale once per run, detached; exports also sweep before they start.
+    fn start_pdf_scratch_sweep(self: &Arc<Self>) {
+        let Some(app) = self.app.lock().ok().and_then(|app| app.clone()) else { return };
+        if self.pdf_scratch_swept.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        tauri::async_runtime::spawn(async move {
+            #[cfg(target_os = "android")]
+            let cache = {
+                use tauri_plugin_kiwix_mobile::MobileExt;
+                // The same native root the export uses (see pdf_export.rs).
+                let Ok(metadata) = app.kiwix_mobile().call("storageRoot", json!({})).await else { return };
+                let Some(path) = metadata.get("cachePath").and_then(Value::as_str).map(PathBuf::from) else { return };
+                path
+            };
+            #[cfg(not(target_os = "android"))]
+            let Ok(cache) = tauri::Manager::path(&app).app_cache_dir() else { return };
+            if !cache.is_absolute() {
+                return;
+            }
+            let report: crate::native_pdf::Report = Arc::new(move |message| {
+                eprintln!("Kiwix PDF cleanup: {message}");
+                if let Some(service) = weak.upgrade() {
+                    service.note_startup_warning(message.chars().take(1024).collect());
+                    service.notify_library_changed();
+                }
+            });
+            let root = cache.join("article-pdf");
+            let _ = tokio::task::spawn_blocking(move || crate::native_pdf::sweep_stale(&root, &report)).await;
+        });
+    }
     fn forget_installation(&self, installation_id: &str) {
         if let Err(error) = self.spelling.retire_installation(installation_id) {
             eprintln!("Stopping the removed installation's spelling index: {error}");
@@ -2176,7 +2867,19 @@ impl Service {
         .await?;
         let key = format!("{label}:{book_id}");
         let mut readers = self.readers.lock().await;
-        if fresh {
+        // A listener whose archive files changed in place or became unreadable
+        // fails every request; reopening the book must not hand it back.
+        let stale = match readers.get(&key) {
+            Some(reader) if !fresh => {
+                let served = reader.archive_handle();
+                blocking(move || Ok(served
+                    .upgrade()
+                    .is_none_or(|archive| archive.retained_unchanged().is_err())))
+                .await?
+            }
+            _ => false,
+        };
+        if fresh || stale {
             if let Some(reader) = readers.remove(&key) { reader.shutdown().await?; }
         }
         self.ensure_window_active(label)?;
@@ -2325,6 +3028,69 @@ impl Service {
         }
         Ok(None)
     }
+
+    /// Hold the privacy read lease while the updater downloads its artifact.
+    /// Installation admission is deliberately not part of this lease: ordinary
+    /// commands may keep running, and the download must never wait for the
+    /// install writer while holding the privacy lock.
+    #[cfg(desktop)]
+    pub(crate) async fn update_download_lease(
+        &self,
+    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.privacy_gate.clone().read_owned().await
+    }
+
+    /// Hand the download lease back for installation. The download's privacy
+    /// lease is dropped first, then the install writer is acquired, then a
+    /// fresh privacy read lease is taken for the install itself. That is the
+    /// documented `admission` before `privacy` order: waiting for the install
+    /// writer while still holding privacy would deadlock `save_settings`,
+    /// which holds an admission read while waiting for the privacy writer.
+    /// Callers must recheck retirement, generation, settings, the pending
+    /// artifact and the install blocker after this returns.
+    #[cfg(desktop)]
+    pub(crate) async fn update_install_handoff(
+        &self,
+        download: tokio::sync::OwnedRwLockReadGuard<()>,
+    ) -> (
+        tokio::sync::OwnedRwLockWriteGuard<()>,
+        tokio::sync::OwnedRwLockReadGuard<()>,
+    ) {
+        drop(download);
+        let installation = self.update_admission.install().await;
+        let privacy = self.privacy_gate.clone().read_owned().await;
+        (installation, privacy)
+    }
+
+    /// Compare the caller's privacy generation with the live one. Installation
+    /// uses this again after the download handoff, under the install writer.
+    #[cfg(desktop)]
+    pub(crate) fn ensure_update_generation(
+        &self,
+        generation: Option<u64>,
+    ) -> Result<(), String> {
+        let generation = generation.ok_or(
+            "This window's session has expired. Reopen the window to continue",
+        )?;
+        if generation != self.launch_generation() {
+            return Err("Browsing session expired after a privacy transition".into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn update_privacy_gate(&self) -> Arc<tokio::sync::RwLock<()>> {
+        self.privacy_gate.clone()
+    }
+
+    /// Test observation only: a settings save holds its serial across the
+    /// privacy writer, so this becomes true once `save_settings` has taken its
+    /// admission read and is waiting for (or holding) the policy writer.
+    #[cfg(test)]
+    pub(crate) fn settings_save_in_flight(&self) -> bool {
+        self.settings_writes.try_lock().is_err()
+    }
+
     async fn operation(self: Arc<Self>, command: &str, args: Value) -> Result<Value, String> {
         if matches!(command, "save_pdf" | "mobile_save_pdf" | "share_pdf" | "print_pdf") {
             let job = self.admit_pdf(command, &args)?;
@@ -2406,6 +3172,12 @@ impl Service {
             let label = args.get("__windowLabel").and_then(Value::as_str).unwrap_or("main");
             return self.search_control(label, command, &args);
         }
+        // Cancelling an in-flight desktop update download must never queue
+        // behind a privacy writer waiting for that download's read lease.
+        #[cfg(desktop)]
+        if command == "update_cancel" {
+            return Ok(Value::Bool(crate::update::cancel_download()));
+        }
         let label = args
             .get("__windowLabel")
             .and_then(Value::as_str)
@@ -2454,14 +3226,13 @@ impl Service {
         ) {
             self.ensure_window_active(label)?;
         }
-        // Always take update admission before transfer/privacy locks. Updater
-        // installation and newly admitted archive writers must not cross.
-        #[cfg(desktop)]
-        let update_installation = if command == "update_install" {
-            Some(self.update_admission.install().await)
-        } else { None };
-        #[cfg(not(desktop))]
-        let update_installation = None;
+        // Update installation admission is not taken here. The updater
+        // downloads under only the privacy read lease (see
+        // `update::install`), then drops it before acquiring the install
+        // writer. Taking the install writer while the command already holds
+        // privacy would invert the documented admission-before-privacy order
+        // and deadlock against `save_settings`, which holds an admission read
+        // while it waits for the privacy writer.
         let _update_admission = if matches!(command,
             "save_settings" | "import_archives" | "scan_folder" | "migrate_library"
             | "move_archives" | "recover_migrations" | "library_maintenance"
@@ -2470,7 +3241,7 @@ impl Service {
             | "prepare_download_cleanup" | "retry_import" | "remove_book" | "relink_book"
             | "start_download" | "resume_download" | "pause_download" | "cancel_download"
             | "delete_download_files" | "remove_download_history" | "forget_download_record"
-            | "torrent_seeding" | "share_torrent" | "torrent_job" | "torrent_metadata" | "torrent_limits"
+            | "torrent_seeding" | "share_torrent" | "torrent_job" | "torrent_metadata"
             | "localswarm_discovery" | "localswarm_download" | "localswarm_seed" | "localswarm_status"
             | "localswarm_share_all" | "localswarm_stop_library"
             | "shared_library_browse" | "shared_library_download" | "sharing_start" | "sharing_stop"
@@ -2478,7 +3249,7 @@ impl Service {
             | "map_delete_download" | "map_remove_history" | "map_forget_recovery" | "map_clear_cache"
             | "mobile_library_root_set" | "library_files_relocate"
             | "edition_prepare" | "edition_download" | "edition_status" | "edition_commit"
-            | "edition_cancel" | "edition_rollback"
+            | "edition_cancel" | "edition_rollback" | "edition_discard_original"
         ) {
             Some(self.update_admission.admit().await)
         } else { None };
@@ -2488,7 +3259,7 @@ impl Service {
             || (command == "remove_book" && args.get("cleanupSource").is_some())
             || command == "prepare_download_cleanup"
             || matches!(command, "mobile_library_root_set" | "library_files_relocate")
-            || matches!(command, "edition_cancel" | "edition_commit" | "edition_rollback")
+            || matches!(command, "edition_cancel" | "edition_commit" | "edition_rollback" | "edition_discard_original")
         {
             Some(self.mobile.transfer_gate.lock().await)
         } else {
@@ -2505,6 +3276,17 @@ impl Service {
             self.ensure_running()?;
             self.validate_settings_patch(&args)?;
         }
+        let presentation_save = command == "save_settings"
+            && args.get("settings").and_then(Value::as_object)
+                .is_some_and(presentation_settings_only);
+        // Serialize settings transactions with each other. Presentation-only
+        // saves do not take the privacy writer, so a long import cannot make a
+        // font-size change block every reader command behind it.
+        let _settings_serial = if command == "save_settings" {
+            Some(self.settings_writes.lock().await)
+        } else {
+            None
+        };
         let retire_localswarm = command == "localswarm_stop" ||
             (command == "save_settings" && args.get("settings").is_some_and(|settings| {
                 settings.get("privateMode") == Some(&Value::Bool(true))
@@ -2531,6 +3313,9 @@ impl Service {
             self.mobile.wake.notify_waiters();
         }
         if retire_searches { self.retire_searches(None); }
+        // A manual or monitored import verifies under a read lease; stop it so
+        // the writer below is not held for a whole-archive checksum.
+        let import_cutover = retire_private_work.then(|| ImportCutover::begin(self.as_ref()));
         if retire_private_work { self.retire_private_sync(); }
         if retire_private_work { self.integrity.retire().await; }
         if retire_private_work { self.cancel_pdf_jobs(None); }
@@ -2538,11 +3323,15 @@ impl Service {
             Some(LocalSwarmRetirement { service: self.as_ref(), retired: retire_localswarm })
         } else { None };
         if retire_localswarm { self.nearby_retire().await?; }
-        let _mode_writer = if matches!(command, "save_settings" | "localswarm_stop" | "kokoro_delete") {
+        let _mode_writer = if matches!(command, "localswarm_stop" | "kokoro_delete")
+            || (command == "save_settings" && !presentation_save)
+        {
             Some(self.privacy_gate.write().await)
         } else {
             None
         };
+        // Every import that saw the cancelled token has released its lease.
+        drop(import_cutover);
         // Evaluate the voice cutover under the writer. Two overlapping settings
         // saves can change the effective policy after the preliminary check.
         if command == "save_settings" && args.get("settings").is_some_and(|settings|
@@ -2553,7 +3342,11 @@ impl Service {
         if retire_private_work {
             self.integrity.cancel_and_wait(true).await?;
         }
-        let _mode_guard = if matches!(command, "save_settings" | "localswarm_stop" | "kokoro_delete" | "sensor_location" | "catalog" | "catalog_facets" | "catalog_torrent" | "find_updates" | "map_recipe_metadata" | "map_prepare" | "shared_library_browse") {
+        let _mode_guard = if command == "save_settings" && presentation_save {
+            // A reader lease excludes policy cutovers without queueing behind
+            // imports or other readers.
+            Some(self.privacy_gate.read().await)
+        } else if matches!(command, "save_settings" | "localswarm_stop" | "kokoro_delete" | "sensor_location" | "catalog" | "catalog_facets" | "catalog_torrent" | "find_updates" | "update_install" | "map_recipe_metadata" | "map_prepare" | "shared_library_browse") {
             None
         } else {
             Some(self.privacy_gate.read().await)
@@ -2646,7 +3439,7 @@ impl Service {
             let policy = self.store.settings()?;
             Some((self.launch_generation(), policy.private_mode, policy.read_only))
         } else { None };
-        let result = self.clone().dispatch_inner(command, args, update_installation).await;
+        let result = self.clone().dispatch_inner(command, args).await;
         if let Some((epoch, private, read_only)) = previous_policy {
             if self.launch_generation() != epoch {
                 if !self.store.settings().is_ok_and(|s| (s.private_mode, s.read_only) == (private, read_only)) {
@@ -2689,6 +3482,7 @@ impl Service {
             if let Err(error) = self.mobile_local_transfer_update_locked().await {
                 crate::mobile::error(&self, "local-transfers", error);
             }
+            self.mobile.transfer_signal_generation.fetch_add(1, Ordering::SeqCst);
             self.mobile.wake.notify_waiters();
         }
         // Location and catalog waits hold no global lease. Their diagnostics
@@ -3095,7 +3889,8 @@ impl Service {
             if let Some(app) = app {
                 use tauri::Emitter;
                 let _ = app.emit("kiwix-speech-model", json!({
-                    "state": if success { "installed" } else { "error" },
+                    // A download stopped on request ends quietly, not as a fault.
+                    "state": if success { "installed" } else if control.cancelled() { "cancelled" } else { "error" },
                     "error": result.err(),
                     "voices": if success { kokoro::voice_entries() } else { Vec::<Value>::new() },
                 }));
@@ -3294,6 +4089,10 @@ impl Service {
     pub async fn shutdown(&self) -> Result<(), String> {
         let mut errors = Vec::new();
         self.stopping.store(true, Ordering::SeqCst);
+        // Before any join below (the folder watcher's included): a running
+        // verification stops at its next read and registers nothing. The
+        // token is never replaced once stopping is set.
+        self.cancel_imports();
         #[cfg(desktop)]
         self.agent_connector_stop();
         self.retire_private_sync();
@@ -3368,6 +4167,7 @@ impl Service {
                 errors.push(format!("Stopping LocalSwarm: {error}"));
             }
         }
+        crate::maps::clear_recipe_cache();
         let maps = self.maps.lock().unwrap_or_else(|error| {
             errors.push("Map manager unavailable".into());
             error.into_inner()
@@ -3419,6 +4219,10 @@ impl Service {
         }
         if let Err(error) = crate::native_pdf::retry_cleanup() {
             errors.push(error);
+        }
+        // The last reading-position refresh may still be coalesced in memory.
+        if let Err(error) = self.store.flush_browsing() {
+            errors.push(format!("Writing the last reading position: {error}"));
         }
         if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) }
     }
@@ -3501,10 +4305,10 @@ fn mutation_command(command: &str) -> bool {
             | "localswarm_stop"
             | "torrent_seeding"
             | "share_torrent"
-            | "torrent_limits"
             | "find_updates"
             | "edition_prepare" | "edition_download" | "edition_status"
             | "edition_commit" | "edition_cancel" | "edition_rollback"
+            | "edition_discard_original"
             | "map_prepare"
             | "map_start"
             | "map_status"
@@ -3605,6 +4409,33 @@ fn read_saved(store: &Store, relative: &str) -> Result<Value, String> {
     }
     Ok(saved)
 }
+/// Which archive a cancelled manual import was: its UUID when the file still
+/// opens (a retry from another copy is the same archive), else its path.
+fn cancelled_import_key(path: &str) -> String {
+    if let Ok(metadata) = Archive::open(Path::new(path)).and_then(|archive| archive.metadata()) {
+        return metadata.id;
+    }
+    std::fs::canonicalize(path)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| path.to_owned())
+}
+
+/// The device number of a monitored folder (Unix), which changes when a
+/// volume is mounted on it or taken away.
+#[cfg(desktop)]
+fn watched_directory_device(directory: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(directory).ok().map(|metadata| metadata.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = directory;
+        None
+    }
+}
+
 /// List direct-child archive candidates without following symlinks. An
 /// incomplete observation cannot authorize retiring any library installation.
 #[cfg(desktop)]

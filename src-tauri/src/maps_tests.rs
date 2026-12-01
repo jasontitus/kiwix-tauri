@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for `maps`, kept beside it rather than inline.
+#![forbid(unsafe_code)]
 use super::*;
 
 struct Fixture {
@@ -36,6 +37,7 @@ impl Fixture {
             total: self.bytes.len() as u64,
             incoming: 0,
             incoming_total: 0,
+            speed: 0,
             error: None,
             path: None,
             history_dismissed: false,
@@ -46,6 +48,7 @@ impl Fixture {
             blocks_total: None, blocks_ready: None, blocks_downloaded: None, decision: None,
             resumable: false, resume: None, published: None,
             can_remove_from_list: false,
+            recovery_paths: Vec::new(),
         };
         persist(&manager.inner.state_path, &job).unwrap();
         {
@@ -263,6 +266,11 @@ async fn deleting_a_paused_map_requires_unreserved_owned_identity_and_preserves_
     let before = fs::read(&partial).unwrap();
     assert!(manager.delete_download("offline-fixture").is_err());
     assert_eq!(fs::read(&partial).unwrap(), before);
+    // A library reservation is retryable and proves nothing about the file:
+    // the owned record must stay reclaimable instead of becoming a warning.
+    let refused = manager.status().unwrap().unwrap();
+    assert!(refused.owned_partial.is_some() && refused.resume.is_some());
+    assert!(refused.recovery_records.is_empty() && refused.recovery_paths.is_empty());
     fixture.store.update(|state| { state.books.clear(); Ok(()) }).unwrap();
     let sentinel = manager.inner.cache.join("unrelated-cache-entry");
     fs::write(&sentinel, b"shared-cache-must-stay").unwrap();
@@ -271,6 +279,663 @@ async fn deleting_a_paused_map_requires_unreserved_owned_identity_and_preserves_
     assert!(manager.status().unwrap().is_none());
     assert_eq!(fs::read(sentinel).unwrap(), b"shared-cache-must-stay");
     assert_eq!(fs::read(source).unwrap(), fixture.bytes);
+}
+
+fn start_another_region(manager: &MapManager, fixture: &Fixture) -> Result<MapJob, String> {
+    manager.start(
+        "https://offline-fixture.invalid/index.json".into(), "https://offline-fixture.invalid/".into(),
+        "another-region".into(), "fr".into(), fixture.root.join("next-output"), Vec::new(), None, None,
+    )
+}
+
+/// Make the paused map's retained prefix impossible to prove or reach, the way
+/// a moved folder or a rewriting sync tool does. Returns where the original
+/// bytes now live and, if one took its place, the foreign file at the old path.
+fn orphan_partial(fixture: &Fixture, partial: &Path, change: &str) -> (PathBuf, Option<PathBuf>) {
+    let output = partial.parent().unwrap();
+    let name = partial.file_name().unwrap();
+    match change {
+        "folder recreated" => {
+            let moved = fixture.root.join("moved-output");
+            fs::rename(output, &moved).unwrap();
+            fs::create_dir(output).unwrap();
+            (moved.join(name), None)
+        }
+        "folder missing" => {
+            let moved = fixture.root.join("moved-output");
+            fs::rename(output, &moved).unwrap();
+            (moved.join(name), None)
+        }
+        "file replaced" => {
+            let original = fixture.root.join("retained-original.part");
+            fs::rename(partial, &original).unwrap();
+            fs::write(partial, b"not written by this download").unwrap();
+            (original, Some(partial.to_path_buf()))
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Nothing but the map's own output directory entries, hidden ones included.
+fn entries(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(directory).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn deleting_a_map_whose_folder_is_unreachable_keeps_it_until_delete_can_finish() {
+    let fixture = Fixture::new();
+    let (manager, partial, paused) = paused_output(&fixture).await;
+    let prefix = fs::read(&partial).unwrap();
+    let output = partial.parent().unwrap().to_path_buf();
+    let (moved, _) = orphan_partial(&fixture, &partial, "folder missing");
+    // The retained checkpoint still vetoes another map until it is given up.
+    assert!(start_another_region(&manager, &fixture).unwrap_err().contains("previous map download"));
+    // Delete could not remove the file: it says so, where it is, and why.
+    let error = manager.delete_download(&paused.id).unwrap_err();
+    assert!(error.contains("was kept at") && error.contains(partial.to_str().unwrap()), "{error}");
+    assert!(error.ends_with("Its folder cannot be opened right now. If it is on a drive that is not connected, reconnect it and press Delete again. If the folder is gone, dismiss this warning"), "{error}");
+    assert!(!error.contains("os error") && !error.contains("FileIdentity"), "{error}");
+    let kept = manager.status().unwrap().expect("a download with kept files stays listed");
+    assert_eq!(kept.status, "cancelled");
+    assert!(kept.resume.is_none() && kept.owned_partial.is_none() && !kept.resumable);
+    assert_eq!(kept.recovery_paths, vec![partial.to_string_lossy().into_owned()]);
+    assert!(kept.error.as_deref().is_some_and(|text|
+        text.contains("could not be cleaned up") && !text.contains("os error")
+            && text.contains(&format!("{} (Its folder cannot be opened right now.", partial.display()))));
+    assert!(!kept.can_remove_from_list);
+    assert_eq!(fs::read(&moved).unwrap(), prefix);
+    // Still unreachable: the retry fails the same way and nothing is forgotten.
+    assert!(manager.delete_download(&paused.id).unwrap_err().contains(partial.to_str().unwrap()));
+    assert_eq!(manager.status().unwrap().unwrap().recovery_records.len(), 1);
+    // The kept record is durable. Once the folder is back, the same button
+    // finishes the job: the proven partial is removed and no warning remains.
+    drop(manager);
+    let manager = MapManager::new(fixture.root.join("state"), fixture.store.clone()).unwrap();
+    assert_eq!(manager.status().unwrap().unwrap().recovery_records.len(), 1);
+    fs::rename(moved.parent().unwrap(), &output).unwrap();
+    assert_eq!(fs::read(&partial).unwrap(), prefix);
+    manager.delete_download(&paused.id).unwrap();
+    assert!(entries(&output).is_empty(), "{:?}", entries(&output));
+    assert!(manager.status().unwrap().is_none());
+    start_another_region(&manager, &fixture).unwrap();
+    manager.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn deleting_a_map_whose_folder_was_replaced_says_so_once_and_keeps_reporting_it() {
+    let fixture = Fixture::new();
+    let (manager, partial, paused) = paused_output(&fixture).await;
+    let prefix = fs::read(&partial).unwrap();
+    let output = partial.parent().unwrap().to_path_buf();
+    let (moved, _) = orphan_partial(&fixture, &partial, "folder recreated");
+    let error = manager.delete_download(&paused.id).unwrap_err();
+    assert!(error.contains("moved or replaced") && !error.contains("Delete the map download"), "{error}");
+    // A different, empty folder at the same path proves nothing about the
+    // file. Delete has nothing it may remove, so it does not fail again, and
+    // it never concludes from the path alone that the file is gone.
+    for _ in 0..2 {
+        manager.delete_download(&paused.id).unwrap();
+        let kept = manager.status().unwrap().expect("the record is never forgotten on path evidence");
+        assert_eq!(kept.recovery_paths, vec![partial.to_string_lossy().into_owned()]);
+        assert!(kept.error.as_deref().is_some_and(|text| text.contains("moved or replaced")));
+        assert!(!kept.can_remove_from_list);
+    }
+    assert!(entries(&output).is_empty());
+    assert_eq!(fs::read(&moved).unwrap(), prefix);
+    // Once the journaled folder is back at its path, Delete can prove the file.
+    fs::remove_dir(&output).unwrap();
+    fs::rename(moved.parent().unwrap(), &output).unwrap();
+    manager.delete_download(&paused.id).unwrap();
+    assert!(entries(&output).is_empty());
+    assert!(manager.status().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_recreated_mount_point_never_makes_delete_forget_the_partial_on_the_absent_volume() {
+    let fixture = Fixture::new();
+    let (manager, partial, paused) = paused_output(&fixture).await;
+    let prefix = fs::read(&partial).unwrap();
+    let output = partial.parent().unwrap().to_path_buf();
+    // The volume goes away and an unattended cancel has to keep the partial.
+    let (absent, _) = orphan_partial(&fixture, &partial, "folder missing");
+    manager.cancel().await.unwrap();
+    let cancelled = manager.status().unwrap().unwrap();
+    assert!(cancelled.error.as_deref().is_some_and(|text|
+        text.contains("reconnect it and delete this download. If the folder is gone, dismiss this warning")), "{:?}", cancelled.error);
+    // Something recreates the mount point on the local disk, as starting
+    // another map there would: same path, empty, a different directory.
+    fs::create_dir_all(&output).unwrap();
+    assert!(!record_vanished(&cancelled.recovery_records[0]));
+    manager.delete_download(&paused.id).unwrap();
+    let kept = manager.status().unwrap().expect("the multi-gigabyte partial is on the absent volume");
+    assert_eq!(kept.recovery_records.len(), 1);
+    assert_eq!(kept.recovery_paths, vec![partial.to_string_lossy().into_owned()]);
+    assert!(kept.error.as_deref().is_some_and(|text| text.contains("moved or replaced")));
+    assert_eq!(fs::read(&absent).unwrap(), prefix);
+    // The volume is mounted again over that path: now it is provably ours.
+    fs::remove_dir(&output).unwrap();
+    fs::rename(absent.parent().unwrap(), &output).unwrap();
+    manager.delete_download(&paused.id).unwrap();
+    assert!(entries(&output).is_empty());
+    assert!(manager.status().unwrap().is_none());
+}
+
+#[test]
+fn a_record_is_gone_only_when_its_journaled_folder_holds_none_of_its_names() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    let mut record = fixture.publication_checkpoint(&manager, &destination);
+    let partial = destination.join(&record.name);
+    assert!(!record_vanished(&record), "its partial is there");
+    let elsewhere = fixture.root.join("elsewhere.part");
+    fs::rename(&partial, &elsewhere).unwrap();
+    assert!(record_vanished(&record), "the journaled folder holds neither name");
+    let published = destination.join(&record.publication.as_ref().unwrap().name);
+    fs::write(&published, b"anything at the publication name").unwrap();
+    assert!(!record_vanished(&record));
+    fs::remove_file(&published).unwrap();
+    record.capture = Some(PartialCapture {
+        name: format!(".streetzim-cleanup-{}", Uuid::new_v4()),
+        identity: record.directory_identity.clone(), size: 0,
+    });
+    fs::create_dir(destination.join(&record.capture.as_ref().unwrap().name)).unwrap();
+    assert!(!record_vanished(&record), "its cleanup capability may hold the file");
+    fs::remove_dir(destination.join(&record.capture.as_ref().unwrap().name)).unwrap();
+    assert!(record_vanished(&record));
+    // The same empty path under any other directory identity proves nothing.
+    fs::rename(&destination, fixture.root.join("moved-output")).unwrap();
+    assert!(!record_vanished(&record), "unreachable");
+    fs::create_dir(&destination).unwrap();
+    assert!(!record_vanished(&record), "a different folder");
+}
+
+#[tokio::test]
+async fn delete_removes_a_proven_partial_carried_from_an_earlier_download_and_nothing_beside_it() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("earlier-output");
+    // An earlier download's partial, with the inode that download journaled.
+    let carried = fixture.interrupted_partial(&manager, &destination);
+    let partial = destination.join(&carried.name);
+    // Files beside it that no journal vouches for, one of them partial-named.
+    let lookalike = destination.join(format!(".streetzim-{}.part", Uuid::new_v4()));
+    fs::write(&lookalike, b"partial-named, never journaled").unwrap();
+    let document = destination.join("notes.txt");
+    fs::write(&document, b"the user's own file").unwrap();
+    {
+        let mut state = manager.inner.state.lock().unwrap();
+        state.active = None;
+        let job = state.job.as_mut().unwrap();
+        job.status = "failed".into();
+        job.owned_partial = None;
+        job.recovery_records.push(carried);
+        persist(&manager.inner.state_path, job).unwrap();
+    }
+    let next = start_another_region(&manager, &fixture).unwrap();
+    assert_eq!(next.recovery_records.len(), 1, "the record follows the next download");
+    manager.cancel().await.unwrap();
+    assert!(partial.exists(), "cancel never reclaims a carried record");
+    manager.delete_download(&next.id).unwrap();
+    assert!(!partial.exists(), "the proven leftover is removed by another download's Delete");
+    assert_eq!(entries(&destination), {
+        let mut expected = vec![lookalike.file_name().unwrap().to_string_lossy().into_owned(), "notes.txt".to_owned()];
+        expected.sort();
+        expected
+    });
+    assert_eq!(fs::read(&lookalike).unwrap(), b"partial-named, never journaled");
+    assert_eq!(fs::read(&document).unwrap(), b"the user's own file");
+    assert!(manager.status().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_failed_cleanup_capture_does_not_strand_the_partial() {
+    let fixture = Fixture::new();
+    let (manager, partial, paused) = paused_output(&fixture).await;
+    let prefix = fs::read(&partial).unwrap();
+    // For example a Windows indexer still holding the file that was just closed.
+    manager.inner.fail_capture.store(true, std::sync::atomic::Ordering::SeqCst);
+    let error = manager.delete_download(&paused.id).unwrap_err();
+    assert!(error.contains(partial.to_str().unwrap())
+        && error.ends_with("It could not be removed just now. Press Delete again; if it keeps failing, free some space or close programs using that folder"), "{error}");
+    // The reclaim's own text and identities are for the log, not the card.
+    assert!(!error.contains("injected capture failure") && !error.contains("FileIdentity"), "{error}");
+    assert_eq!(fs::read(&partial).unwrap(), prefix, "the file never left its place");
+    let kept = manager.status().unwrap().unwrap();
+    assert_eq!(kept.recovery_paths, vec![partial.to_string_lossy().into_owned()]);
+    assert!(kept.error.as_deref().is_some_and(|text|
+        text.contains("could not be removed just now") && !text.contains("FileIdentity")));
+    assert!(kept.recovery_records[0].capture.is_some(), "the journaled capability is what the retry resumes");
+    manager.inner.fail_capture.store(false, std::sync::atomic::Ordering::SeqCst);
+    manager.delete_download(&paused.id).unwrap();
+    assert!(entries(partial.parent().unwrap()).is_empty(), "{:?}", entries(partial.parent().unwrap()));
+    assert!(manager.status().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_foreign_file_at_the_final_name_is_reported_once_and_never_called_a_partial_download() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    // Publication was journaled, then the partial left and another file took
+    // the map's final name: nothing there is provably this download's.
+    let record = fixture.publication_checkpoint(&manager, &destination);
+    let original = fixture.root.join("moved-original.part");
+    fs::rename(destination.join(&record.name), &original).unwrap();
+    let published = destination.join(&record.publication.as_ref().unwrap().name);
+    fs::write(&published, b"a map this download did not write").unwrap();
+    {
+        let mut state = manager.inner.state.lock().unwrap();
+        state.active = None;
+        let job = state.job.as_mut().unwrap();
+        job.status = "failed".into();
+        persist(&manager.inner.state_path, job).unwrap();
+    }
+    let error = manager.delete_download("offline-fixture").unwrap_err();
+    assert!(error.contains(published.to_str().unwrap())
+        && error.contains("could not be confirmed as the file this download wrote"), "{error}");
+    assert!(!error.contains("partial map download") && !error.contains("FileIdentity"), "{error}");
+    // No retry can change that, so Delete does not fail again or give advice
+    // that cannot work; the entry is only reported until it is dismissed.
+    for _ in 0..2 {
+        manager.delete_download("offline-fixture").unwrap();
+        let kept = manager.status().unwrap().expect("reported until dismissed");
+        assert_eq!(kept.recovery_paths, vec![published.to_string_lossy().into_owned()]);
+        assert!(kept.error.as_deref().is_some_and(|text| text.contains("could not be confirmed")
+            && !text.contains("free some space")), "{:?}", kept.error);
+    }
+    assert_eq!(fs::read(&published).unwrap(), b"a map this download did not write");
+    assert_eq!(fs::read(&original).unwrap(), fixture.bytes);
+    manager.forget_recovery(&published).unwrap();
+    manager.delete_download("offline-fixture").unwrap();
+    assert!(manager.status().unwrap().is_none());
+    assert_eq!(fs::read(&published).unwrap(), b"a map this download did not write");
+}
+
+#[tokio::test]
+async fn a_removed_cleanup_folder_is_reported_instead_of_failing_delete_forever() {
+    let fixture = Fixture::new();
+    let (manager, partial, paused) = paused_output(&fixture).await;
+    let prefix = fs::read(&partial).unwrap();
+    manager.inner.fail_capture.store(true, std::sync::atomic::Ordering::SeqCst);
+    manager.delete_download(&paused.id).unwrap_err();
+    manager.inner.fail_capture.store(false, std::sync::atomic::Ordering::SeqCst);
+    // The user tidies away the empty hidden folder the failed cleanup left.
+    let capability = manager.status().unwrap().unwrap().recovery_records[0].capture.clone().unwrap();
+    fs::remove_dir(partial.parent().unwrap().join(&capability.name)).unwrap();
+    for _ in 0..2 {
+        manager.delete_download(&paused.id).unwrap();
+        let kept = manager.status().unwrap().expect("reported until dismissed");
+        assert_eq!(kept.recovery_paths, vec![partial.to_string_lossy().into_owned()]);
+        assert!(kept.error.as_deref().is_some_and(|text| text.contains("could not be confirmed")
+            && !text.contains("free some space")), "{:?}", kept.error);
+    }
+    assert_eq!(fs::read(&partial).unwrap(), prefix);
+}
+
+/// A record whose cleanup already captured the partial into its capability.
+fn captured_partial(fixture: &Fixture, manager: &MapManager, destination: &Path) -> (OwnedPartial, PathBuf) {
+    let mut record = fixture.interrupted_partial(manager, destination);
+    let capability = format!(".streetzim-cleanup-{}", Uuid::new_v4());
+    fs::create_dir(destination.join(&capability)).unwrap();
+    let directory = MapDirectory::open(destination).unwrap();
+    record.capture = Some(PartialCapture {
+        name: capability.clone(),
+        identity: FileIdentity::of(&directory.directory.open_dir_nofollow(&capability).unwrap().dir_metadata().unwrap()),
+        size: fs::metadata(destination.join(&record.name)).unwrap().len(),
+    });
+    let captured = destination.join(&capability).join(&record.name);
+    fs::rename(destination.join(&record.name), &captured).unwrap();
+    (record, captured)
+}
+
+#[tokio::test]
+async fn an_interrupted_link_then_unlink_capture_never_leaks_the_partial_under_its_other_name() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    let (record, captured) = captured_partial(&fixture, &manager, &destination);
+    // Where a capture on a filesystem without an exclusive rename stops when
+    // it is interrupted after linking: the old name, renamed aside, still
+    // holds the same file.
+    let identity = record.identity.clone().unwrap();
+    let twin = destination.join(format!(".kiwix-renamed-{:x}-{:x}", identity.device, identity.inode));
+    fs::hard_link(&captured, &twin).unwrap();
+    let bystander = destination.join(".kiwix-renamed-0-0");
+    fs::write(&bystander, b"another file's leftover").unwrap();
+    {
+        let mut state = manager.inner.state.lock().unwrap();
+        state.active = None;
+        let job = state.job.as_mut().unwrap();
+        job.status = "failed".into();
+        job.owned_partial = None;
+        job.recovery_records.push(record);
+        persist(&manager.inner.state_path, job).unwrap();
+    }
+    manager.delete_download("offline-fixture").unwrap();
+    // Both names are gone, so the bytes are; nothing else was touched.
+    assert_eq!(entries(&destination), vec![".kiwix-renamed-0-0".to_owned()]);
+    assert_eq!(fs::read(&bystander).unwrap(), b"another file's leftover");
+    assert!(manager.status().unwrap().is_none());
+}
+
+#[test]
+fn a_leftover_name_of_a_file_that_is_not_ours_is_never_removed() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    // A capture was journaled, then the partial came back out and a different
+    // file took its public name. That file has a `.kiwix-renamed-…` second
+    // name of its own, exactly as an interrupted move of *it* would leave.
+    let (mut record, captured) = captured_partial(&fixture, &manager, &destination);
+    let public = destination.join(&record.name);
+    fs::rename(&captured, fixture.root.join("the-original.part")).unwrap();
+    fs::write(&public, b"a different file").unwrap();
+    let other = MapDirectory::open(&destination).unwrap().directory.symlink_metadata(&record.name).unwrap();
+    let other = FileIdentity::of(&other);
+    assert_ne!(Some(&other), record.identity.as_ref());
+    let twin = destination.join(format!(".kiwix-renamed-{:x}-{:x}", other.device, other.inode));
+    fs::hard_link(&public, &twin).unwrap();
+    let result = reclaim_partial(&mut record,
+        |record| manager.checkpoint_partial("offline-fixture", Some(record.clone())));
+    // Declined and put back, with both of its names intact; the record stays.
+    assert!(matches!(result, Ok(PartialRecovery::Refused(_))), "{result:?}");
+    assert_eq!(fs::read(&public).unwrap(), b"a different file");
+    assert_eq!(fs::read(&twin).unwrap(), b"a different file");
+    let restored = MapDirectory::open(&destination).unwrap().directory.symlink_metadata(&record.name).unwrap();
+    assert_eq!((FileIdentity::of(&restored), restored.nlink()), (other, 2));
+    assert!(record.capture.is_some());
+}
+
+#[test]
+fn a_capture_interrupted_before_the_old_name_was_retired_is_finished_by_the_same_move() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    let (mut record, captured) = captured_partial(&fixture, &manager, &destination);
+    // Interrupted right after linking: the public name is still this file.
+    let public = destination.join(&record.name);
+    fs::hard_link(&captured, &public).unwrap();
+    let mut finished = 0;
+    let result = reclaim_partial_with_capture(
+        &mut record,
+        |record| manager.checkpoint_partial("offline-fixture", Some(record.clone())),
+        // What the link-then-unlink move does when its destination already is
+        // the source file: it retires the source name. (This filesystem has an
+        // exclusive rename, so the real fallback is not reachable here.)
+        |from, name, to, target| {
+            let same = FileIdentity::of(&from.symlink_metadata(name).unwrap())
+                == FileIdentity::of(&to.symlink_metadata(target).unwrap());
+            assert!(same, "only asked to finish a move of the same file");
+            finished += 1;
+            from.remove_file(name).map_err(|error| error.to_string())
+        },
+    );
+    assert!(matches!(result, Ok(PartialRecovery::Reclaimed)), "{result:?}");
+    assert_eq!(finished, 1);
+    assert!(entries(&destination).is_empty(), "{:?}", entries(&destination));
+}
+
+#[test]
+fn a_partial_with_a_link_kiwix_did_not_make_is_never_unlinked_as_if_it_freed_the_bytes() {
+    for already_captured in [false, true] {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let destination = fixture.root.join("output");
+        let elsewhere = fixture.root.join("someone-elses-link");
+        let mut record = if already_captured {
+            let (record, captured) = captured_partial(&fixture, &manager, &destination);
+            fs::hard_link(&captured, &elsewhere).unwrap();
+            record
+        } else {
+            let record = fixture.interrupted_partial(&manager, &destination);
+            fs::hard_link(destination.join(&record.name), &elsewhere).unwrap();
+            record
+        };
+        let result = reclaim_partial(&mut record,
+            |record| manager.checkpoint_partial("offline-fixture", Some(record.clone())));
+        // Kept either way: declined before any capture, or captured, found to
+        // have a second name, and put back where it was.
+        assert!(matches!(result, Ok(PartialRecovery::Preserved | PartialRecovery::Refused(_))), "{result:?}");
+        assert_eq!(fs::read(destination.join(&record.name)).unwrap(), b"unverified interrupted output", "{already_captured}");
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"unverified interrupted output");
+    }
+}
+
+#[tokio::test]
+async fn a_partial_stuck_inside_its_cleanup_capability_is_reported_where_it_is() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    let mut record = fixture.interrupted_partial(&manager, &destination);
+    // A cleanup captured the entry, then could neither finish nor put it back.
+    let capability = format!(".streetzim-cleanup-{}", Uuid::new_v4());
+    fs::create_dir(destination.join(&capability)).unwrap();
+    let directory = MapDirectory::open(&destination).unwrap();
+    record.capture = Some(PartialCapture {
+        name: capability.clone(),
+        identity: FileIdentity::of(&directory.directory.open_dir_nofollow(&capability).unwrap().dir_metadata().unwrap()),
+        size: fs::metadata(destination.join(&record.name)).unwrap().len(),
+    });
+    let journaled = destination.join(&record.name);
+    let captured = destination.join(&capability).join(&record.name);
+    fs::rename(&journaled, &captured).unwrap();
+    {
+        let mut state = manager.inner.state.lock().unwrap();
+        state.active = None;
+        let job = state.job.as_mut().unwrap();
+        job.status = "failed".into();
+        job.owned_partial = None;
+        job.recovery_records.push(record.clone());
+        job.append_recovery_warning();
+        persist(&manager.inner.state_path, job).unwrap();
+    }
+    let status = manager.status().unwrap().unwrap();
+    assert_eq!(status.recovery_paths, vec![captured.to_string_lossy().into_owned()]);
+    assert!(status.error.as_deref().is_some_and(|text| text.contains(captured.to_str().unwrap())));
+    // Either spelling still names the record for a dismissal.
+    assert!(MapJob::recovery_path_matches(&record, &captured) && MapJob::recovery_path_matches(&record, &journaled));
+    assert!(!MapJob::recovery_path_matches(&record, &destination.join("something-else.part")));
+    // Delete resumes the journaled cleanup of the inode it can still prove.
+    manager.delete_download("offline-fixture").unwrap();
+    assert!(entries(&destination).is_empty(), "{:?}", entries(&destination));
+    assert!(manager.status().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn delete_reclaims_a_proven_partial_that_an_automatic_cancel_had_to_keep() {
+    let fixture = Fixture::new();
+    let (manager, partial, paused) = paused_output(&fixture).await;
+    let prefix = fs::read(&partial).unwrap();
+    let output = partial.parent().unwrap().to_path_buf();
+    let (moved, _) = orphan_partial(&fixture, &partial, "folder missing");
+    // Network retirement and mode changes cancel unattended. A kept file is
+    // recorded on the job, not reported as a cancellation that failed.
+    manager.cancel().await.unwrap();
+    let cancelled = manager.status().unwrap().unwrap();
+    assert_eq!(cancelled.status, "cancelled");
+    assert!(cancelled.resume.is_none() && cancelled.owned_partial.is_none());
+    assert_eq!(cancelled.recovery_paths, vec![partial.to_string_lossy().into_owned()]);
+    assert!(cancelled.error.as_deref().is_some_and(|text| text.contains("could not be cleaned up")));
+    manager.cancel().await.unwrap();
+    assert_eq!(fs::read(&moved).unwrap(), prefix, "cancel never retries a kept record");
+    assert_eq!(manager.status().unwrap().unwrap().recovery_records.len(), 1);
+    // The volume returns; the user's Delete removes what cancel could not.
+    fs::rename(moved.parent().unwrap(), &output).unwrap();
+    manager.cancel().await.unwrap();
+    assert_eq!(fs::read(&partial).unwrap(), prefix, "only explicit Delete reclaims a kept record");
+    manager.delete_download(&paused.id).unwrap();
+    assert!(entries(&output).is_empty(), "{:?}", entries(&output));
+    assert!(manager.status().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn cancelling_a_map_whose_partial_cannot_be_reclaimed_demotes_it_instead_of_failing_forever() {
+    for change in ["folder recreated", "file replaced"] {
+        let fixture = Fixture::new();
+        let (manager, partial, _) = paused_output(&fixture).await;
+        let prefix = fs::read(&partial).unwrap();
+        let (original, foreign) = orphan_partial(&fixture, &partial, change);
+        manager.cancel().await.unwrap();
+        let cancelled = manager.status().unwrap().unwrap();
+        assert_eq!(cancelled.status, "cancelled", "{change}");
+        assert!(cancelled.resume.is_none() && cancelled.owned_partial.is_none(), "{change}");
+        assert_eq!(cancelled.recovery_paths, vec![partial.to_string_lossy().into_owned()], "{change}");
+        assert!(cancelled.error.as_deref().is_some_and(|error| error.contains("could not be cleaned up")), "{change}");
+        assert_eq!(fs::read(&original).unwrap(), prefix, "{change}");
+        if let Some(foreign) = &foreign {
+            assert_eq!(fs::read(foreign).unwrap(), b"not written by this download", "{change}");
+        }
+        let next = start_another_region(&manager, &fixture).unwrap();
+        assert_eq!(next.recovery_records.len(), 1, "{change}");
+        manager.cancel().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_map_with_kept_files_reports_them_until_each_warning_is_dismissed() {
+    let fixture = Fixture::new();
+    let (manager, partial, paused) = paused_output(&fixture).await;
+    let (original, _) = orphan_partial(&fixture, &partial, "file replaced");
+    let prefix = fs::read(&original).unwrap();
+    // The call that has to keep something says so. The entry at that name is
+    // not the inode this download wrote, so nothing there is Kiwix's to remove:
+    // a repeated Delete has nothing left to do and only the warning remains.
+    let error = manager.delete_download(&paused.id).unwrap_err();
+    assert!(error.contains(partial.to_str().unwrap())
+        && error.contains("could not be confirmed as the file this download wrote"), "{error}");
+    manager.delete_download(&paused.id).unwrap();
+    let repeated = manager.status().unwrap().unwrap();
+    assert!(repeated.error.as_deref().is_some_and(|text| text.contains("could not be cleaned up")
+        && text.contains(&format!("{} (It could not be confirmed as the file this download wrote", partial.display()))));
+    // The IPC shape: exactly the strings `map_forget_recovery` takes as `path`,
+    // and nothing of the kind is written to the journal.
+    let status = serde_json::to_value(manager.status().unwrap().unwrap()).unwrap();
+    assert_eq!(status["recoveryPaths"], serde_json::json!([partial.to_str().unwrap()]));
+    assert_eq!(status["canRemoveFromList"], false);
+    assert!(status.get("etaSeconds").is_none());
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manager.inner.state_path).unwrap()).unwrap();
+    assert!(journal.get("recoveryPaths").is_none());
+    assert!(manager.remove_terminal(&paused.id).is_err(), "hiding the row would hide the kept file");
+    let reported = PathBuf::from(status["recoveryPaths"][0].as_str().unwrap());
+    manager.forget_recovery(&reported).unwrap();
+    assert!(manager.forget_recovery(&reported).is_err(), "a dismissed entry is gone");
+    // Dismissal never touches the file it stops reporting.
+    assert_eq!(fs::read(&partial).unwrap(), b"not written by this download");
+    assert_eq!(fs::read(&original).unwrap(), prefix);
+    let dismissed = manager.status().unwrap().unwrap();
+    assert!(dismissed.recovery_paths.is_empty() && dismissed.error.is_none());
+    assert!(dismissed.can_remove_from_list);
+    manager.delete_download(&paused.id).unwrap();
+    assert!(manager.status().unwrap().is_none());
+    start_another_region(&manager, &fixture).unwrap();
+    manager.cancel().await.unwrap();
+}
+
+#[test]
+fn a_journal_written_by_the_previous_build_loads_unchanged() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let recovery = fixture.interrupted_partial(&manager, &fixture.root.join("older-output"));
+    {
+        let mut state = manager.inner.state.lock().unwrap();
+        state.active = None;
+        let job = state.job.as_mut().unwrap();
+        job.status = "failed".into();
+        job.owned_partial = None;
+        job.recovery_records.push(recovery.clone());
+        persist(&manager.inner.state_path, job).unwrap();
+    }
+    // The previous build also journaled these two mid-download fields.
+    let mut journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manager.inner.state_path).unwrap()).unwrap();
+    journal["speed"] = 4096.into();
+    journal["etaSeconds"] = 77.into();
+    fs::write(&manager.inner.state_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+    drop(manager);
+    let restored = MapManager::new(fixture.root.join("state"), fixture.store.clone()).unwrap();
+    let job = restored.status().unwrap().unwrap();
+    assert_eq!((job.status.as_str(), job.speed), ("failed", 0));
+    assert_eq!(job.recovery_records, vec![recovery.clone()]);
+    assert_eq!(job.recovery_paths,
+        vec![recovery.destination.join(&recovery.name).to_string_lossy().into_owned()]);
+}
+
+#[tokio::test]
+async fn a_write_the_file_rejects_is_reported_before_any_counter_or_checkpoint_advances() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let record = fixture.interrupted_partial(&manager, &fixture.root.join("output"));
+    let path = record.destination.join(&record.name);
+    // A handle the operating system refuses to write through stands in for a
+    // full volume: the failure happens in Tokio's queued blocking write.
+    let read_only = || tokio::fs::File::from_std(fs::File::open(&path).unwrap());
+    let mut output = read_only();
+    assert!(write_observed(&mut output, b"rejected").await.unwrap_err().starts_with("Map write failed"));
+    // A raw write is acknowledged before the file has accepted it. A checkpoint
+    // taken then must fail instead of journaling bytes that are not on disk.
+    let mut output = read_only();
+    let _ = output.write_all(b"rejected").await;
+    let recipe = fixture.recipe();
+    let control = Control::new();
+    let blocks = BlockProgress::new(&recipe, &control).unwrap();
+    let failure = manager.checkpoint_output("offline-fixture", &mut output, "fingerprint", 8,
+        &Sha256::new(), &blocks).await.unwrap_err();
+    assert!(failure.message.starts_with("Map write failed"), "{}", failure.message);
+    assert!(failure.retain && !failure.checkpoint_current, "the failure path must not journal these bytes either");
+    let job = manager.status().unwrap().unwrap();
+    assert!(job.resume.is_none() && !job.resumable && job.written == 0);
+    assert_eq!(fs::read(&path).unwrap(), b"unverified interrupted output");
+}
+
+#[tokio::test]
+async fn a_block_served_without_the_network_clears_the_stale_transfer_rate() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    // An earlier block of this job came over the network at this rate.
+    manager.update("offline-fixture", |job| job.speed = 4_000_000);
+    let mut control = Control::new();
+    control.pause_after = Some(1024);
+    let url = checked_url("https://offline-fixture.invalid/base.zim").unwrap();
+    let result = manager.compose("offline-fixture", &control, fixture.recipe(),
+        url.as_str(), &url, &fixture.root.join("output"), vec![fixture.candidate()]).await;
+    assert_eq!(result.as_ref().unwrap_err(), CANCELLED);
+    // Still the live job: `finish` has not run and would reset the rate anyway.
+    assert_eq!(manager.status().unwrap().unwrap().speed, 0);
+    manager.finish("offline-fixture", &control, result);
+}
+
+#[tokio::test]
+async fn a_checkpoint_whose_sync_fails_keeps_the_last_durable_checkpoint() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    let url = checked_url("https://offline-fixture.invalid/base.zim").unwrap();
+    // The creation checkpoint (0 bytes) is durable; the next one cannot sync.
+    *manager.inner.fail_sync_from.lock().unwrap() = Some(1);
+    let control = Control::new();
+    let result = manager.compose("offline-fixture", &control, fixture.recipe(),
+        url.as_str(), &url, &destination, vec![fixture.candidate()]).await;
+    assert!(result.as_ref().unwrap_err().starts_with("Cannot sync map prefix"), "{result:?}");
+    manager.finish("offline-fixture", &control, result);
+    let failed = manager.status().unwrap().unwrap();
+    assert_eq!(failed.status, "failed");
+    // Bytes whose sync failed are not journaled by the failure path either.
+    assert_eq!(failed.resume.as_ref().unwrap().written, 0);
+    assert!(failed.resumable && failed.written == 0);
+    // The durable checkpoint still resumes into a correct archive.
+    *manager.inner.fail_sync_from.lock().unwrap() = None;
+    let control = Arc::new(Control::new());
+    manager.inner.state.lock().unwrap().active = Some(control.clone());
+    let result = manager.compose("offline-fixture", &control, fixture.recipe(),
+        url.as_str(), &url, &destination, vec![fixture.candidate()]).await;
+    let published = result.as_ref().unwrap().clone();
+    manager.finish("offline-fixture", &control, result);
+    assert_eq!(fs::read(published).unwrap(), fixture.bytes);
 }
 
 #[tokio::test]
@@ -518,6 +1183,9 @@ async fn map_cleanup_persists_reclaimed_publication_before_reporting_older_recov
     let other = fixture.manager_in(fixture.root.join("older-state"));
     let recovery = fixture.interrupted_partial(&other, &fixture.root.join("older-output"));
     let retained_path = recovery.destination.join(&recovery.name);
+    // Not the inode the older download journaled: never Kiwix's to remove.
+    fs::rename(&retained_path, fixture.root.join("older-original.part")).unwrap();
+    fs::write(&retained_path, b"an unproven file at the journaled name").unwrap();
     let retained_bytes = fs::read(&retained_path).unwrap();
     {
         let mut state = manager.inner.state.lock().unwrap();
@@ -525,8 +1193,13 @@ async fn map_cleanup_persists_reclaimed_publication_before_reporting_older_recov
         job.recovery_records.push(recovery);
         persist(&manager.inner.state_path, job).unwrap();
     }
-    assert!(manager.delete_download("offline-fixture").unwrap_err().contains("recovery warnings"));
+    // Delete removed everything this download owned. The older, unproven file
+    // is reported on the job that stays listed, not as a failed Delete.
+    manager.delete_download("offline-fixture").unwrap();
     assert!(!path.exists());
+    let kept = manager.status().unwrap().unwrap();
+    assert_eq!(kept.recovery_paths, vec![retained_path.to_string_lossy().into_owned()]);
+    assert!(kept.error.as_deref().is_some_and(|error| error.contains("could not be cleaned up")));
     drop(manager);
     let restored = MapManager::new(fixture.root.join("state"), fixture.store.clone()).unwrap();
     let job = restored.status().unwrap().unwrap();
@@ -617,6 +1290,9 @@ async fn historical_recovery_warnings_remain_visible_when_carried_to_another_map
     let manager = fixture.manager();
     let recovery = fixture.interrupted_partial(&manager, &fixture.root.join("uncertain-recovery"));
     let path = recovery.destination.join(&recovery.name);
+    // Not the inode the earlier download journaled: never Kiwix's to remove.
+    fs::rename(&path, fixture.root.join("uncertain-original.part")).unwrap();
+    fs::write(&path, b"an unproven file at the journaled name").unwrap();
     let before = fs::read(&path).unwrap();
     {
         let mut state = manager.inner.state.lock().unwrap();
@@ -635,8 +1311,10 @@ async fn historical_recovery_warnings_remain_visible_when_carried_to_another_map
     assert_eq!(next.recovery_records.len(), 1);
     manager.cancel().await.unwrap();
     assert!(!manager.status().unwrap().unwrap().can_remove_from_list);
-    assert!(manager.delete_download(&next.id).is_err());
-    assert!(manager.status().unwrap().is_some());
+    manager.delete_download(&next.id).unwrap();
+    let kept = manager.status().unwrap().expect("the warning keeps the download listed");
+    assert_eq!(kept.recovery_paths, vec![path.to_string_lossy().into_owned()]);
+    assert!(!kept.can_remove_from_list);
     assert_eq!(fs::read(&path).unwrap(), before);
 }
 
@@ -1112,7 +1790,9 @@ async fn unverified_local_base_stops_before_fallback_network_and_confirms_real_c
     let manager = fixture.manager();
     let destination = fixture.root.join("output");
     fs::create_dir(&destination).unwrap();
-    let len = MAX_CACHE_BYTES;
+    // The cache budget is larger than the protocol chunk limit; a test chunk
+    // must stay within the range a real StreetZim source can request.
+    let len = MAX_CHUNK;
     let payload = vec![b'v'; len as usize];
     let expected = hex::encode(Sha256::digest(&payload));
     let candidate = fixture.root.join("wrong-base.zim");
@@ -1211,7 +1891,9 @@ async fn compose_retry_retains_initial_and_local_fallback_approvals() {
     let destination = fixture.root.join("retry-output");
     fs::create_dir(&destination).unwrap();
     let candidate = fixture.root.join("wrong-retry-base.zim");
-    fs::File::create(&candidate).unwrap().set_len(MAX_CACHE_BYTES).unwrap();
+    // StreetZim ranges cannot exceed MAX_CHUNK even though the cache budget can.
+    let chunk = MAX_CHUNK;
+    fs::File::create(&candidate).unwrap().set_len(chunk).unwrap();
     // Pin admission capacity: the approval sequence must not depend on
     // what the rest of the suite or a concurrent build writes this second.
     let available = 2 * crate::disk_warning::THRESHOLD_BYTES;
@@ -1221,14 +1903,14 @@ async fn compose_retry_retains_initial_and_local_fallback_approvals() {
     let recipe = || {
         let mut recipe = fixture.recipe();
         recipe.size = size;
-        recipe.base.size = MAX_CACHE_BYTES;
-        recipe.base.chunk = MAX_CACHE_BYTES;
+        recipe.base.size = chunk;
+        recipe.base.chunk = chunk;
         recipe.base.sha256 = vec!["e".repeat(64)];
         recipe.base.mask = None;
         recipe.segments.clear();
         let mut remaining = size - 16;
         while remaining > 0 {
-            let length = remaining.min(MAX_CACHE_BYTES);
+            let length = remaining.min(chunk);
             recipe.segments.push(Segment {
                 src: "base".into(), pack: None, off: Some(0), len: Some(length),
                 data: None, sha256: None,
@@ -2127,7 +2809,8 @@ fn cleanup_captures_replacements_and_preserves_exclusive_restoration_collisions(
                 Ok(())
             },
         );
-        assert!(result.is_err());
+        // Not the journaled inode: an ownership refusal, not a failure to retry.
+        assert!(matches!(result, Ok(PartialRecovery::Refused(_))), "{result:?}");
         assert!(captured);
         assert_eq!(
             fs::read(&original).unwrap(),
@@ -2306,6 +2989,97 @@ async fn full_composer_rejects_a_symlink_substituted_after_checksum_validation()
         .unwrap()
         .file_type()
         .is_symlink());
+}
+
+#[tokio::test]
+async fn fetch_json_decodes_gzip_and_caches_matching_recipes() {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = Fixture::new();
+    let recipe = fixture.recipe();
+    let expected_md5 = recipe.md5.clone();
+    let plain = serde_json::to_vec(&recipe).unwrap();
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&plain).unwrap();
+    let gzipped = encoder.finish().unwrap();
+
+    // Oversized uncompressed payload that fits comfortably in gzip form.
+    let mut bomb_encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let oversized = vec![b' '; MAX_JSON + 1024];
+    bomb_encoder.write_all(&oversized).unwrap();
+    let bomb = bomb_encoder.finish().unwrap();
+    assert!(bomb.len() < MAX_JSON);
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let server_hits = hits.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let count = socket.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..count]);
+            }
+            let head = String::from_utf8_lossy(&request);
+            let body = if head.starts_with("GET /bomb.json ") {
+                &bomb
+            } else {
+                server_hits.fetch_add(1, Ordering::SeqCst);
+                &gzipped
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(header.as_bytes()).await.unwrap();
+            socket.write_all(body).await.unwrap();
+        }
+    });
+
+    let client = checked_client().unwrap();
+    let control = Control::new();
+    let url = Url::parse(&format!("http://{addr}/recipe-{}.json", Uuid::new_v4())).unwrap();
+    let first = fetch_recipe_cached(&client, url.clone(), &expected_md5, &control).await.unwrap();
+    let second = fetch_recipe_cached(&client, url.clone(), &expected_md5, &control).await.unwrap();
+    assert_eq!(first.md5, expected_md5);
+    assert_eq!(second.md5, expected_md5);
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "second fetch should hit the TTL cache");
+
+    // Mismatched expected MD5 must not reuse or populate the cache.
+    let mismatch = fetch_recipe_cached(&client, url.clone(), "different-md5", &control).await.unwrap();
+    assert_eq!(mismatch.md5, expected_md5);
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // Explicit cache clear must evict cached recipes so subsequent fetches hit the server.
+    clear_recipe_cache();
+    let refreshed = fetch_recipe_cached(&client, url.clone(), &expected_md5, &control).await.unwrap();
+    assert_eq!(refreshed.md5, expected_md5);
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+    // Pre-cancelled control must fail immediately even on a cached key.
+    let cancelled = Control::new();
+    cancelled.cancel.send_replace(true);
+    assert_eq!(
+        fetch_recipe_cached(&client, url, &expected_md5, &cancelled).await.err().as_deref(),
+        Some(CANCELLED)
+    );
+
+    // Gzip bomb exceeding MAX_JSON after decompression must be rejected.
+    let bomb_url = Url::parse(&format!("http://{addr}/bomb.json")).unwrap();
+    let error = fetch_json::<serde_json::Value>(&client, bomb_url, &control).await.unwrap_err();
+    assert!(error.contains("size limit"), "{error}");
+
+    server.abort();
 }
 
 // Windows: the private cleanup capability is removed through a handle that

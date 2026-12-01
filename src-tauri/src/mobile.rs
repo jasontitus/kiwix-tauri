@@ -4,6 +4,8 @@ use crate::service::mobile_policy::BACKGROUND_CHECKPOINT_WINDOW;
 use crate::service::Service;
 use serde_json::{json, Value};
 use std::{collections::VecDeque, sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex}, time::Duration};
+#[cfg(target_os = "ios")]
+use std::ffi::CString;
 use tauri::{Emitter, Manager};
 use tauri_plugin_kiwix_mobile::MobileExt;
 
@@ -31,11 +33,12 @@ pub(crate) fn incoming_summary(request: &IncomingRequest) -> Value {
     #[cfg(target_os = "ios")]
     let can_read_originals = request.uris.iter().all(|uri| {
         unsafe extern "C" {
-            fn kiwix_mobile_incoming_can_open_in_place(bytes: *const u8, count: usize) -> i32;
+            safe fn kiwix_mobile_incoming_can_open_in_place(uri: crate::ffi::CPath<'_>) -> i32;
         }
         // Advisory UI state, not admission. The native action rechecks the
         // original handoff and privacy policy after the user confirms.
-        unsafe { kiwix_mobile_incoming_can_open_in_place(uri.as_ptr(), uri.len()) == 1 }
+        let Ok(uri) = CString::new(uri.as_bytes()) else { return false; };
+        kiwix_mobile_incoming_can_open_in_place(crate::ffi::CPath::new(&uri)) == 1
     });
     #[cfg(not(target_os = "ios"))]
     let can_read_originals = false;
@@ -85,6 +88,8 @@ pub(crate) struct MobileState {
     #[cfg(target_os = "ios")]
     pub transfer_retirements: tokio::sync::Mutex<Vec<TransferRetirement>>,
     #[cfg(target_os = "ios")]
+    pub local_transfer_snapshot: tokio::sync::Mutex<Option<bool>>,
+    #[cfg(target_os = "ios")]
     pub activation_retry: AtomicBool,
     #[cfg(target_os = "ios")]
     pub sharing_policy_retry: AtomicBool,
@@ -105,9 +110,9 @@ pub(crate) struct MobileState {
     pub reader_picture_in_picture: AtomicBool,
     #[cfg(target_os="android")]
     pub policy_attempt_generation: std::sync::atomic::AtomicU64,
-    #[cfg(target_os="android")]
+    #[cfg(mobile)]
     pub transfer_signal_generation: std::sync::atomic::AtomicU64,
-    #[cfg(target_os="android")]
+    #[cfg(mobile)]
     pub transfer_reconciled_generation: std::sync::atomic::AtomicU64,
     #[cfg(target_os = "android")]
     pub transfer_events_gate: tokio::sync::Mutex<()>,
@@ -137,6 +142,8 @@ impl Default for MobileState {
             #[cfg(target_os = "ios")]
             transfer_retirements: tokio::sync::Mutex::new(Vec::new()),
             #[cfg(target_os = "ios")]
+            local_transfer_snapshot: tokio::sync::Mutex::new(Some(false)),
+            #[cfg(target_os = "ios")]
             activation_retry: AtomicBool::new(false),
             #[cfg(target_os = "ios")]
             sharing_policy_retry: AtomicBool::new(false),
@@ -152,9 +159,9 @@ impl Default for MobileState {
             reader_picture_in_picture: AtomicBool::new(false),
             #[cfg(target_os="android")]
             policy_attempt_generation: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(target_os="android")]
+            #[cfg(mobile)]
             transfer_signal_generation: std::sync::atomic::AtomicU64::new(1),
-            #[cfg(target_os="android")]
+            #[cfg(mobile)]
             transfer_reconciled_generation: std::sync::atomic::AtomicU64::new(0),
             #[cfg(target_os="android")]
             transfer_events_gate: tokio::sync::Mutex::new(()),
@@ -180,7 +187,12 @@ pub(crate) fn emit(service: &Service, event: &str, payload: Value) {
 pub(crate) fn error(service: &Service, operation: &str, message: String) {
     #[cfg(target_os = "android")]
     eprintln!("Kiwix mobile {operation}: {message}");
-    emit(service, "kiwix-mobile-error", json!({"operation": operation, "error": message}));
+    // Troubleshooting keeps the operation and a coarse category of the raw
+    // text (never the text itself, which can name documents).
+    crate::diagnostics::record(&service.store, operation, Some(&message));
+    // The shell shows this text as an error band, so it gets the same plain
+    // sentence as a command error.
+    emit(service, "kiwix-mobile-error", json!({"operation": operation, "error": crate::user_error::plain(&message)}));
 }
 
 fn lifecycle_generation(service: &Service, active: bool, checkpoint_transition: Option<u64>) -> Option<u64> {
@@ -212,6 +224,14 @@ fn lifecycle_generation(service: &Service, active: bool, checkpoint_transition: 
     }
     state.desired_active = active;
     state.checkpoint_transition = if active { None } else { checkpoint_transition };
+    #[cfg(target_os = "ios")]
+    if !active {
+        // Revoke live sensor access in the same critical section that closes
+        // foreground admission; a rapid resume cannot skip this or observe
+        // foreground again before restoring the exact dormant owner.
+        state.active = false;
+        service.mobile_suspend_sensor_owners();
+    }
     drop(state);
     if !active { emit(service, "kiwix-mobile-background", json!({"generation": generation})); }
     // iOS and Android retain an active native read-aloud session across the
@@ -436,7 +456,7 @@ pub(crate) async fn drain_entries(_service: Arc<Service>) -> Result<(), String> 
 
 async fn register_events(service: Arc<Service>) -> Result<(), String> {
     let app = service.app.lock().map_err(|_| "Application handle unavailable")?.clone().ok_or("Application handle unavailable")?;
-    for event in ["document-progress", "camera-revoked", "checkpoint-expired", "checkpoint-retiring", "incoming-documents", "app-entry", "completion-notification-tap", "mobile-inactive", "mobile-suspended", "mobile-resumed", "transfers-pause", "transfers-timeout", "transfers-error", "hardware-shortcut", "network-policy-changed", "speech-state", "speech-action", "reader-audio", "dynamic-type", "hotspot-stopped", "nearby-bluetooth", "nearby-join"] {
+    for event in ["document-progress", "checkpoint-expired", "checkpoint-retiring", "incoming-documents", "app-entry", "completion-notification-tap", "mobile-inactive", "mobile-suspended", "mobile-resumed", "transfers-pause", "transfers-timeout", "transfers-error", "hardware-shortcut", "network-policy-changed", "speech-state", "speech-action", "reader-audio", "dynamic-type", "hotspot-stopped", "nearby-bluetooth", "nearby-join"] {
         let service = service.clone();
         app.kiwix_mobile().listen(event, move |payload| {
             match event {
@@ -493,11 +513,6 @@ async fn register_events(service: Arc<Service>) -> Result<(), String> {
                     {
                         emit(&service,"kiwix-mobile-shortcut",json!({"action":action}));
                     }
-                }
-                "camera-revoked" => {
-                    service.mobile_deactivate_sensors();
-                    #[cfg(target_os="android")]
-                    reconcile_android_window(service.clone());
                 }
                 "checkpoint-expired" | "checkpoint-retiring" => {
                     service.mobile_expire_checkpoint(&payload, event == "checkpoint-expired");
@@ -625,12 +640,43 @@ fn map_work_pending(status: &Value) -> bool {
 
 async fn maintain(service: Arc<Service>) {
     let mut reconciliation = Reconciliation::new();
+    #[cfg(target_os = "ios")]
+    let mut local_transfer_busy = false;
     loop {
-        tokio::time::sleep(Duration::from_secs(if cfg!(target_os = "ios") { 1 } else { 3 })).await;
+        // iOS stays at 1 Hz only while the app owns active foreground transfer,
+        // map, import, local-sharing, or Live Activity work. An idle foreground
+        // or background loop backs off to 5 s; lifecycle or transfer signals
+        // wake it immediately via `service.mobile.wake` and a monotonic counter
+        // prevents losing a signal emitted mid-tick.
+        #[cfg(target_os = "ios")]
+        let ios_signal_pending = service.mobile_active()
+            && service.mobile.transfer_signal_generation.load(Ordering::SeqCst)
+                != service.mobile.transfer_reconciled_generation.load(Ordering::SeqCst);
+        #[cfg(not(target_os = "ios"))]
+        let ios_signal_pending = false;
+        let idle_seconds = if cfg!(target_os = "ios") {
+            #[cfg(target_os = "ios")]
+            let ios_busy = service.mobile_active()
+                && (reconciliation.busy || local_transfer_busy || !service.mobile_live_activity_idle());
+            #[cfg(not(target_os = "ios"))]
+            let ios_busy = false;
+            if ios_busy { 1 } else { 5 }
+        } else {
+            3
+        };
+        if !ios_signal_pending {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(idle_seconds)) => {},
+                _ = service.mobile.wake.notified() => {},
+            }
+        }
         if service.mobile_terminal() { break; }
         let generation = service.mobile.state.lock().map(|state| state.generation).unwrap_or(0);
         #[cfg(target_os = "ios")]
+        let ios_signal_generation = service.mobile.transfer_signal_generation.load(Ordering::SeqCst);
+        #[cfg(target_os = "ios")]
         let signaled = generation != reconciliation.generation
+            || ios_signal_generation != service.mobile.transfer_reconciled_generation.load(Ordering::SeqCst)
             || service.mobile.activation_retry.load(Ordering::SeqCst)
             || service.mobile.sharing_policy_retry.load(Ordering::SeqCst);
         #[cfg(target_os = "android")]
@@ -648,9 +694,12 @@ async fn maintain(service: Arc<Service>) {
         let foreground = service.mobile.state.lock().is_ok_and(|state| state.desired_active);
         #[cfg(target_os = "ios")]
         if foreground {
-            if let Err(message) = service.mobile_local_transfer_update().await {
-                error(&service, "local-transfers", message);
+            match service.mobile_local_transfer_update().await {
+                Ok(busy) => local_transfer_busy = busy,
+                Err(message) => error(&service, "local-transfers", message),
             }
+        } else {
+            local_transfer_busy = false;
         }
         // Runs while backgrounded too: the retirement grace period is exactly
         // when the shown transfer turns into "paused" on the lock screen. While
@@ -682,6 +731,8 @@ async fn maintain(service: Arc<Service>) {
                     }
                 }
                 reconciliation.observed(generation, busy);
+                #[cfg(target_os = "ios")]
+                service.mobile.transfer_reconciled_generation.store(ios_signal_generation, Ordering::SeqCst);
             }
         }
         // The update is a no-op without a foreground transfer; the idle tick
@@ -979,7 +1030,10 @@ pub fn run() {
                     let Some(action) = url.query_pairs()
                         .find(|(key, _)| key == "action").map(|(_, value)| value.into_owned())
                         else { continue; };
-                    service.mobile_speech_action(json!({"action": action}));
+                    let Some(session_id) = url.query_pairs()
+                        .find(|(key, _)| key == "sessionId").map(|(_, value)| value.into_owned())
+                        else { continue; };
+                    service.mobile_speech_action(json!({"action": action, "sessionId": session_id, "activity": true}));
                 }
                 if !links.is_empty() {
                     // Queue exactly like a file open; a cold launch consumes the

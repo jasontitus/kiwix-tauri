@@ -1,6 +1,6 @@
 # Dependencies and supply chain
 
-Snapshot taken 2026-11-05, before and after the reductions under "Done", from `src-tauri/Cargo.lock` and `package-lock.json`. Re-run the commands below to refresh it. Vendored forks and native patches are covered in [FORKS.md](FORKS.md).
+The first two columns of the size table below were measured on 2026-11-05, before and after the reductions under "Done", with `--all-features` and from `src-tauri/Cargo.lock` and `package-lock.json`. The last column was remeasured on 2026-11-28 with the shipping feature set; it also includes dependencies added after 2026-11-05, so its difference from the earlier columns is not the effect of those reductions. Re-run the commands below to refresh it. Vendored forks and native patches are covered in [FORKS.md](FORKS.md).
 
 ## Voice pack decoder, 2026-11-18
 
@@ -35,34 +35,33 @@ The application now uses its already-locked `time` crate directly for timestamps
 
 ## Size
 
-| Graph | Before (2026-11-05) | Now |
-|---|---|---|
-| Rust lockfile, all targets | 726 | 686 |
-| Rust, Linux x86_64 build (normal + build deps) | ~564 | ~493 |
-| Rust, macOS arm64 | ~488 | ~456 |
-| Rust, Windows x86_64 | ~491 | ~460 |
-| Rust, Android arm64 | ~472 | ~441 |
-| Rust, iOS arm64 | ~473 | ~442 |
-| npm runtime packages | 7 | 7 |
-| npm dev/build packages | 129 | 128 |
+| Graph | Before reductions (2026-11-05) | After reductions (2026-11-05) | Now (2026-11-28) |
+|---|---|---|---|
+| Rust lockfile, all targets | 726 | 686 | 739 |
+| Rust, Linux x86_64 build (normal + build deps) | ~564 | ~493 | ~537 |
+| Rust, macOS arm64 | ~488 | ~456 | ~511 |
+| Rust, Windows x86_64 | ~491 | ~460 | ~506 |
+| Rust, Android arm64 | ~472 | ~441 | ~488 |
+| Rust, iOS arm64 | ~473 | ~442 | ~502 |
+| npm runtime packages | 7 | 7 | not remeasured |
+| npm dev/build packages | 129 | 128 | not remeasured |
 
-The frontend is lean; nearly all of the weight is in the Rust graph. Most of each platform's ~440–490 packages come from Tauri and its WebView/windowing stack, and that part is not optional. The reduction opportunities are in what the app adds on top.
+The frontend is lean; nearly all of the weight is in the Rust graph. Most of each platform's ~490–540 packages (2026-11-28) come from Tauri and its WebView/windowing stack, and that part is not optional. The reduction opportunities are in what the app adds on top.
 
-Per-platform counts: `cargo tree --locked --all-features --target <triple> -e normal,build --prefix none | awk '{print $1, $2}' | sort -u | wc -l` (approximate; it counts unique `name version` pairs).
+Per-platform counts: `cargo tree --locked --features custom-protocol --target <triple> -e normal,build --prefix none | awk '{print $1, $2}' | sort -u | wc -l` (approximate; it counts unique `name version` pairs). `--features custom-protocol` is the shipping feature set. The per-platform 2026-11-05 figures (both earlier columns) were measured with `--all-features`, which on Linux now also includes 28 packages from the opt-in `experimental-location` feature (565 instead of 537 on 2026-11-28); on the other four targets in the table both methods gave the same count that day. The lockfile row counts `name = ` entries in `src-tauri/Cargo.lock`.
 
 ## Enforcement
 
 - `src-tauri/deny.toml` is checked by `cargo deny --all-features --target <triple> check` by `.github/workflows/dependencies.yml`, once for each of the seven shipping targets (Linux x86_64, macOS x86_64 and aarch64, Windows x86_64, Android aarch64 and armv7, iOS aarch64). Linux aarch64 and the iOS simulator add no crate these do not already cover. Without `--target`, cargo-deny evaluates each dependency edge's platform condition on its own, so it combines edges that no real build has together (app → tauri-plugin-single-instance on Windows, plugin → zbus on Linux) and reports crates that never ship. The check enforces RustSec advisories (vulnerabilities, yanked crates, unsound notices on any crate, and unmaintained direct dependencies), a GPL-3.0-compatible license allowlist, crates.io as the only source, and no wildcard version requirements. Duplicate versions are only reported.
 - `unsound = "all"` is set explicitly. cargo-deny's default reports unsound notices for direct dependencies only, so until this change the glib exception below never matched and a new unsound notice on a transitive crate would have passed silently. A platform-specific exception warns `advisory-not-detected` on targets that do not build the crate (glib on non-Linux targets).
 - `npm audit --audit-level=moderate` runs in the same workflow.
-- Unmaintained notices block only for direct dependencies; transitive ones are not reported by the CI check. The November 5 scan with `unmaintained = "all"` recorded proc-macro-error (RUSTSEC-2024-0370) on the Linux targets, via Tauri's GTK3 stack (`glib-macros` 0.18). The zbus_names, zvariant and zvariant_derive notices (RUSTSEC-2026-0370/0371/0372) appear only in a run without `--target`; no shipping target compiles them (see the tauri-plugin-single-instance entry under Done). RustSec has no notice for every abandoned crate: `fs2` (removed) and `unicode-casefold` (replaced) were found by release date, not by the advisory check.
+- Unmaintained notices block only for direct dependencies; transitive ones are not reported by the CI check. The November 5 scan with `unmaintained = "all"` recorded proc-macro-error (RUSTSEC-2024-0370) on the Linux targets, via Tauri's GTK3 stack (`glib-macros` 0.18). The zbus_names, zvariant and zvariant_derive notices (RUSTSEC-2026-0370/0371/0372) appear in a run without `--target`, and in a Linux run with `--all-features` through the opt-in `experimental-location` feature; no default shipping build compiles them (see the tauri-plugin-single-instance entry under Done). RustSec has no notice for every abandoned crate: `fs2` (removed) and `unicode-casefold` (replaced) were found by release date, not by the advisory check.
 - Adding a license to the allowlist requires checking GPL-3.0 compatibility. Adding an advisory exception requires the ID, the reason it does not apply, and the condition for removing it.
 
 Current advisory exceptions:
 
 | Advisory | Crate | Why it is ignored | Remove when |
 |---|---|---|---|
-| RUSTSEC-2026-0293 | ringbuf 0.4 (via librqbit-utp) | The double drop needs an element whose `Drop` panics; librqbit-utp stores `u8` | librqbit-utp moves to ringbuf ≥ 0.5.2 |
 | RUSTSEC-2024-0429 | glib 0.18 (Tauri's Linux GTK3 stack) | Pinned by Tauri; `VariantStrIter` is not used | Tauri moves to gtk-rs ≥ 0.20 |
 
 Fixed when cargo-deny was introduced: `rustls-pemfile` (unmaintained) was replaced with `rustls-pki-types` PEM parsing, and the yanked `async-executor` 1.14.0 was updated.
@@ -84,11 +83,17 @@ Regenerate with `cargo metadata --format-version 1 --locked --all-features`, com
 
 ## Done
 
+- **Torrent uTP ringbuf advisory.** `librqbit-utp 0.7.0` is vendored with
+  `ringbuf 0.5.3` instead of upstream's `0.4.7`, removing RUSTSEC-2026-0293.
+  The uTP element type is `u8`, so the advisory's panic-on-drop path was not
+  demonstrated reachable; the upgrade is still kept. The local Apache-2.0
+  notice and source provenance are under `src-tauri/licenses/librqbit-utp`.
+
 - **Unused direct dependencies removed:** `hyper`, `hyper-util` and `thiserror` were declared but never referenced. They stay in the graph through axum and Tauri, but the app no longer pins them. The npm devDependency `prettier` had no configuration, script or CI step and was removed.
 - **`local-ip-address` replaced with `if-addrs`**, which was already a direct dependency (`src/sharing.rs`, `src/hotspot.rs`, `src/localswarm/network.rs`). Removed 10 packages: local-ip-address, neli and neli-proc-macros (netlink), derive_builder ×3, darling 0.20 ×3 and getset. On Apple and Android both crates read `getifaddrs`. On Linux, if-addrs reads glibc `getifaddrs` and local-ip-address read netlink directly; both give the same per-address labels. On Windows both report the adapter FriendlyName, but if-addrs leaves out addresses that are not in the DAD `Preferred` state: deprecated IPv6 temporary addresses, and addresses still running duplicate-address detection just after a connect. The sharing interface list therefore no longer offers them, and a saved binding to one reports that the interface is unavailable (until DAD finishes; a deprecated address does not return).
 - **`fs2` replaced with `src/fs_ext.rs`.** fs2 has had no release since January 2018. The replacement makes the same system calls (`flock` with `LOCK_NB`, whole-file `LockFileEx`, `statvfs`), so lock semantics and `raw_os_error()` values are unchanged. The trait methods are named `try_flock_exclusive`/`try_flock_shared` so method syntax cannot fall through to std's inherent `File::try_lock_shared`. On Windows the volume root still comes from `GetVolumePathNameW`, but space is read with `GetDiskFreeSpaceExW` (64-bit byte counts) instead of `GetDiskFreeSpaceW` cluster counts. `std::fs::File::try_lock` is not a substitute yet: through at least Rust 1.97 it returns `Unsupported` on Android.
 - **`snow` trimmed to the one Noise suite in use** (`Noise_XX_25519_ChaChaPoly_BLAKE2s`). Its default resolver also compiled AES-GCM and SHA-2 suites. Removed aes, aes-gcm, ctr, ghash and polyval. The wire protocol is unchanged, so already-paired devices keep working (`private_sync` tests pass). Replacing Noise with the rustls/quinn stack would remove the remaining X25519/ChaCha20-Poly1305/BLAKE2s crates, but it would break pairing with existing installations; that is a protocol migration, not a dependency trim.
-- **`tauri-plugin-single-instance` is now a Windows-only dependency.** lib.rs registers it only under `cfg(not(unix))`; Linux and macOS already use `instance.rs`'s own socket rendezvous. Because it was declared for every desktop target, Linux builds compiled its zbus/D-Bus backend (31 packages, three RustSec unmaintained notices) without using it. Linux x86_64 dropped 31 packages; macOS dropped 1 and Windows is unchanged. `cargo tree --target <triple>` shows no zbus on any of the nine shipping targets (Linux x86_64/aarch64, macOS x86_64/aarch64, Windows x86_64, Android aarch64/armv7, iOS device/simulator). Cargo.lock and cargo-deny's graph still contain it, because both cover every platform path; setting cargo-deny's `[graph] targets` was tried and does not remove it. A full in-tree replacement for Windows (a per-user named pipe, about 1,050 lines) was written and reviewed, but not adopted. It had never run on Windows and had open hardening items (integrity levels, client identification, burst handling), and the plugin on Windows is small and maintained.
+- **`tauri-plugin-single-instance` is now a Windows-only dependency.** lib.rs registers it only under `cfg(not(unix))`; Linux and macOS already use `instance.rs`'s own socket rendezvous. Because it was declared for every desktop target, Linux builds compiled its zbus/D-Bus backend (31 packages, three RustSec unmaintained notices) without using it. Linux x86_64 dropped 31 packages; macOS dropped 1 and Windows is unchanged. The app's own unreleased GeoClue provider (`location_linux.rs`) also uses zbus, so zbus is an optional Linux dependency behind the `experimental-location` feature, which only the CI type-check enables for compilation (with `KIWIX_EXPERIMENTAL_LOCATION=1`, see `build.rs`; cargo-deny's `--all-features` graph also includes it). With default features, `cargo tree --target <triple>` shows no zbus on any of the nine shipping targets (Linux x86_64/aarch64, macOS x86_64/aarch64, Windows x86_64, Android aarch64/armv7, iOS device/simulator). Cargo.lock and cargo-deny's graph still contain it, because both cover every platform path; setting cargo-deny's `[graph] targets` was tried and does not remove it. A full in-tree replacement for Windows (a per-user named pipe, about 1,050 lines) was written and reviewed, but not adopted. It had never run on Windows and had open hardening items (integrity levels, client identification, burst handling), and the plugin on Windows is small and maintained.
 
 - **Unicode folding of archive titles and peer paths.** The app now folds with checked Unicode 18 tables. Its test and table generator use the locked ICU4X 2.4.0 reference. The normal app dependency graph drops `icu_casemap` on macOS ARM64. Spelling, sharing and file ownership comparisons keep their existing normalization and use the same folded keys. The parity test compares every Unicode scalar individually and in adjacent strings. The generator prints a Rust source file with the Unicode-3.0 notice. The packaged Unicode notice matches the one in `icu_casemap_data`.
   ```sh
@@ -104,13 +109,20 @@ Regenerate with `cargo metadata --format-version 1 --locked --all-features`, com
 
 ## To do
 
+- [ ] **Pin the CI Rust toolchain and the third-party actions (open; 2026-11-27 review, BUILD-11).** State today: every Rust job uses `dtolnay/rust-toolchain@stable` (five uses in `checks.yml`, three in `build.yml`), a moving branch that installs whichever stable release is current, and the repository has no `rust-toolchain.toml`; `dependencies.yml` uses `EmbarkStudios/cargo-deny-action@v2`, a moving tag. Consequences: a new stable release can turn `clippy -- -D warnings` red on an unrelated change; a release cannot be rebuilt with the compiler that produced it; and in `build.yml` the toolchain action runs earlier in the same `linux`, `macos` and `windows` jobs that later receive `TAURI_SIGNING_PRIVATE_KEY` and the Apple certificate, so a moved ref would run unreviewed code in a job that holds signing secrets. Nothing was pinned in that review because the commit behind a tag or branch has to be read from the action's own repository, which the session could not reach; a SHA must never be copied from memory or from a document. To close this:
+  1. Choose the exact Rust release to pin (at least the `rust-version` in `src-tauri/Cargo.toml`). The log of the "Run dtolnay/rust-toolchain@stable" step in a recent green run shows which release CI currently resolves.
+  2. Read the commit SHAs from the source repositories, for example `gh api repos/dtolnay/rust-toolchain/commits/master --jq .sha` and `gh api repos/EmbarkStudios/cargo-deny-action/git/ref/tags/v2` (follow `object.url` once more if the tag is annotated), and review what each commit contains.
+  3. Replace each `uses: dtolnay/rust-toolchain@stable` with the full 40-character SHA and name the release in a `toolchain:` input, keeping the existing `targets:` and `components:`. Confirm in the action's README that a SHA ref requires the `toolchain` input. Replace `cargo-deny-action@v2` with its SHA the same way. Keep the tag or version as a trailing comment.
+  4. Optionally add a root `rust-toolchain.toml` with the same release so local builds match; check first that `scripts/dev.sh` and the iOS/Android target installs still resolve.
+  5. Run "Checks", "Dependency policy" and a manual "Native desktop packages" run, then bump the pins deliberately, in their own change. The first-party `actions/*@v4` refs were left out of the finding.
+
 - [ ] **Track an upstream RustCrypto torrent hash backend.** The app uses a pinned local wrapper as of 2026-11-19. Recheck upstream's hashing interface and verify algorithm coverage before changing the app's TLS provider.
 
 ## Reduction candidates
 
 Roughly ordered by payoff over effort.
 
-1. **Two TLS providers, with torrent hashing moved to Rust.** The pinned librqbit 9.1.0 `rust-tls` feature retains reqwest 0.13's AWS-LC-backed TLS configuration. Kiwix's patched `librqbit-sha1-wrapper` uses checked RustCrypto digest code through the historical `sha1-ring` feature. AWS-LC remains in the TLS graph and ring remains available to Rustls and Quinn. The normal app graphs across eight targets drop `untrusted` 0.7.1 along with the wrapper's AWS-LC feature edge. The app already initializes the Android platform verifier for torrent startup. Moving the separate reqwest 0.12 catalog and download client or changing TLS providers needs its own verification. [Verified dependency and runtime scope](audit/2026-11-19-torrent-hashing.md)
+1. **Single TLS provider, with torrent hashing moved to Rust.** The pinned librqbit 9.1.0 `rust-tls` feature now requests reqwest 0.13's `rustls-no-provider` configuration; the app installs ring once at startup before the updater or torrent session builds a client. Kiwix's patched `librqbit-sha1-wrapper` uses checked RustCrypto digest code through the historical `sha1-ring` feature. The normal app graphs across eight targets no longer resolve `aws-lc-rs`, `aws-lc-sys` or `fs_extra`; reqwest 0.12, Rustls and Quinn already used ring. A lib test builds a reqwest 0.13 client after installing the provider, and the full lib suite passes. Real TLS trust, certificate rejection and throughput still need a runtime check against the updater and a tracker/web-seed transfer. [Verified dependency and runtime scope](audit/2026-11-19-torrent-hashing.md)
 2. **Small, stable but idle crates:** `hex` 0.4.3 (2021) and `mime_guess` 2.0.5 (2024; used once, for the headless server's embedded frontend assets) are feature-complete and small (`mime_guess` alone brings `unicase`), so they are low priority. `mime_guess` could become a small extension table over the known `dist/` file types.
 3. **Many duplicate versions** (base64 ×3, getrandom ×3, hashbrown ×5, rand ×2, syn ×3, windows-sys ×5, and others). Most come from Tauri and librqbit; `cargo deny check bans` lists them. Upgrades upstream will collapse some of them.
 4. **Optional features.** BitTorrent (librqbit, the largest subtree), StreetZim maps and private sync could become Cargo features, so a minimal reader build can leave them out.
@@ -119,7 +131,7 @@ Roughly ordered by payoff over effort.
 
 On 2026-11-05 every registry crate in the lockfile was checked against crates.io for its newest non-yanked release. The scan ran after the snow trim but before the scraper, casefold and single-instance changes (710 lockfile packages, 621 crate names). 52 of those packages had no release since 2023-11-05 (three years). The scan scripts are not kept. To repeat it, query `https://crates.io/api/v1/crates/<name>` for each `[[package]]` with a registry source.
 
-**Removed this round:** `unicode-casefold` (2016), and `mac` (2017), `fxhash` (2017), `utf-8` and `futf`, all from `scraper`. `ordered-stream` (zbus) is no longer compiled for any shipping target, now that `tauri-plugin-single-instance` is Windows-only, but it remains in Cargo.lock.
+**Removed this round:** `unicode-casefold` (2016), and `mac` (2017), `fxhash` (2017), `utf-8` and `futf`, all from `scraper`. `ordered-stream` (zbus) is not compiled for any default shipping build, now that `tauri-plugin-single-instance` is Windows-only and the app's own zbus dependency needs the opt-in `experimental-location` feature, but it remains in Cargo.lock.
 
 **Done, not dead:** these are small, complete crates with no open advisories, and a crate in this group needs no action:
 - fnv
@@ -139,7 +151,7 @@ On 2026-11-05 every registry crate in the lockfile was checked against crates.io
 
 **Upstream only:**
 - *Tauri and the GTK3 stack:* cesu8 (2016, via jni), vswhom, foreign-types, embed_plist, ndk-context, field-offset, x11 and x11-dl, winapi 0.3 with its two target shims, and proc-macro-error (RUSTSEC-2024-0370, through `glib-macros` 0.18). These leave when Tauri moves to gtk-rs ≥ 0.20 and drops winapi.
-- *librqbit:* size_format (2018), core_detect, nonzero_ext, intervaltree, assert_cfg, and tap, funty and wyz (through bitvec). The torrent hashing change retires `untrusted` 0.7.1 from the app lockfile. AWS-LC's TLS build still uses `fs_extra`.
+- *librqbit:* size_format (2018), core_detect, nonzero_ext, intervaltree, assert_cfg, and tap, funty and wyz (through bitvec). The torrent hashing change retires `untrusted` 0.7.1 from the app lockfile.
 - *snow:* curve25519-dalek-derive.
 - *selectors (Tauri, and the app before and after the scraper port):* precomputed-hash (2017).
 - *Lockfile only, not compiled for any shipping target:* libappindicator and libappindicator-sys (Tauri's optional tray backend).

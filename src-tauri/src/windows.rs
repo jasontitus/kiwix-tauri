@@ -57,7 +57,6 @@ pub fn install_native_tabbing() {
 /// Register a shell for native tabbing and session capture. Safe to repeat.
 #[cfg(target_os = "macos")]
 pub fn adopt_native_tabbing(window: &WebviewWindow) {
-    use objc2_app_kit::NSWindow;
     use objc2_foundation::NSString;
 
     if !native_tabs::shell_label(window.label()) {
@@ -65,11 +64,11 @@ pub fn adopt_native_tabbing(window: &WebviewWindow) {
     }
     let label = window.label().to_owned();
     let _ = window.with_webview(move |webview| {
-        // SAFETY: the pinned Wry dispatcher retains the NSWindow while this
-        // main-thread callback runs. Neither this borrow nor the pointer escapes.
-        if let Some(window) = unsafe { webview.ns_window().cast::<NSWindow>().as_ref() } {
-            tabbing::kiwix_tabbing_prepare_window(window, &NSString::from_str(&label));
-        }
+        // The main-thread callback lends only the live window pointer; AppKit
+        // supplies the retained NSWindow from its own window list.
+        let Some(mtm) = objc2::MainThreadMarker::new() else { return; };
+        let Some(window) = crate::apple_window::window_from_pointer(webview.ns_window(), mtm) else { return; };
+        tabbing::kiwix_tabbing_prepare_window(&window, &NSString::from_str(&label));
     });
 }
 
@@ -202,16 +201,15 @@ pub fn apply_under_page(window: &WebviewWindow, settings: &crate::store::Setting
         let reader_theme = settings.reader_theme.clone();
         let shell_theme = settings.theme.clone();
         let _ = window.with_webview(move |webview| {
-            // SAFETY: the pinned Wry dispatcher holds a retained WKWebView
-            // throughout this main-thread callback. The borrow stays here.
-            let Some(view) = (unsafe { webview.inner().cast::<objc2_web_kit::WKWebView>().as_ref() }) else {
-                return;
-            };
-            let colour = reader
-                .then(|| reader_paper(&reader_theme))
-                .flatten()
-                .unwrap_or_else(|| shell_paper(&shell_theme, webkit_backdrop::is_dark(view)));
-            webkit_backdrop::set_colour(view, colour);
+            // The main-thread callback lends only the live window pointer; the
+            // shell's WKWebView comes from AppKit's own view tree.
+            let _ = crate::apple_window::with_webkit_view(webview.ns_window(), |view| {
+                let colour = reader
+                    .then(|| reader_paper(&reader_theme))
+                    .flatten()
+                    .unwrap_or_else(|| shell_paper(&shell_theme, webkit_backdrop::is_dark(view)));
+                webkit_backdrop::set_colour(view, colour);
+            });
         });
     }
     #[cfg(not(target_os = "macos"))]
@@ -244,11 +242,9 @@ pub fn create(
         .on_navigation(move |url| {
             let service = nav_app
                 .try_state::<std::sync::Arc<crate::service::Service>>();
-            let origins = service
-                .as_ref()
-                .map(|state| state.reader_origins())
-                .unwrap_or_default();
-            crate::navigation_allowed(url, &origins)
+            crate::navigation_allowed(url, |origin| {
+                service.as_ref().is_some_and(|state| state.has_reader_origin(origin))
+            })
         })
         .inner_size(1280.0, 850.0)
         .min_inner_size(760.0, 520.0);
@@ -478,7 +474,15 @@ pub fn capture(app: &AppHandle, store: &Store) -> Result<(), String> {
         ) else {
             continue;
         };
-        geometry.push((label,json!({"x":position.x as f64/scale,"y":position.y as f64/scale,"width":size.width as f64/scale,"height":size.height as f64/scale,"maximized":window.is_maximized().unwrap_or(false),"fullscreen":window.is_fullscreen().unwrap_or(false)})));
+        geometry.push((label, Observed {
+            x: position.x as f64 / scale,
+            y: position.y as f64 / scale,
+            width: size.width as f64 / scale,
+            height: size.height as f64 / scale,
+            minimized: window.is_minimized().unwrap_or(false),
+            maximized: window.is_maximized().unwrap_or(false),
+            fullscreen: window.is_fullscreen().unwrap_or(false),
+        }));
     }
     persist_capture(
         store,
@@ -488,23 +492,64 @@ pub fn capture(app: &AppHandle, store: &Store) -> Result<(), String> {
     )
 }
 
+/// A window's frame as the platform reports it, in logical pixels.
+#[derive(Clone, Copy, Debug)]
+struct Observed {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    minimized: bool,
+    maximized: bool,
+    fullscreen: bool,
+}
+
+/// The geometry to save for `observed`, given what was saved before. A
+/// minimized window saves nothing on Windows, which parks it at
+/// (-32000, -32000) with an icon-sized or empty client area that `restore`
+/// would clamp to the minimum size and centre. macOS and Linux keep reporting
+/// the real frame of a minimized window, so it is saved there; an empty or
+/// non-finite frame is never saved. A maximized or fullscreen window fills its
+/// screen, so it keeps the earlier normal size (its position still names the
+/// screen it is on), and un-maximizing after a relaunch returns to that size.
+fn captured_geometry(observed: Observed, previous: Option<&Value>, windows: bool) -> Option<Value> {
+    let Observed { x, y, width, height, minimized, maximized, fullscreen } = observed;
+    if (windows && minimized) || ![x, y, width, height].iter().all(|value| value.is_finite()) || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let normal = previous.and_then(|previous| {
+        let number = |key: &str| previous.get(key).and_then(Value::as_f64).filter(|value| value.is_finite() && *value > 0.0);
+        Some((number("width")?, number("height")?))
+    });
+    let (width, height) = match normal {
+        Some(normal) if maximized || fullscreen => normal,
+        _ => (width, height),
+    };
+    Some(json!({"x":x,"y":y,"width":width,"height":height,"maximized":maximized,"fullscreen":fullscreen}))
+}
+
 fn persist_capture(
     store: &Store,
-    geometry: Vec<(String, Value)>,
+    geometry: Vec<(String, Observed)>,
     #[cfg(target_os = "macos")] native_tabs: Vec<native_tabs::Member>,
 ) -> Result<(), String> {
     store.update_window_capture(|retired, state| {
         if state.settings.private_mode || state.settings.read_only {
             return Ok(());
         }
-        for (label, geometry) in geometry {
+        for (label, observed) in geometry {
             if retired.contains(&label) {
                 continue;
             }
             if label == "main" {
-                state.windows.entry(label).or_default().geometry = Some(geometry);
+                let session = state.windows.entry(label).or_default();
+                if let Some(geometry) = captured_geometry(observed, session.geometry.as_ref(), cfg!(windows)) {
+                    session.geometry = Some(geometry);
+                }
             } else if let Some(session) = state.windows.get_mut(&label) {
-                session.geometry = Some(geometry);
+                if let Some(geometry) = captured_geometry(observed, session.geometry.as_ref(), cfg!(windows)) {
+                    session.geometry = Some(geometry);
+                }
             }
         }
         #[cfg(target_os = "macos")]
@@ -564,6 +609,48 @@ mod tests {
         assert!(!snapshot.windows.contains_key("window-closed"));
         assert!(snapshot.windows.contains_key("window-live"));
         service.shutdown().await.unwrap();
+    }
+
+    fn observed(x: f64, y: f64, width: f64, height: f64) -> Observed {
+        Observed { x, y, width, height, minimized: false, maximized: false, fullscreen: false }
+    }
+
+    #[test]
+    fn a_minimized_window_keeps_its_last_saved_frame() {
+        let saved = json!({"x":120.0,"y":80.0,"width":1180.0,"height":820.0,"maximized":false,"fullscreen":false});
+        // What Windows reports for a minimized window: parked, icon-sized.
+        let parked = Observed { minimized: true, ..observed(-32000.0, -32000.0, 160.0, 28.0) };
+        assert_eq!(captured_geometry(parked, Some(&saved), true), None);
+        assert_eq!(captured_geometry(parked, None, true), None);
+        // macOS and Linux keep reporting where a minimized window is; a move
+        // made before minimizing is kept there.
+        let moved = Observed { minimized: true, ..observed(300.0, 200.0, 900.0, 700.0) };
+        assert_eq!(captured_geometry(moved, Some(&saved), true), None);
+        assert_eq!(captured_geometry(moved, Some(&saved), false).unwrap()["x"], 300.0);
+        for windows in [true, false] {
+            // An empty or non-finite frame is never saved, flag or not.
+            assert_eq!(captured_geometry(observed(-32000.0, -32000.0, 0.0, 0.0), Some(&saved), windows), None);
+            assert_eq!(captured_geometry(observed(10.0, 10.0, f64::NAN, 500.0), Some(&saved), windows), None);
+            // An ordinary frame is saved as observed.
+            assert_eq!(
+                captured_geometry(observed(200.0, 100.0, 900.0, 700.0), Some(&saved), windows),
+                Some(json!({"x":200.0,"y":100.0,"width":900.0,"height":700.0,"maximized":false,"fullscreen":false}))
+            );
+        }
+    }
+
+    #[test]
+    fn a_maximized_window_keeps_its_normal_size_on_its_current_screen() {
+        let saved = json!({"x":120.0,"y":80.0,"width":1180.0,"height":820.0,"maximized":false,"fullscreen":false});
+        let maximized = Observed { maximized: true, ..observed(1912.0, -8.0, 1920.0, 1040.0) };
+        assert_eq!(
+            captured_geometry(maximized, Some(&saved), cfg!(windows)),
+            Some(json!({"x":1912.0,"y":-8.0,"width":1180.0,"height":820.0,"maximized":true,"fullscreen":false}))
+        );
+        let fullscreen = Observed { fullscreen: true, ..observed(0.0, 0.0, 1920.0, 1080.0) };
+        assert_eq!(captured_geometry(fullscreen, Some(&saved), cfg!(windows)).unwrap()["width"], 1180.0);
+        // With no earlier frame the screen-sized one is all there is.
+        assert_eq!(captured_geometry(maximized, None, cfg!(windows)).unwrap()["width"], 1920.0);
     }
 
     #[test]

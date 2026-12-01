@@ -400,6 +400,29 @@ struct PublicationIntent {
     sha256: String,
 }
 
+/// Platform change time, captured only where the filesystem exposes it. An
+/// unprivileged process can restore `mtime` after rewriting a file, so a
+/// receipt that proves nothing beyond `mtime` cannot authorize skipping a
+/// hash pass. Unix `ctime` is updated by the write itself and cannot be set
+/// back from userland; a zero or out-of-range change time is treated as
+/// unprovable and fails closed. Windows reads `ChangeTime` from the open handle
+/// as an additional signal, but receipts still fail closed there because a
+/// same-user writer can restore it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ChangeTime {
+    seconds: i64,
+    nanos: u32,
+}
+
+#[cfg(unix)]
+fn change_time(seconds: i64, nanos: i64) -> Option<ChangeTime> {
+    let nanos = u32::try_from(nanos).ok()?;
+    if nanos >= 1_000_000_000 || (seconds == 0 && nanos == 0) {
+        return None;
+    }
+    Some(ChangeTime { seconds, nanos })
+}
+
 /// The exact part inode one checksum pass covered. `links` is part of the
 /// receipt so a hard link created after the pass can never authorize reuse.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -415,6 +438,8 @@ struct PartIdentity {
     #[serde(default)]
     mtime_nanos: u32,
     #[serde(default)]
+    change: Option<ChangeTime>,
+    #[serde(default)]
     links: u64,
 }
 
@@ -425,6 +450,7 @@ enum VerificationOutcome {
     Failed,
 }
 
+#[cfg(any(unix, test))]
 const VERIFICATION_RECEIPT_VERSION: u32 = 1;
 
 /// A durable checksum receipt. Reuse is fail-closed: any unknown version,
@@ -450,6 +476,7 @@ fn part_identity(metadata: &fs::Metadata) -> Option<PartIdentity> {
         inode: metadata.ino(),
         mtime_seconds: metadata.mtime(),
         mtime_nanos: u32::try_from(metadata.mtime_nsec()).ok()?,
+        change: change_time(metadata.ctime(), metadata.ctime_nsec()),
         links: metadata.nlink(),
     })
 }
@@ -465,30 +492,28 @@ fn part_identity(_metadata: &fs::Metadata) -> Option<PartIdentity> {
 /// through an open handle (`GetFileInformationByHandle`); the stable `std`
 /// metadata accessors do not carry them. The volume serial and 64-bit file
 /// index are the NTFS equivalent of `dev`/`ino`: both are stable across rename
-/// and differ for any replacement file, so a receipt still proves "this exact
-/// file" exactly as the Unix inode pair does.
+/// and differ for any replacement file, so an identity proves "this exact
+/// file"; byte identity additionally needs a change time. `ChangeTime` is read
+/// from the open handle, but `verification_receipt` still refuses Windows
+/// receipts because a same-user writer can restore it. Resume therefore
+/// rehashes there rather than trusting a restorable timestamp.
 #[cfg(windows)]
-fn handle_identity(handle: std::os::windows::io::BorrowedHandle<'_>) -> std::io::Result<PartIdentity> {
-    use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
-    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: the borrowed handle stays open for this synchronous call and
-    // `info` is a valid, writable output structure.
-    unsafe { GetFileInformationByHandle(HANDLE(handle.as_raw_handle()), &mut info) }
-        .map_err(crate::fs_ext::win32_error)?;
+fn handle_identity(file: &File) -> std::io::Result<PartIdentity> {
+    let info = winapi_util::file::information(file)?;
     // FILETIME counts 100 ns intervals since 1601-01-01 (UTC).
-    let ticks = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
-        | u64::from(info.ftLastWriteTime.dwLowDateTime);
+    let ticks = info.last_write_time().unwrap_or(0);
     let unix_ticks = i128::from(ticks) - 116_444_736_000_000_000;
     Ok(PartIdentity {
-        size: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
-        device: u64::from(info.dwVolumeSerialNumber),
-        inode: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        size: info.file_size(),
+        device: info.volume_serial_number(),
+        inode: info.file_index(),
         mtime_seconds: i64::try_from(unix_ticks.div_euclid(10_000_000))
             .map_err(|_| std::io::Error::other("File time is out of range"))?,
         mtime_nanos: (unix_ticks.rem_euclid(10_000_000) * 100) as u32,
-        links: u64::from(info.nNumberOfLinks),
+        change: crate::publication::windows_change_time(file).and_then(|(seconds, nanos)| {
+            Some(ChangeTime { seconds, nanos: u32::try_from(nanos).ok()? })
+        }),
+        links: info.number_of_links(),
     })
 }
 
@@ -497,8 +522,7 @@ fn handle_identity(handle: std::os::windows::io::BorrowedHandle<'_>) -> std::io:
 fn file_identity(file: &File) -> Result<Option<PartIdentity>, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsHandle;
-        handle_identity(file.as_handle()).map(Some).map_err(|e| e.to_string())
+        handle_identity(file).map(Some).map_err(|e| e.to_string())
     }
     #[cfg(not(windows))]
     {
@@ -510,12 +534,11 @@ fn file_identity(file: &File) -> Result<Option<PartIdentity>, String> {
 async fn tokio_file_identity(file: &tokio::fs::File) -> Result<Option<PartIdentity>, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsHandle;
         // A handle query can block on network volumes; keep it off the async
         // worker, as tokio's own metadata() does. The duplicate refers to the
         // same file object, so the identity is that of `file`.
         let duplicate = file.try_clone().await.map_err(|e| e.to_string())?.into_std().await;
-        tokio::task::spawn_blocking(move || handle_identity(duplicate.as_handle()))
+        tokio::task::spawn_blocking(move || handle_identity(&duplicate))
             .await
             .map_err(|e| e.to_string())?
             .map(Some)
@@ -528,40 +551,63 @@ async fn tokio_file_identity(file: &tokio::fs::File) -> Result<Option<PartIdenti
 }
 
 /// Build a receipt for a completed pass. `None` means this platform cannot
-/// prove identity and the caller must leave the receipt absent.
+/// prove a change time and the caller must leave the receipt absent; an
+/// mtime-only receipt can be forged by restoring the timestamp after a write.
 fn verification_receipt(
     identity: Option<PartIdentity>,
     digest: &str,
     outcome: VerificationOutcome,
     error: Option<String>,
 ) -> Option<VerificationReceipt> {
-    let identity = identity?;
-    hex::decode_to_slice(digest, &mut [0u8; 32]).ok()?;
-    Some(VerificationReceipt {
-        version: VERIFICATION_RECEIPT_VERSION,
-        identity,
-        sha256: digest.to_owned(),
-        outcome,
-        error,
-    })
+    // Windows `ChangeTime` is user-settable; keep receipt reuse fail-closed.
+    #[cfg(not(unix))]
+    {
+        let _ = (identity, digest, outcome, error);
+        None
+    }
+    #[cfg(unix)]
+    {
+        let identity = identity?;
+        identity.change?;
+        hex::decode_to_slice(digest, &mut [0u8; 32]).ok()?;
+        Some(VerificationReceipt {
+            version: VERIFICATION_RECEIPT_VERSION,
+            identity,
+            sha256: digest.to_owned(),
+            outcome,
+            error,
+        })
+    }
 }
 
 /// A receipt may only skip hashing while it proves this exact inode still holds
-/// the same bytes. A changed size, mtime, device, inode or link count rehashes.
+/// the same bytes. A changed size, mtime, device, inode, link count or change
+/// time rehashes. An identity without a provable change time never matches;
+/// Windows never issues a receipt because its change time is user-settable.
 fn matching_receipt<'a>(
     stored: &'a StoredJob,
     identity: Option<&PartIdentity>,
 ) -> Option<&'a VerificationReceipt> {
-    let receipt = stored.verification.as_ref()?;
-    if receipt.version != VERIFICATION_RECEIPT_VERSION {
-        return None;
+    // Windows `ChangeTime` is user-settable. Never trust a persisted receipt
+    // there, including one loaded from another platform or an older build.
+    #[cfg(not(unix))]
+    {
+        let _ = (stored, identity);
+        None
     }
-    hex::decode_to_slice(&receipt.sha256, &mut [0u8; 32]).ok()?;
-    let identity = identity?;
-    if identity.links != 1 || *identity != receipt.identity {
-        return None;
+    #[cfg(unix)]
+    {
+        let receipt = stored.verification.as_ref()?;
+        if receipt.version != VERIFICATION_RECEIPT_VERSION {
+            return None;
+        }
+        hex::decode_to_slice(&receipt.sha256, &mut [0u8; 32]).ok()?;
+        let identity = identity?;
+        if identity.links != 1 || identity.change.is_none() || *identity != receipt.identity {
+            return None;
+        }
+        Some(receipt)
     }
-    Some(receipt)
 }
 
 /// Privacy and read-only revocation are hard stops even for a purely local
@@ -654,7 +700,7 @@ struct Inner {
     #[cfg(test)]
     verify_gates: Mutex<[Option<AsyncGate>; 2]>,
     #[cfg(all(test, unix))]
-    native_copy_gate: Mutex<Option<FinalizeGate>>,
+    native_copy_gate: Mutex<Option<(u64, FinalizeGate)>>,
     #[cfg(all(test, unix))]
     native_copy_bytes: AtomicU64,
     #[cfg(test)]
@@ -2193,6 +2239,11 @@ struct NativeStage {
     inode: u64,
 }
 
+#[cfg(any(target_os = "ios", all(test, unix)))]
+const NATIVE_COPY_CHECKPOINT_BYTES: u64 = 64 * 1024 * 1024;
+#[cfg(any(target_os = "ios", all(test, unix)))]
+const NATIVE_COPY_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+
 /// The native stage remains its immutable transport receipt until acknowledge.
 /// Copy into the pre-existing locked part rather than replacing its ownership;
 /// synchronized prefix checkpoints make pause/restart resume this local copy.
@@ -2209,6 +2260,9 @@ fn copy_native_completion(
         .map_err(|error| format!("Opening completed native download: {error}"))?;
     let metadata = source.metadata().map_err(|error| error.to_string())?;
     let identity = part_identity(&metadata).ok_or("Native download has no stable inode receipt")?;
+    if identity.change.is_none() {
+        return Err("Native download has no provable change time".into());
+    }
     if identity.device != stage.device || identity.inode != stage.inode
         || identity.size != stage.total || identity.links != 1 || stage.total < 80
     {
@@ -2247,6 +2301,12 @@ fn copy_native_completion(
     source.seek(std::io::SeekFrom::Start(copied)).map_err(|error| error.to_string())?;
     let checkpoint = |destination: &File, copied: u64| -> Result<(), String> {
         destination.sync_all().map_err(|error| format!("Synchronizing native download part: {error}"))?;
+        let after = verified.file().metadata().map_err(|error| error.to_string())?;
+        if part_identity(&after).as_ref() != Some(&identity)
+            || !verified.matches_path(&stage.path).map_err(|error| error.to_string())?
+        {
+            return Err("Native download stage changed while its bytes were being adopted".into());
+        }
         inner.update(id, |stored| {
             let native = stored.native.as_mut().unwrap();
             native.copied = copied;
@@ -2259,6 +2319,7 @@ fn copy_native_completion(
     };
     let mut buffer = vec![0u8; WRITE_BUDGET];
     let mut synced = copied;
+    let mut checked_space_at = copied;
     let mut last_sync = Instant::now();
     while copied < stage.total {
         if let Some(action) = local_stop_action(inner, id)? {
@@ -2274,36 +2335,38 @@ fn copy_native_completion(
         destination.write_all(&buffer[..count])
             .map_err(|error| format!("Adopting native download bytes: {error}"))?;
         copied += count as u64;
-        #[cfg(test)]
-        {
-            inner.native_copy_bytes.fetch_add(count as u64, Ordering::SeqCst);
-            let gate = if copied < stage.total {
-                inner.native_copy_gate.lock().unwrap().take()
-            } else {
-                None
-            };
-            if let Some(gate) = gate {
+        if copied < stage.total {
+            // A space probe does not claim a durable prefix. Keep probing at
+            // the same cadence, but bound the lost copy window separately.
+            if space_check_due(copied, checked_space_at) {
+                if let Err(error) = check_space(&part, stage.total - copied) {
+                    // A low-space stop still retains the prefix just copied.
+                    checkpoint(&destination, copied)?;
+                    return Err(error);
+                }
+                checked_space_at = copied;
+            }
+            if copied - synced >= NATIVE_COPY_CHECKPOINT_BYTES
+                || last_sync.elapsed() >= NATIVE_COPY_CHECKPOINT_INTERVAL
+            {
                 checkpoint(&destination, copied)?;
                 synced = copied;
                 last_sync = Instant::now();
+            }
+        }
+        #[cfg(test)]
+        {
+            inner.native_copy_bytes.fetch_add(count as u64, Ordering::SeqCst);
+            let mut pending = inner.native_copy_gate.lock().unwrap();
+            let gate = if pending.as_ref().is_some_and(|(after, _)| copied >= *after) {
+                pending.take().map(|(_, gate)| gate)
+            } else { None };
+            drop(pending);
+            if let Some(gate) = gate {
                 let _ = gate.entered.send(());
                 let _ = gate.release.recv();
             }
         }
-        if copied < stage.total
-            && (last_sync.elapsed() >= SYNC_INTERVAL || space_check_due(copied, synced))
-        {
-            checkpoint(&destination, copied)?;
-            check_space(&part, stage.total - copied)?;
-            synced = copied;
-            last_sync = Instant::now();
-        }
-    }
-    let after = verified.file().metadata().map_err(|error| error.to_string())?;
-    if part_identity(&after).as_ref() != Some(&identity)
-        || !verified.matches_path(&stage.path).map_err(|error| error.to_string())?
-    {
-        return Err("Native download stage changed while its bytes were being adopted".into());
     }
     checkpoint(&destination, copied)?;
     local_stop_action(inner, id)
@@ -2350,7 +2413,7 @@ async fn execute_native_transfer(
             let original = checked_url(&stored.job.url, true)?;
             if stored.transfer_url.is_none() {
                 if original.path().ends_with(".meta4") || original.path().ends_with(".metalink") {
-                    let resolved = resolve_metalink(inner, &original, signal).await?;
+                    let resolved = resolve_metalink(inner, &original, signal, None).await?;
                     inner.update(id, |stored| {
                         stored.transfer_url = Some(resolved.url);
                         stored.expected_size = Some(resolved.size);

@@ -233,7 +233,7 @@ pub(crate) fn rename_into_directory_noreplace(
 ) -> std::io::Result<()> {
     use std::{
         ffi::c_void,
-        mem::{offset_of, size_of},
+        mem::size_of,
         os::windows::ffi::OsStrExt,
     };
     // FILE_RENAME_INFORMATION: the BOOLEAN ReplaceIfExists shares its slot
@@ -260,7 +260,10 @@ pub(crate) fn rename_into_directory_noreplace(
             length: u32,
             class: u32,
         ) -> i32;
-        fn RtlNtStatusToDosError(status: i32) -> u32;
+        // No pointer arguments and total over every NTSTATUS: every i32 is a
+        // valid input and the call only maps a status code for the current
+        // thread, so rustc can require no precondition of us.
+        safe fn RtlNtStatusToDosError(status: i32) -> u32;
     }
     const FILE_RENAME_INFORMATION: u32 = 10;
     const STATUS_PENDING: i32 = 0x103;
@@ -280,9 +283,8 @@ pub(crate) fn rename_into_directory_noreplace(
     let too_long = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "Rename filename is too long");
     let name_bytes = wide.len().checked_mul(2).ok_or_else(too_long)?;
     let name_length = u32::try_from(name_bytes).map_err(|_| too_long())?;
-    let length = offset_of!(RenameInformation, file_name)
+    let length = size_of::<RenameInformation>()
         .checked_add(name_bytes)
-        .map(|length| length.max(size_of::<RenameInformation>()))
         .and_then(|length| u32::try_from(length).ok())
         .ok_or_else(too_long)?;
     // usize backing gives pointer alignment; zero-filling covers ABI padding.
@@ -307,8 +309,7 @@ pub(crate) fn rename_into_directory_noreplace(
     if status >= 0 && status != STATUS_PENDING {
         Ok(())
     } else {
-        // SAFETY: a pure status-code conversion with no pointer arguments.
-        let code = unsafe { RtlNtStatusToDosError(status) };
+        let code = RtlNtStatusToDosError(status);
         Err(std::io::Error::from_raw_os_error(code as i32))
     }
 }
@@ -365,21 +366,73 @@ pub(crate) fn remove_empty_directory_verified(
     // SAFETY: `handle` is owned by `directory`, which outlives both synchronous
     // calls; each buffer matches its class (FILE_DISPOSITION_INFO_EX is a ULONG
     // of flags, FILE_DISPOSITION_INFO a BOOLEAN) and outlives the call.
-    if unsafe { SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO_EX, std::ptr::from_ref(&flags).cast(), 4) } == 0 {
-        let error = std::io::Error::last_os_error();
-        // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER,
-        // ERROR_INVALID_LEVEL: the volume lacks POSIX deletion.
-        if !matches!(error.raw_os_error(), Some(1 | 50 | 87 | 124)) {
-            return Err(error);
+    let disposition = unsafe {
+        if SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO_EX, std::ptr::from_ref(&flags).cast(), 4) != 0 {
+            Ok(())
+        } else {
+            let error = std::io::Error::last_os_error();
+            // ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, ERROR_INVALID_PARAMETER,
+            // ERROR_INVALID_LEVEL: the volume lacks POSIX deletion.
+            if !matches!(error.raw_os_error(), Some(1 | 50 | 87 | 124)) {
+                Err(error)
+            } else {
+                let delete: u8 = 1;
+                if SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, std::ptr::from_ref(&delete).cast(), 1) == 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(())
+                }
+            }
         }
-        let delete: u8 = 1;
-        // SAFETY: as above.
-        if unsafe { SetFileInformationByHandle(handle, FILE_DISPOSITION_INFO, std::ptr::from_ref(&delete).cast(), 1) } == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
+    };
+    disposition?;
     drop(directory);
     Ok(())
+}
+
+/// Windows: one `MoveFileExW` for every whole-path move the app performs.
+///
+/// `NoReplace` passes no flags, so an existing destination fails with
+/// ERROR_ALREADY_EXISTS and a cross-volume pair fails with ERROR_NOT_SAME_DEVICE
+/// instead of degenerating into copy-then-delete. `ReplaceWriteThrough` passes
+/// REPLACE_EXISTING | WRITE_THROUGH, so replacing a file never opens a window
+/// where the destination is missing and the rename is flushed before return.
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum MoveKind {
+    NoReplace,
+    ReplaceWriteThrough,
+}
+
+/// Move `source` to `destination` with the flag set `kind` selects. Both paths
+/// must be NUL-free; the buffers are built here and live only for the call.
+#[cfg(windows)]
+pub(crate) fn move_file(source: &Path, destination: &Path, kind: MoveKind) -> std::io::Result<()> {
+    use std::io;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+    use windows::core::PCWSTR;
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let mut value: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if value.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Publication path contains NUL"));
+        }
+        value.push(0);
+        Ok(value)
+    }
+    let flags = match kind {
+        MoveKind::NoReplace => 0,
+        MoveKind::ReplaceWriteThrough => MOVEFILE_REPLACE_EXISTING.0 | MOVEFILE_WRITE_THROUGH.0,
+    };
+    let from = wide(source)?;
+    let to = wide(destination)?;
+    // SAFETY: `wide` rejects embedded NULs and appends a terminator, so both
+    // buffers are NUL-terminated and outlive this synchronous call; the flags
+    // value is the documented DWORD bitmask and neither buffer is retained.
+    unsafe { MoveFileExW(PCWSTR(from.as_ptr()), PCWSTR(to.as_ptr()), MOVE_FILE_FLAGS(flags)) }
+        .map_err(crate::fs_ext::win32_error)
 }
 
 /// Windows: NTFS refuses to rename a directory while any file inside it is
@@ -451,9 +504,23 @@ pub fn check_file_size(directory: &Path, size: u64) -> Result<(), String> {
 /// creating or modifying anything. `None` means the platform or sandbox does
 /// not report capacity; callers must present that honestly, not as zero.
 pub fn volume_space(path: &Path) -> Option<(u64, u64)> {
-    let existing = path.ancestors().find(|candidate| candidate.is_dir())?;
-    let free = crate::fs_ext::available_space(existing).ok()?;
-    let total = crate::fs_ext::total_space(existing).ok()?;
+    // Unix statvfs needs an existing directory; Windows resolves missing paths
+    // through an open handle. Do not substitute a parent on Windows.
+    #[cfg(not(windows))]
+    let path = {
+        let mut candidate = path;
+        loop {
+            match std::fs::metadata(candidate) {
+                Ok(metadata) if metadata.is_dir() => break candidate,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return None,
+            }
+            candidate = candidate.parent()?;
+        }
+    };
+    let free = crate::fs_ext::available_space(path).ok()?;
+    let total = crate::fs_ext::total_space(path).ok()?;
     Some((free, total))
 }
 
@@ -505,48 +572,12 @@ fn fat_apple_name(field: &[u8]) -> Result<bool, String> {
 
 #[cfg(windows)]
 fn fat_filesystem(directory: &Path) -> Result<bool, String> {
-    use std::{os::windows::ffi::OsStrExt, ptr};
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetVolumePathNameW(path: *const u16, volume: *mut u16, length: u32) -> i32;
-        fn GetVolumeInformationW(
-            root: *const u16,
-            name: *mut u16,
-            name_length: u32,
-            serial: *mut u32,
-            component: *mut u32,
-            flags: *mut u32,
-            filesystem: *mut u16,
-            filesystem_length: u32,
-        ) -> i32;
-    }
-    let path: Vec<u16> = directory.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut root = [0u16; 32768];
-    let mut filesystem = [0u16; 64];
-    if unsafe { GetVolumePathNameW(path.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0
-        || unsafe {
-            GetVolumeInformationW(
-                root.as_ptr(),
-                ptr::null_mut(),
-                0,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                filesystem.as_mut_ptr(),
-                filesystem.len() as u32,
-            )
-        } == 0
-    {
-        return Err(format!(
-            "Inspecting download filesystem: {}",
-            std::io::Error::last_os_error()
-        ));
-    }
-    let end = filesystem
-        .iter()
-        .position(|c| *c == 0)
-        .unwrap_or(filesystem.len());
-    Ok(fat_windows_name(&filesystem[..end]))
+    // Query the filesystem through the destination's own handle, so a remote
+    // mounted folder or junction reports the volume that holds the download.
+    let name = crate::fs_ext::filesystem_name(directory)
+        .map_err(|error| format!("Inspecting download filesystem: {error}"))?;
+    let name: Vec<u16> = name.encode_utf16().collect();
+    Ok(fat_windows_name(&name))
 }
 
 #[cfg(any(windows, test))]

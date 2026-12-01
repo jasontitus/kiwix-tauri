@@ -28,7 +28,12 @@
 //! and recorded directory identity. Failed publication checks preserve recovery
 //! identities without deleting potentially unowned output. Uncommitted publication
 //! checkpoints are reclaimable; unresolved records follow later jobs as visible
-//! recovery warnings rather than blocking unrelated compositions. Fresh publication
+//! recovery warnings rather than blocking unrelated compositions. Delete and
+//! cancel demote a partial they cannot prove and reclaim to such a record, so a
+//! retained checkpoint never outlives the last way to resume or remove it. An
+//! explicit Delete says so, and a later Delete retries the same ownership-proven
+//! reclaim on every such record; a warning is otherwise dismissed explicitly,
+//! and dismissal never touches the file. Fresh publication
 //! also holds the library reservation guard, so even a missing installed book's
 //! path cannot be filled with another acquisition's bytes.
 //! Low-space admission runs after recipe metadata and cache accounting, before
@@ -38,6 +43,7 @@
 //! warning for explicit retry of the same request with its opaque acknowledgement.
 //! Replacing the current job retains earlier completed destinations as durable
 //! automatic-monitor exclusions only, never as publication or import authority.
+#![forbid(unsafe_code)]
 use base64::{engine::general_purpose::STANDARD, Engine};
 use crate::map_chunk_cache::{MapChunkCache, MAX_BYTES as MAX_CACHE_BYTES};
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -52,7 +58,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
@@ -259,6 +265,13 @@ pub struct MapJob {
     pub total: u64,
     pub incoming: u64,
     pub incoming_total: u64,
+    /// Mean bytes per second of the block being fetched from the network, or
+    /// of the last one while the next is prepared. Zero whenever the most
+    /// recent block came from the cache or a local map, and when idle. There
+    /// is deliberately no ETA: how much of the remainder must be downloaded is
+    /// unknown until each block has been tried against the cache and local maps.
+    #[serde(default)]
+    pub speed: u64,
     pub error: Option<String>,
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,6 +286,11 @@ pub struct MapJob {
     pub resumable: bool,
     #[serde(default)]
     pub can_remove_from_list: bool,
+    /// Where each preserved recovery entry was kept. Filled only by `status()`
+    /// and never read back from a journal; every string is exactly the `path`
+    /// that `forget_recovery` accepts.
+    #[serde(default, skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    pub recovery_paths: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resume: Option<MapResume>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +390,38 @@ impl MapJob {
         Ok(false)
     }
 
+    /// The one reported location of a preserved recovery entry, used by the
+    /// warning text, `recovery_paths` and `forget_recovery` alike.
+    ///
+    /// A cleanup that captured the entry and then could neither finish nor put
+    /// it back leaves it inside its private capability directory. That is the
+    /// only case probed here, so the report names where the bytes really are;
+    /// the probe informs a message and never authorizes anything.
+    fn recovery_path(record: &OwnedPartial) -> PathBuf {
+        match Self::captured_path(record) {
+            Some(captured) if fs::symlink_metadata(&captured).is_ok() => captured,
+            _ => Self::journaled_path(record),
+        }
+    }
+
+    fn journaled_path(record: &OwnedPartial) -> PathBuf {
+        let name = record
+            .publication
+            .as_ref()
+            .map_or(record.name.as_str(), |saved| saved.name.as_str());
+        record.destination.join(name)
+    }
+
+    fn captured_path(record: &OwnedPartial) -> Option<PathBuf> {
+        record.capture.as_ref().map(|capture| record.destination.join(&capture.name).join(&record.name))
+    }
+
+    /// Either location names the record, so a dismissal still finds it when
+    /// the entry moved between the status that reported it and the request.
+    fn recovery_path_matches(record: &OwnedPartial, path: &Path) -> bool {
+        Self::journaled_path(record) == path || Self::captured_path(record).is_some_and(|captured| captured == path)
+    }
+
     /// Remove only the recovery sentence from the visible error, keeping any
     /// other failure (for example a low-disk warning) intact.
     fn clear_recovery_warning(&mut self) {
@@ -399,6 +449,13 @@ impl MapJob {
     }
 
     fn append_recovery_warning(&mut self) {
+        self.append_recovery_warning_because(&[]);
+    }
+
+    /// `reasons[i]` is why the latest attempt kept `recovery_records[i]`; it is
+    /// written beside that record's path. Reasons are part of the recovery
+    /// sentence, so they leave with it.
+    fn append_recovery_warning_because(&mut self, reasons: &[Option<String>]) {
         use std::fmt::Write;
         if self.recovery_records.is_empty() {
             return;
@@ -410,11 +467,10 @@ impl MapJob {
             if index != 0 {
                 warning.push_str(", ");
             }
-            let name = record
-                .publication
-                .as_ref()
-                .map_or(record.name.as_str(), |saved| saved.name.as_str());
-            let _ = write!(warning, "{}", record.destination.join(name).display());
+            let _ = write!(warning, "{}", Self::recovery_path(record).display());
+            if let Some(Some(reason)) = reasons.get(index) {
+                let _ = write!(warning, " ({reason})");
+            }
         }
         self.error = Some(
             if let Some(mut value) = error
@@ -576,6 +632,12 @@ struct Inner {
     before_publish_commit: BeforePublish,
     #[cfg(test)]
     before_worker: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Make the exclusive capture step of explicit cleanup fail.
+    #[cfg(test)]
+    fail_capture: std::sync::atomic::AtomicBool,
+    /// Make syncing an output checkpoint at or beyond this many bytes fail.
+    #[cfg(test)]
+    fail_sync_from: Mutex<Option<u64>>,
 }
 
 impl Inner {
@@ -607,7 +669,7 @@ fn checked_client() -> Result<reqwest::Client, String> {
                 std::env::consts::OS
             ))
             .connect_timeout(Duration::from_secs(20))
-            .timeout(Duration::from_secs(90))
+            .read_timeout(Duration::from_secs(90))
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 8 {
                     return attempt.error("Too many StreetZim redirects");
@@ -641,6 +703,61 @@ pub async fn fetch_catalog(url: &str) -> Result<MapCatalog, String> {
 }
 
 /// Read only catalog/recipe JSON; never open source payload, cache or job state.
+#[cfg(mobile)]
+const RECIPE_CACHE_MAX: usize = 1;
+#[cfg(not(mobile))]
+const RECIPE_CACHE_MAX: usize = 2;
+const RECIPE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type RecipeCacheEntry = ((String, String), Instant, Arc<Recipe>);
+static RECIPE_CACHE: LazyLock<Mutex<Vec<RecipeCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+pub(crate) fn clear_recipe_cache() {
+    RECIPE_CACHE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+}
+
+async fn fetch_recipe_cached(
+    client: &reqwest::Client,
+    url: Url,
+    expected_md5: &str,
+    control: &Control,
+) -> Result<Arc<Recipe>, String> {
+    control.check()?;
+    let key = (url.as_str().to_owned(), expected_md5.to_owned());
+    let now = Instant::now();
+    {
+        let mut cache = RECIPE_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.retain(|(_, at, _)| now.saturating_duration_since(*at) < RECIPE_CACHE_TTL);
+        if let Some(index) = cache.iter().position(|(cached_key, _, _)| *cached_key == key) {
+            let entry = cache.remove(index);
+            let recipe = entry.2.clone();
+            cache.push(entry);
+            return Ok(recipe);
+        }
+    }
+    let recipe = Arc::new(fetch_json::<Recipe>(client, url, control).await?);
+    if recipe.md5 == expected_md5 {
+        let mut cache = RECIPE_CACHE
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        cache.retain(|(cached_key, at, _)| {
+            *cached_key != key && now.saturating_duration_since(*at) < RECIPE_CACHE_TTL
+        });
+        while cache.len() >= RECIPE_CACHE_MAX {
+            cache.remove(0);
+        }
+        cache.push((key, now, recipe.clone()));
+    }
+    Ok(recipe)
+}
+
 pub async fn fetch_recipe_metadata(
     url: &str,
     region_id: &str,
@@ -659,9 +776,13 @@ pub async fn fetch_recipe_metadata(
             .ok_or("Selected map region is not in the catalog")?;
         let version = region.menu.iter().find(|version| version.lang == language)
             .ok_or("Selected map language is not offered")?;
-        let recipe: Recipe = fetch_json(
-            &client, recipe_url(&checked_url(&url)?, &version.recipe)?, &worker_control,
-        ).await?;
+        let recipe = fetch_recipe_cached(
+            &client,
+            recipe_url(&checked_url(&url)?, &version.recipe)?,
+            &version.md5,
+            &worker_control,
+        )
+        .await?;
         if !recipe.matches_catalog(&region, version) {
             return Err("Recipe does not match the selected catalog version".into());
         }
@@ -739,6 +860,7 @@ impl CatalogRegistry {
 
     #[cfg(any(mobile, test))]
     async fn retire(&self) -> Result<(), String> {
+        clear_recipe_cache();
         let _retirement = self.retirement.lock().await;
         let mut tasks = {
             let mut workers = self.workers.lock().map_err(|_| "Catalog ownership lock poisoned")?;
@@ -929,10 +1051,12 @@ pub(crate) mod evaluation {
             id: "android-evaluation".into(), status: "validating".into(), created_at: None,
             region_id: "synthetic".into(), language: "evaluation".into(),
             written: 0, total: recipe.size, incoming: 0, incoming_total: 0,
+            speed: 0,
             error: None, path: None, owned_partial: None, recovery_records: Vec::new(),
             blocks_total: None, blocks_ready: None, blocks_downloaded: None, decision: None,
             resumable: false, resume: None, published: None,
             can_remove_from_list: false,
+            recovery_paths: Vec::new(),
             monitored_paths: Vec::new(),
             retained_publications: Vec::new(),
             history_dismissed: false,

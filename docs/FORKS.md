@@ -20,13 +20,14 @@ Surveyed 2026-11-05 against libzim `main` at ad888b4 (2026-10-19, after 9.8.2), 
 | html5ever and markup5ever | Five Rust source and test files across two crates | Kiwix memory-safety hardening | Published 0.39.0 uses intrinsics and unchecked slices | Keep the original crates, token behavior, bounded consumer tests and platform measurements with the forks |
 | cssparser | Five changed Rust source files | Memory-safety hardening | Audited at 0.37.0 | Keep the source and fixtures with the app and compare CSS behavior on upgrades |
 | mdns-sd | ~1,900 lines | Hardening against hostile LAN packets | Partly fixed in 0.21 | Rebase onto 0.21.7, then offer the cache bounds upstream |
-| librqbit-sha1-wrapper 9.1.0 | Checked RustCrypto SHA-1 and SHA-256 | Application memory-safety hardening | Published 9.1.0 selects AWS-LC with `sha1-ring` | Preserve both torrent hash parity and TLS algorithm coverage on upgrades |
+| librqbit-sha1-wrapper 9.1.0 | Checked RustCrypto SHA-1 and SHA-256 | Application memory-safety hardening | Published 9.1.0 selects AWS-LC with `sha1-ring`; the vendored librqbit manifest selects `rustls-no-provider` and the app installs ring | Preserve torrent hash parity, the startup provider install and TLS algorithm coverage on upgrades |
 | librqbit-dualstack-sockets | iOS binding and checked interface handling | Yes: does not build for iOS | Yes, in 0.7.0 | Upstream PR; trivial |
+| librqbit-utp 0.7.0 | ringbuf 0.5.3 upgrade | RUSTSEC-2026-0293 in ringbuf 0.4.8 | Not re-checked | Keep until upstream updates its ringbuf constraint |
 | rustls-platform-verifier (Android Kotlin) | Unchanged source; build files only | No: vendored instead of upstream's GitHub-hosted Maven archive | n/a | Keep pinned to Cargo.lock; re-vendor on every crate update |
 
 ## libzim (C++)
 
-The app links a pinned libzim 9.8.2 built with five patches (`src-tauri/native/libzim-*.patch`). Every SDK applies split-ranges and retained-fd. Android also applies zstd-accounting and decoded-cluster-retirement, and ARMv7 also applies LP32 (`scripts/build-*-sdk.py`). POSIX SDKs add the Xapian patch; Windows does not.
+The app does not link libzim: it reads ZIM content with Zimru and searches embedded indexes with zimfile-xapian (`docs/PACKAGING.md`, `docs/DEPENDENCIES.md`). The five patches (`src-tauri/native/libzim-*.patch`) apply only to the pinned libzim 9.8.2 SDKs that the comparison and previous-release recipes build (`scripts/build-*-sdk.py`, `docs/windows-agent-tools/`). Every such SDK applies split-ranges and retained-fd. Android also applies zstd-accounting and decoded-cluster-retirement, and ARMv7 also applies LP32 (`scripts/build-*-sdk.py`). POSIX SDKs add the Xapian patch; Windows does not.
 
 ### retained-fd: opening archives from file descriptors
 
@@ -66,13 +67,15 @@ What it does fix is edge cases: zero-size reads, and reads ending exactly at the
 
 This adds `Xapian::Database::open_fd_at(fd, offset)`, which opens a single-file Glass database at an absolute offset with `pread`, never touching the descriptor's position. Xapian 1.4.32's `Database(int fd)` takes its base offset from `lseek(fd, 0, SEEK_CUR)` and seeks again on version reads. This is a feature request rather than a bug fix, and it is only needed for fd-based search (retained-fd item 3).
 
-## Replacing libzim with zimru
+## Replacing libzim with zimru (done; pre-migration analysis)
 
-[zimru](https://github.com/jasontitus/zimru) is a clean-room, MIT-licensed Rust ZIM reader/writer. A separate `libzim-shim` (not yet public) exposes libzim's C++ API (`zim::Archive`, `zim::Searcher`, `zim::SuggestionSearcher`, …) on top of zimru and Xapian. [xapianbuilder](https://github.com/jasontitus/xapianbuilder) builds indexes only and has no query API, so it is not part of the read path. Nothing in this repository's history mentions zimru, so why the original implementation chose libzim was never recorded.
+This migration is complete: the app reads archives with `zimru` and searches with `zimfile-xapian` (pinned in `src-tauri/Cargo.toml`), and the C++ bridge `src-tauri/native/archive.cpp` has been removed. The rest of this section is the analysis written before the migration and is not a current gap list.
+
+[zimru](https://github.com/jasontitus/zimru) is a clean-room, MIT-licensed Rust ZIM reader/writer. A separate `libzim-shim` (not yet public) exposes libzim's C++ API (`zim::Archive`, `zim::Searcher`, `zim::SuggestionSearcher`, …) on top of zimru and Xapian. [xapianbuilder](https://github.com/jasontitus/xapianbuilder) builds indexes only and has no query API, so it is not part of the read path.
 
 ### What the app needs from a ZIM engine
 
-`src-tauri/native/archive.cpp` uses a small slice of libzim:
+`src-tauri/native/archive.cpp` used a small slice of libzim:
 
 - open by path, or from a vector of `FdInput` (whole or split archives, already-open descriptors);
 - `OpenConfig().preloadXapianDb(false)`;
@@ -82,7 +85,7 @@ This adds `Xapian::Database::open_fd_at(fd, offset)`, which opens a single-file 
 - `SuggestionSearcher`;
 - `checkIntegrity(CHECKSUM)`.
 
-### Gaps today
+### Gaps at the time of the analysis
 
 | Need | zimru | libzim-shim |
 |---|---|---|
@@ -164,6 +167,8 @@ The app pins librqbit 9.1.0 and its local Apache-2.0 hash wrapper. The existing 
 On iOS the crate compiles the Linux `bind_device` path, which socket2 provides only on Android, Fuchsia and Linux, so the crate does not build for iOS. The patch extends the macOS index-based (`IP_BOUND_IF`) branch to iOS. The original iOS fix changes two platform conditions.
 
 The app fork now also forbids unsafe Rust across the socket crate. Named interface selection uses the same typed Unix name-to-index lookup as the nearby route code. It checks the retained UTF-8 name and preserves socket2's platform-specific interface binding. Tests configure tracing directly without changing the process environment. The upstream Apache-2.0 notice applies to this fork. Both the app and the fork select nix 0.32.0 for the interface APIs. Version 0.31.3's network feature references macOS-only constants on iOS. Version 0.32.0 guards those APIs and the fork compiles for both ARM64 iOS devices and simulators.
+
+The fork also falls back to the IPv4 wildcard when a dual-stack `[::]` bind is requested on a host that cannot create an IPv6 socket at all, for example a Linux kernel booted with `ipv6.disable=1`. It does so only when socket creation fails with "address family not supported" (`EAFNOSUPPORT` or `EPROTONOSUPPORT`, `WSAEAFNOSUPPORT` on Windows); any other failure is reported unchanged. librqbit's UDP tracker client hard-codes that bind and has no IPv4-only option, so without the fallback every torrent download failed to start on such a host. The app also sets librqbit's `ipv4_only` options when its own probe meets the same error (`torrent/manager.rs`). Only `[::]` binds that request dual-stack fall back; a specific IPv6 address still fails as before.
 
 ### rustls-platform-verifier: Android JVM component
 

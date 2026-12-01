@@ -6,12 +6,71 @@ This changelog records source changes, not release certification. Only unsigned 
 
 ### Latest implementation and adversarial corrections
 
+- Address the 2026-11-27 cross-platform maintainability, reliability and usability review: 113 findings from eleven area reviews. Most are fixed, some partly, and some kept as accepted residuals. Every lane was adversarially re-reviewed until its reviewer closed it; apple and build hygiene closed on a recorded condition. Notable changes:
+  - **Library files:**
+    - abandoning an unfinished move proves the original is intact before the verified copy is deleted;
+    - moves on NFS/FUSE, which lack an exclusive rename, use a hard-link fallback instead of failing (Android refuses with a clear message), and an interruption between its two steps can leave a hidden `.kiwix-renamed-…` file to delete by hand;
+    - an unplugged drive or an empty mount point no longer retires a monitored folder's archives or closes an edition's original.
+  - **Downloads:**
+    - a truncated download is no longer published as complete (ZIM header length check);
+    - web seeds repair pieces in place and abandon a mirror response that delivers less than 128 KiB in 60 s;
+    - the torrent engine falls back to IPv4 when the host cannot create IPv6 sockets.
+  - **Service core:**
+    - cached archive handles and readers are dropped when a file changes, vanishes or is replaced by rename;
+    - re-opening an archive already in the library skips the full integrity pass when the file at that path is unchanged (provider-backed archives are still verified);
+    - Quit, a privacy switch and, on mobile, backgrounding or screen lock cancel running manual imports with a notice; on mobile the app also removes the staged copy it can prove is its own.
+  - **Startup and quit:**
+    - records that cannot be read at load are kept in a sibling copy of the profile instead of being dropped at the next save, and the desktop shows a notice;
+    - a failed Quit offers Retry, Quit Without Saving or Cancel and no longer leaves Kiwix running with no window.
+  - **Crash records:** Rust, Swift and Kotlin follow one redaction spec, pinned by 238 shared vectors (`src-tauri/tests/fixtures/`). Only http and https addresses with a public host name keep their scheme, host and any non-default port; their paths, queries and credentials are dropped, and other addresses become `[url]`. Known gaps, such as a kept host name that is itself personal, are listed in `crash-redaction-spec.md` §4.
+  - **Shell and panes:**
+    - Android system Back closes open surfaces;
+    - errors from actions inside a dialog appear above it and are no longer rewritten into the wrong sentence;
+    - map recovery records can be dismissed or retried.
+  - **Localization:** Rust-only text (parts of the shared-library pages, the quit dialog and Live Activity status labels) is now collected for translation, with correct English plurals.
+  - **Build:** the dead libzim SDK glue is removed and `zbus` is no longer compiled into default Linux builds; CI type-checks the unreleased Linux and Android location providers through an opt-in.
+
+  Host verification on Linux:
+  - 1493 Rust library tests;
+  - Linux, Windows (MinGW) and Android clippy;
+  - the TypeScript/Vite build, and 544 of 545 JS tests with a real headless Chromium (1 macOS-only skip);
+  - 182 Python tests and 79 Android plugin unit tests;
+  - the 75-block unsafe census;
+  - the Swift crash redaction on the Linux toolchain.
+
+  Not exercised: nothing ran on a device, a Mac, Windows or a simulator, and the app was not launched. macOS and iOS Rust was not compiled, other Swift was only syntax-checked, and the CI changes have not run on GitHub.
+
+  Remaining limits:
+  - web seeds have no overall deadline, so a mirror that keeps to the floor still holds back peers;
+  - preserved profile copies are not cleaned up and keep reading history after Clear history;
+  - iOS linked-archive recovery after a restart is unverified on a device;
+  - about 135 new strings, including the newly collected Rust text, show English outside English.
+
+  [Remediation record](docs/reviews/2026-11-27/PROJECT-REVIEW-REMEDIATION.md)
+
+- Close the remaining residual pass: bind torrent publication to the engine's SHA-1 piece receipt, cap inline text rendering at 1 MiB, bound Android intake before worker enqueue, split updater download/install admission so the install writer is not held across the download, buffer sharing pipelined requests until the response flushes, and read Windows handle `ChangeTime` as an additional publication signal while keeping receipt reuse fail-closed. Host verification: 1359 Rust tests, Android plugin unit tests, TypeScript/Vite build, frontend/storage/theme browser tests, and the 74-block unsafe census. Physical devices and Windows/Linux runtime remain unverified; Windows change time is user-settable, shared-piece torrents are refused, and updater artifact buffering remains an upstream API limit. [Remediation record](docs/reviews/2026-11-23/PROJECT-REVIEW-REMEDIATION.md)
+
+- Complete the residual project-review pass: ctime-bound acquisition receipts and publication, catalog scratch ownership/oversized-page continuation, sharing request framing and updater retirement gates, index-pinned archive streaming, coalesced browsing flush/startup identity, Android off-main TTS/intake bounds, and lazy reader-storage credit/BFCache/theme batching. Host verification: 1353 Rust tests, 15 storage/bridge and 21 reader-video JS tests, Android plugin unit tests, TypeScript/Vite build, and isolated Chromium smoke. Native device and Windows/Linux runtime remain unverified. [Remediation record](docs/reviews/2026-11-23/PROJECT-REVIEW-REMEDIATION.md)
+
+- Address the 2026-11-23 project review across reader navigation authority, settings admission, error/crash redaction, network timeouts and retries, LocalSwarm/Web Seed/edition proof reuse, map/catalog/search caches, mobile speech and PDF ownership, and frontend dialogs/accessibility/private-mode gating. The integrated host suite passes; native iOS/Android and platform runtime behavior remain source-reviewed, not certified. [Remediation record](docs/reviews/2026-11-23/PROJECT-REVIEW-REMEDIATION.md)
+
+- Fix natural voice model removal and repair on Windows once a marker file already exists (a second preserved install record, a repeated removal beside a legacy model folder, a resumed removal, or clearing voice audio twice with foreign files present): recording the same marker again failed with "Access is denied" because Windows flushes only through a writable handle. Make the Rust and host-tool test suites pass on native Windows: on Windows, tests release an archive's reader before deleting it, and the macOS/Linux host-tool tests are skipped. 1169 Rust, 384 JS and 123 Python tests pass there; the installed-app runtime matrix was not repeated. [Windows report](docs/WINDOWS-TEST-REPORT.md#follow-up--2026-11-20-public-history-sdk-free-build)
+
 - Build spelling suggestions in a checked Rust file format tied to the actual installed archive. Existing SQLite spelling files are preserved. A user can rebuild suggestions from the archive's titles after a zero-result search. [Storage, verification and measurements](docs/benchmarks/2026-11-18-spelling-index.md)
 
 - Preserve unrelated files when an interrupted library move resumes or rolls back. A downloaded archive remains available when only its final history update fails, and Downloads shows the warning separately.
 - Cancel stale reader exports when the archive installation or privacy context changes. Reading history and search now show 50 results per section while continuing to search the entire collection.
 - Harden local connector startup and cleanup, release signing, and Windows installer resource checks. The November 17 review records the fixes, independent checks, and remaining platform and dependency limits. [Project review](docs/reviews/2026-11-17/PROJECT-REVIEW.md)
 - Route Android map profiling and the loopback throughput benchmark through the existing Rust CPU clocks. Preserve the malformed-path error for Unix volume queries, use a non-mutating seekability probe for provider descriptors, and document the iOS PDF handoff lifetime. [Memory-safety merge review](docs/RUST-UNSAFE-REVIEW.md#first-memory-safety-batches-integrated-2026-11-19)
+- Finish the first-party `unsafe` reduction available on this host: the sandbox Downloads lookup uses `nix::unistd::User::from_uid`, the torrent FIFO regression uses `nix::unistd::mkfifo`, and the PDF/print/share cancel imports are declared safe. All 73 remaining code blocks now carry a `SAFETY:` invariant, and the sole handwritten thread-safety assertion is the shared Windows security crate's `SecurityDescriptor`; the former Windows file-identity candidate now uses `winapi-util`. A paired macOS run at the app's 32 MiB cache measured open+first article and random article batches faster than libzim. `npm run check:unsafe` now fails CI on any new undocumented block or per-file census growth, and 140 safe modules carry `#![forbid(unsafe_code)]`. Windows runtime, Linux runtime and device verification remain outstanding; Windows lib and iOS lib type checks now pass, and the iOS check compiles the discovery, transport, provider and backup modules. [Final pass and sign-off](docs/RUST-UNSAFE-REVIEW.md#final-first-party-pass--2026-11-20) · [Current reader benchmark](docs/benchmarks/2026-11-20-osm-reader-current.md)
+
+- Record the memory-safety boundary: ring, the optional sherpa-onnx/ONNX Runtime voice engine, OS WebViews/media/audio and OS services are accepted as audited platform or optional boundaries; first-party bridges and all other parsers remain in scope. [Boundary record](docs/MEMORY-SAFETY-BOUNDARY.md)
+
+- Add native ASan/UBSan checks for the LocalSwarm bridge and bounded cargo-fuzz targets for the ZIM reader and MCP protocol. The native harness passes all 12 assertions; seeded fuzzing completed 100,000 runs per target without a crash. Platform test handoff is recorded in [SANITIZERS-AND-FUZZING](docs/SANITIZERS-AND-FUZZING.md).
+
+- Remove the `ringbuf 0.4.8` vulnerability from the torrent path by vendoring `librqbit-utp` with `ringbuf 0.5.3`; `cargo audit` now reports no vulnerabilities in the app, relay or shared-crate locks (six allowed unmaintained/unsound warnings remain).
+
+- Remove AWS-LC from the app dependency graph. librqbit's reqwest 0.13 now uses `rustls-no-provider`, and the app installs ring before the updater or torrent session builds a client. `aws-lc-rs`, `aws-lc-sys` and `fs_extra` no longer resolve for any checked target. A lib test builds a reqwest 0.13 client after installation; real TLS trust, certificate rejection and transfer throughput still need a runtime check.
 
 - Offer **Use camera** or **Choose a file** on Windows when an archive's image file input is activated (StreetZim photo search). The camera runs in an app-owned `camera-capture` window that alone is granted camera, only while a user-started capture is open; archives gain no camera access, WebView2 no longer saves permission decisions in the profile, requests carry a per-session secret hidden from archive scripts, and picked files are read bounded and content-sniffed. Three adversarial reviews (two design, one implementation); installed Windows 11 build verified with a USB webcam. Design and limits: [PHOTO-CHOOSER](docs/PHOTO-CHOOSER.md).
 - Fix a finished download dropping below the fold: the Downloads list is ordered by start time whatever each job's state, so a download keeps its place when it completes, and Resume/Retry moves a job back to the top. Torrent and map jobs now record `created_at` (legacy torrents backfill from metadata mtime), the map card joins the same list, and retained original editions move below it.

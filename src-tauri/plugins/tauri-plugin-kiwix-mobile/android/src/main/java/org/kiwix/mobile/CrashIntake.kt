@@ -17,23 +17,15 @@ import java.util.TimeZone
  * is exactly where the service reads the next-start report from.
  */
 object CrashIntake {
-    private const val MAX_MESSAGE = 2_000
     private const val MAX_FRAMES = 24
     private const val MAX_FRAME = 240
+    private const val MAX_THREAD = 64
     private const val MAX_RECORD_BYTES = 32 * 1024
     private const val RECORD_DIR = "crash"
     private const val RECORD_FILE = "pending.json"
     private const val PREVIOUS_FILE = "previous.json"
     private const val TEMP_FILE = ".pending.json.tmp"
 
-    private val urlPattern = Regex("""https?://[^\s"'<>)]+""", RegexOption.IGNORE_CASE)
-    private val bearerPattern = Regex("""(?i)\bbearer\s+\S+""")
-    private val secretPattern = Regex(
-        """(?i)\b(authorization|access_token|refresh_token|api_key|apikey|password|passwd|cookie|token|secret|pin)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;&)\]}]+)"""
-    )
-    private val pathPattern = Regex("""(?<!\S)(?:/[^\s"'<>),;]+|[A-Za-z]:[\\/][^\s"'<>),;]+|~/[^\s"'<>),;]+)""")
-    private val opaquePattern = Regex("""\b[A-Za-z0-9_+/=-]{40,}\b""")
-    private val whitespacePattern = Regex("""\s+""")
     /** SimpleDateFormat is not thread-safe; one formatter per crashing thread. */
     private val timestampFormat = object : ThreadLocal<SimpleDateFormat>() {
         override fun initialValue() = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSXXX", Locale.US).apply {
@@ -65,10 +57,12 @@ object CrashIntake {
         val frames = JSONArray()
         error.stackTrace.take(MAX_FRAMES).forEach { frame ->
             val file = frame.fileName ?: "unknown"
-            frames.put(
-                redact("${frame.className}.${frame.methodName}($file:${frame.lineNumber})")
-                    .take(MAX_FRAME)
-            )
+            // A frame keeps its spacing and is not scanned for long opaque runs:
+            // a long dotted class name with a digit in it is not a secret.
+            frames.put(CrashRedaction.truncate(
+                CrashRedaction.redactLine("${frame.className}.${frame.methodName}($file:${frame.lineNumber})"),
+                MAX_FRAME,
+            ))
         }
         val record = JSONObject()
             .put("schema", 1)
@@ -78,8 +72,8 @@ object CrashIntake {
             .put("architecture", System.getProperty("os.arch") ?: "unknown")
             .put("phase", "application")
             .put("operation", "native-uncaught-exception")
-            .put("thread", redact(threadName).take(64))
-            .put("message", redact(error.message ?: error.javaClass.name).take(MAX_MESSAGE))
+            .put("thread", CrashRedaction.truncate(redact(threadName), MAX_THREAD))
+            .put("message", redact(error.message ?: error.javaClass.name))
             .put("location", redact(location(error)))
             .put("stack", frames)
         var bytes = record.toString().toByteArray(Charsets.UTF_8)
@@ -122,30 +116,9 @@ object CrashIntake {
 
     private fun timestamp(): String = timestampFormat.get().format(Date())
 
-    private fun redact(value: String): String {
-        var text = urlPattern.replace(value) { match -> safeUrl(match.value) }
-        text = bearerPattern.replace(text) { "bearer [redacted]" }
-        text = secretPattern.replace(text) { match ->
-            val key = match.value.takeWhile { it != '=' && it != ':' }.trim()
-            "$key=[redacted]"
-        }
-        text = pathPattern.replace(text) { match ->
-            File(match.value.replace('\\', '/')).name.ifEmpty { "[path]" }
-        }
-        text = opaquePattern.replace(text) { "[redacted]" }
-        return whitespacePattern.replace(text, " ").trim()
-    }
-
-    private fun safeUrl(raw: String): String =
-        try {
-            val uri = java.net.URI(raw)
-            val host = uri.host ?: return "[url]"
-            var path = uri.rawPath ?: ""
-            val marker = path.indexOf("/.kiwix/")
-            if (marker >= 0) path = path.substring(0, marker) + "/.kiwix/[redacted]"
-            val port = if (uri.port > 0) ":${uri.port}" else ""
-            "${uri.scheme}://$host$port$path"
-        } catch (_: Exception) {
-            "[url]"
-        }
+    /**
+     * Redaction of one text field of the record: the canonical pipeline shared
+     * with the Rust panic hook and the iOS intake ([CrashRedaction]).
+     */
+    internal fun redact(value: String): String = CrashRedaction.redact(value)
 }

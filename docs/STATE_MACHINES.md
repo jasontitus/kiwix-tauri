@@ -4,7 +4,7 @@ This file lists the application's explicit and implicit state machines. For each
 
 "Explicit" means a status enum or string field. "Implicit" means state carried by flags, `Option` slots, refs, generations or locks.
 
-Initial audit snapshot: 2026-11-07, branch `claude/app-state-machines-doc-3zj50h`. The scope is the native service and job managers (`src-tauri/src`) and the React shell (`src`). Platform-native Swift/Kotlin code was read only where a Rust transition depends on it. The transition descriptions below incorporate the [November 17 review](reviews/2026-11-17/PROJECT-REVIEW.md).
+Initial audit snapshot: 2026-11-07, branch `claude/app-state-machines-doc-3zj50h`. The scope is the native service and job managers (`src-tauri/src`) and the React shell (`src`). Platform-native Swift/Kotlin code was read only where a Rust transition depends on it. The transition descriptions below incorporate the [November 17 review](reviews/2026-11-17/PROJECT-REVIEW.md), the [November 23 remediation](reviews/2026-11-23/PROJECT-REVIEW-REMEDIATION.md), and the [November 25 remediation](reviews/2026-11-25/PROJECT-REVIEW-REMEDIATION.md).
 
 ---
 
@@ -14,15 +14,26 @@ Initial audit snapshot: 2026-11-07, branch `claude/app-state-machines-doc-3zj50h
 
 States: **Running** → **Stopping** (`Service.stopping = true`, which is never reset) → **Retired** (`Service::shutdown` returned `Ok`) → process exit.
 
+Entering Stopping cancels any running manual or monitored archive import (`Service.import_cancel`); the import ends with `IMPORT_CANCELLED`, registers nothing and is not remembered as a damaged file. The token is never replaced once Stopping has begun.
+
 The Quit attempt (`QuitManager.attempt`) moves **Idle** → **Preparing** (flush requested from every shell) → **Prepared** (all flushed; the attempt is *held* through `Service::shutdown`) → exit, or back to **Idle**.
+
+A Quit that cannot save or retire stops in **Asking**: one native dialog (`ask_after_failed_quit`) with Retry, Quit Without Saving and Cancel, attached to an application window when one exists. `exiting` stays `true` while it is open, so a second Quit request cannot stack another dialog or start another attempt. Such a request is held back and remembered (`QuitFlags.requested_again`), not dropped.
 
 | From | Event | To | Where |
 |---|---|---|---|
-| Running, Idle | `RunEvent::ExitRequested` (not yet authorized) | Preparing; `exiting=true` | `lib.rs` run callback, `quit::prepare` → `begin_attempt` |
-| Preparing | flush error, timeout or cancellation | Idle (`cancel` emits `kiwix-quit-cancelled`), `exiting=false` | `quit::prepare` |
-| Preparing | every shell acknowledged | Prepared | `quit::prepare` |
-| Prepared | `Service::shutdown` → Ok | Retired, `authorized=true`, then `app.exit`, or `app.request_restart()` when an installed update armed a relaunch | `lib.rs`, `update::take_restart_after_quit` (fix F-2) |
-| Prepared | `Service::shutdown` → Err | Stay Prepared and show the retirement error with a native Retry button. The next Quit reuses the flushed session and retries shutdown. An installed update retains its relaunch request. | `lib.rs`, `quit::prepare`, `quit::needs_flush` |
+| Running, Idle | `RunEvent::ExitRequested` (not yet authorized) | Preparing; `exiting=true` | `lib.rs` run callback, `quit::prepare` → `needs_flush` |
+| Preparing | flush error, timeout or cancellation | Attempt back to Idle (`cancel` emits `kiwix-quit-cancelled`; the shells resume), then Asking (`QuitFailure::Flush`); `exiting` stays `true` | `quit::prepare`, `lib.rs` `ask_after_failed_quit` |
+| Preparing | every shell acknowledged | Prepared. Window geometry and the session snapshot are then written best-effort: a failure is logged and does not cancel Quit | `quit::prepare` |
+| Prepared | `Service::shutdown` → Ok | Retired, `authorized=true`, then `app.exit`, or `app.request_restart()` when an installed update armed a relaunch | `lib.rs` `finish_authorized_quit`, `update::take_restart_after_quit` (fix F-2) |
+| Prepared | `Service::shutdown` → Err | Stay Prepared (shells frozen) and Asking (`QuitFailure::Retirement`) | `lib.rs` `ask_after_failed_quit` |
+| Asking (either) | Retry | `exiting=false`, then a new `ExitRequested`. After a failed flush every shell is flushed again; after a failed retirement the flushed session is reused and only shutdown is retried. An installed update retains its relaunch request. | `quit::failed_quit_action`, `quit::needs_flush` |
+| Asking (either) | Quit Without Saving | `Service::shutdown` runs once more, every stage; its result no longer vetoes the exit. Then `authorized=true` and exit or the armed relaunch, as after a clean retirement. `exiting` stays `true` throughout. | `lib.rs` `retire_without_saving`, `finish_authorized_quit` |
+| Asking (either) | `RunEvent::ExitRequested` (Quit chosen again, or the last window closed) | Stay Asking; `requested_again=true` | `lib.rs` run callback |
+| Asking (`Flush`) | Cancel, or the dialog is closed, while an application window remains and `requested_again` is unset | Running, Idle; `exiting=false`; the relaunch request of an installed update is cleared, so a later plain Quit does not restart | `quit::failed_quit_action`, `quit::settle_failed_quit`, `update::clear_restart_after_quit` |
+| Asking (`Retirement`) | Cancel, or the dialog is closed, while an application window remains and `requested_again` is unset | Stay Prepared (shells frozen, service Stopping); `exiting=false`. The next Quit reuses the flushed session and retries shutdown. An installed update retains its relaunch request. | `quit::failed_quit_action`, `quit::settle_failed_quit`, `quit::needs_flush` |
+| Asking (either) | Cancel, or the dialog is closed, with no application window left or with `requested_again` set | Same as Retry: a new attempt, and Asking again if it still fails. With no application window left, that attempt starts no sooner than 1 s later (`exiting` stays `true` meanwhile). | `quit::settle_failed_quit`, `quit::failed_quit_retry_delay` |
+| Asking (either) | The dialog could not be shown: it returned Cancel in under 50 ms | As Cancel above. When that means Retry, the new attempt waits first: 1 s, 2 s, 4 s and so on, at most 60 s, counted over consecutive unshown dialogs (`QuitFlags.unshown_dialogs`); `exiting` stays `true` during the wait. Each occurrence is logged once. Nothing is discarded. | `quit::failed_quit_dialog_was_shown`, `quit::unshown_dialog_retry_delay` |
 
 Invariants:
 - Every command passes `ensure_running` at dispatch entry and again after the privacy lease is taken.
@@ -30,6 +41,9 @@ Invariants:
 - `Service::shutdown` is repeatable: after the cause is repaired it re-joins whatever is left (`shutdown_surfaces_failed_download_checkpoint_and_retains_retry_ownership`).
 - Final shutdown takes the privacy **write** lease. Therefore nothing may block while holding a privacy read lease and waiting for the exit to finish.
 - Tauri ignores `prevent_exit` for `RESTART_EXIT_CODE`. So `restart()`/`request_restart()` must only be called once Quit has authorized the exit; anything earlier skips the flush and retirement (see F-2).
+- State is given up only by the dialog button labelled Quit Without Saving. `quit::failed_quit_action` maps every other result to Retry or Cancel: a closed dialog (which the dialog plugin reports as the Cancel button) and an unexpected result. If a translation gives that button the same label as another one, it stops being accepted; Retry is accepted while its label differs from Cancel. No other path sets `authorized` after a failed flush or retirement, including the relaunch of an installed update.
+- Cancel never leaves a running process without an application window: `quit::settle_failed_quit` turns it into Retry, which gives up nothing and asks again while Quit still fails.
+- Quit Without Saving skips no retirement stage. Transfers are still asked to stop at a checkpoint and listeners, locks and native resources are still released; only a stage's failure to write is tolerated. After a failed flush the shells are not flushed again and window geometry is not captured.
 
 ### 1.2 Privacy / read-only mode and its epochs (`service.rs::operation`, `service/dispatch.rs` `save_settings`)
 
@@ -38,13 +52,16 @@ Modes: Normal, Private, Read-only. Mode changes are made only by `save_settings`
 Epochs:
 - `privacy_generation` is the browsing epoch.
 - `privacy_policy_generation` is the policy epoch.
-- `launch_generation` belongs to the launch queue.
 
-All three are bumped only while the write lease is held.
+`launch_generation()` is not a third epoch: it returns `privacy_generation`, and the launch queue compares against that.
+
+Both are advanced only while the write lease is held. A privacy or read-only change in `save_settings` advances both; mobile reader retirement in the background advances only the browsing epoch.
+
+Lock order in `Service::operation`: `update_admission` → `mobile.transfer_gate` (mobile) → `settings_writes` (`save_settings`) → `privacy_gate`. `Service::shutdown`, `mobile_resume_policy` and the iOS acquisition bootstrap also take `transfer_gate` before the privacy gate. A task that holds a privacy read lease must not acquire a second one: Tokio's `RwLock` is fair, so a writer queued between the two acquisitions blocks the second read and every command behind it.
 
 `save_settings` order:
 1. Admission checks: `Service::validate_settings_patch`. These run **before any retirement** (fix F-6).
-2. Retire cancellable work: LocalSwarm/Nearby, searches, private sync, integrity checks, PDF jobs.
+2. Retire cancellable work: LocalSwarm/Nearby, searches, private sync, integrity checks, PDF jobs, and running manual and monitored imports. `ImportCutover::begin` cancels the import token before the writer is requested and counts itself as an active cutover. When a cutover ends (once its writer is held, or earlier if the save fails before that), it uncounts itself; only the last overlapping cutover to end installs a fresh token, and never once Stopping has begun. The mobile background retirement writer begins the same cutover, so an import or incoming-file verification under way when the app is backgrounded ends with `IMPORT_CANCELLED`. A cancelled mobile import or intake removes its own staged copy under `archives/mobile-imports-v1/<uuid>/` (`discard_cancelled_staged_copy`), an incoming request stays pending and is offered again, and a cancelled manual import (other than by Quit) posts the startup notice asking to add the archive again until that archive is admitted.
 3. Take the privacy writer.
 4. Re-run the admission checks under the writer.
 5. Replace the import manager.
@@ -54,7 +71,7 @@ All three are bumped only while the write lease is held.
 9. Before releasing the writer, notify shells whenever the epoch advanced, including on failure. Clear queued launches if the effective policy changed or cannot be read.
 
 Invariants:
-- Commands that hold no lease (catalog, map prepare, find_updates, shared_library_browse, sensor location) capture the generation under a short lease and check it again afterwards.
+- `operation` takes no read lease for `catalog`, `catalog_facets`, `catalog_torrent`, `find_updates`, `map_prepare`, `map_recipe_metadata`, `shared_library_browse`, `sensor_location` and `update_install`, so a network or native wait cannot hold up a privacy writer. Each admits itself. The catalog commands, `find_updates`, `map_prepare`, `map_recipe_metadata` and `shared_library_browse` check the caller's generation, wait without a lease, and are re-checked under a short read lease before the result is used or returned. For the two map commands `operation` itself captures the browsing epoch under a short read lease before dispatch and compares it again under another after dispatch. A `sensor_location` wait owns no writable resource. `update_install` takes its own leases (§1.5).
 - A listener refuses requests from an older epoch.
 
 ### 1.3 Reader listeners (`server.rs`, `Service.readers`)
@@ -70,15 +87,19 @@ Invariant: a request carrying an older epoch is refused, so a retired origin can
 
 ### 1.4 Store (`store.rs`)
 
-Every change is made on a clone and persisted atomically, then published in memory. **Durability-latched**: if the commit succeeded but the durability step failed, the in-memory state is replaced and `durability_error` refuses later writes until restart. `runtime_read_only` refuses all updates. While `settings.read_only` is set, the only allowed change is leaving read-only. Schema versions 1 and 2 are accepted; anything else is refused.
+Every change is made on a clone and persisted atomically, then published in memory, with one exception. **Coalesced browsing telemetry** (`Store::update_browsing`, used by `record_visit` when it refreshes the reading position of an already recorded visit): a change confined to `history`/`recent_searches` that arrives within `BROWSING_COALESCE_INTERVAL` (5 s) of the last write is published in memory with `browsing_pending` set and is not written. It becomes durable with the next transaction of any kind, with the first refresh after the interval, in `Store::flush_browsing` (called by `Service::shutdown`, by the mobile background transition, and by the Windows installer hook before the updater exits the process, §1.5), and before a cutover to private mode clears live browsing. A crash or kill can lose only the offsets recorded inside that window. Private and read-only profiles never write it. **Durability-latched**: if the commit succeeded but the durability step failed, the in-memory state is replaced and `durability_error` refuses later writes until restart. `runtime_read_only` refuses all updates. While `settings.read_only` is set, the only allowed change is leaving read-only. Schema versions 1 and 2 are accepted; anything else is refused.
 
-### 1.5 Self-update install (`update.rs`, `update_admission.rs`)
+### 1.5 Self-update install (`update.rs`, `update_admission.rs`, `service.rs`)
 
-The `AdmissionGate` (an RwLock) ensures transfer and migration work holds read leases while install holds the write lease. Busy state is the `OPERATION` flag; `PENDING` holds a found update.
+The `AdmissionGate` (an RwLock) ensures transfer and migration work holds read leases while install holds the write lease. Busy state is the `OPERATION` flag; `PENDING` holds a found update. `ActiveDownloadCancel` registers a monotonic download token before `"downloading"` progress is emitted.
 
-Flow: blocker check → download → verify → install → **arm `RESTART_AFTER_QUIT`, call `app.exit(0)`, return** (Windows: the installer exits the process).
+Flow: blocker check → download (under privacy read lease only; cancellable via desktop `"update_cancel"`, which `Service::operation` handles before `privacy_gate` so a pending privacy writer cannot deadlock cancellation) → drop privacy read lease → acquire `update_admission.install()` → recheck privacy generation/mode/blocker → verify → install → **arm `RESTART_AFTER_QUIT`, call `app.exit(0)`, return** (Windows: the installer exits the process).
 
-The command returning releases the dispatch privacy read lease and the admission write lease. The preventable `ExitRequested` then runs the ordinary Quit path (§1.1). Only after `Service::shutdown` succeeds does it call `request_restart()`. Cancelling the shell flush clears the relaunch. A retryable failure after the shells have flushed preserves it.
+The command returning releases the dispatch privacy read lease and the admission write lease. The preventable `ExitRequested` then runs the ordinary Quit path (§1.1). `lib.rs` `finish_authorized_quit` consumes the relaunch and calls `request_restart()` once the exit is authorized: after `Service::shutdown` succeeds, or after the person chooses "Quit Without Saving" in the failed-Quit dialog. While that dialog is open the relaunch stays armed, and Retry keeps it. It is cleared only when the person answers Cancel or closes the dialog after a failed session flush, unless no window is left or another Quit was requested meanwhile (then it is a Retry, `quit::settle_failed_quit`); after a failed retirement it stays for the next Quit.
+
+Windows is different: `tauri-plugin-updater`'s `Update::install` extracts the installer, calls the `on_before_exit` hook, starts the installer with `ShellExecuteW` and calls `std::process::exit(0)`, so neither the rest of `install` nor the Quit path runs. `updater_for` registers `update::run_before_installer_exit` (a weak reference to the service travels with the `Update` kept in `PENDING`). It runs synchronously on the task executing `install`, which still holds its privacy read lease and the admission write lease, so it takes no lease (`Service::shutdown` would wait for the privacy write lease behind its own caller). On a helper thread, bounded by `INSTALLER_FLUSH_TIMEOUT` (5 s, after which the installer starts regardless), it saves window geometry and the restorable session snapshot, and writes coalesced browsing telemetry (`Store::flush_browsing`, §1.4). After the flush finishes or times out, the hook calls `AppHandle::cleanup_before_exit` on the calling thread, as the plugin's own hook (which this registration replaces) did: it clears the resource tables and, on Windows, hides every window. It leaves `update-state.json` alone, because whether the installer succeeds is not known yet; `status` instead hides a recorded `lastAvailableVersion` that is not newer than the running version, so a successful install no longer reports itself as available and a failed one still shows the update. It does not run `quit::prepare`: that would leave every shell frozen in its Quit state with no way to release them if the installer then failed to start. A shell change made within its 600 ms autosave debounce before the hook is therefore not saved. If `ShellExecuteW` fails, `install` returns the error; the windows were already hidden by `cleanup_before_exit`, as with the plugin's default hook. Not exercised on Windows here: the hook body is tested on Linux without windows (`update::tests::the_windows_installer_hook_saves_what_quit_would_before_the_installer_runs`), and `cleanup_before_exit` is not run by that test.
+
+User cancellation aborts an active download (`USER_DOWNLOAD_CANCELLED`) while `ActiveDownloadCancel` is registered—including a cancel racing with download completion before `"verifying"`—and once `ActiveDownloadCancel` is dropped on entering `"verifying"`, `"update_cancel"` returns `false` and cannot cancel verification or install.
 
 ### 1.6 Instance lock (`lib.rs`, `instance.rs`, `store.rs`)
 
@@ -86,11 +107,13 @@ The command returning releases the dispatch privacy read lease and the admission
 
 A secondary launch moves **Busy** → forward its argv to the owner, or show a dialog and exit 0. No reachable invalid state was found.
 
-### 1.7 Mobile foreground gate (`mobile_service.rs`, `src/api.ts`, `src/suspended-retry.ts`)
+### 1.7 Mobile foreground gate and maintenance cadence (`mobile.rs`, `mobile_service.rs`, `src/api.ts`, `src/suspended-retry.ts`)
 
 Native lifecycle flags: `active`, `desired_active`, `inactive` (Android: an obscuring Activity), `background`.
 
 A command is admitted only when `active && desired_active && !inactive`. Otherwise it fails with `KIWIX_SUSPENDED`.
+
+On iOS, the foreground `maintain()` loop polls at 1 s while reconciliation, local transfers, or Live Activity are active, and backs off to 5 s when completely idle. `transfer_signal_generation` and `transfer_reconciled_generation` record new transfer work and native signals so reconciliation wakes promptly when work starts without a background spin loop.
 
 Frontend `ForegroundQueue` waiter: **waiting** → woken by
 - **native**: `kiwix-mobile-active`, which is authoritative; or
@@ -141,9 +164,9 @@ Invariants:
 
 Start, resume, pause and cancel require `normal_writable` at dispatch entry (`dispatch.rs`), so they are refused in private mode.
 
-### 2.2 Segments and frontend state
+### 2.2 Segments, retries and frontend state
 
-Each segment range is unstarted, partial or full. `durable` is copied into the journal on each `SYNC_INTERVAL` and on stop.
+Each segment range is unstarted, partial or full. `durable` is copied into the journal on each `SYNC_INTERVAL` and on stop. Single-stream transfers retry transient connect errors (excluding deterministic redirect rejections) and HTTP `429`/`5xx` responses before checking `CONTENT_ENCODING` (so gzipped error responses still retry), and reset the body retry counter once payload bytes stream. SHA-256 verification runs on `spawn_blocking`.
 
 A published HTTP archive can carry a separate `historyWarning` when saving the completion record or synchronizing its publication directory fails. Downloads displays the warning separately. Opening an available archive still requires its matching imported receipt. Recovery can use the previously saved publication intent.
 
@@ -182,10 +205,11 @@ Invariants:
 
 **Running** ⇄ **Suspended** (mobile). Either → `shutdown` (terminal; the dispatch slot is `take()`n and lazily recreated).
 
-### 3.4 Journals
+### 3.4 Journals and storage concurrency
 
 - **Metadata:** none → `metadata_temporary` → +cleanup → final.
-- **Archive publication:** temporaries → intents → no-clobber rename → `completed_paths`.
+- **Archive publication:** temporaries → intents → no-clobber rename → `completed_paths`. Windows publication uses positional `seek_read` so concurrent seeding does not race on a shared file cursor.
+- **Storage locking:** `ConfinedStorage` uses an `RwLock` gate (`read()` running positional `pread_exact`/`pwrite_all` on a cloned `Arc<File>` outside the `files` mutex; `write()` for initialization, length changes, and fencing).
 - **Staging:** every file or directory the engine creates is journaled right after it is created. **If the journal write fails, the new empty entry is removed**, so later cleanup cannot meet an unjournaled entry of its own (fix F-14). Cleanup: capture journaled → payload unlinked.
 
 ---
@@ -196,7 +220,7 @@ Invariants:
 
 None → Running(Selected | Library) → Stopping (the server stays in the slot until shutdown returns) → None.
 
-Lock order: hotspot_use → sharing. No archive read starts after `SharingCancellation::cancel`.
+Lock order: `hotspot_use` → `sharing`. No archive read starts after `SharingCancellation::cancel`; `SharingCancellation::drain_native` runs on `spawn_blocking` during shutdown so async worker threads are not blocked. `SessionHosts` caches interface/host bindings with a 2 s TTL, and `LibraryHosts` caps per-book HTTP listeners via LRU eviction (while `LibraryArchives` bounds cached library archive handles).
 
 ### 4.2 Hotspot (`hotspot.rs`)
 
@@ -222,11 +246,11 @@ Invariant: the accepted `descriptor` (route plus cancel token) is the authority 
 
 - **Library offer:** None → Offered → rebind (new generation and cancel token) → None (stop, supervisor, quiesce, iOS admission off).
 - **Jobs:** queued → downloading → verifying → publishing → complete; also paused / cancelled / failed.
-- **Seeds:** inserted → supervised → `finish_offer`.
+- **Seeds & setup fencing:** inserted → supervised → `finish_offer`. Provider `SourceSet::prepare` and `start()` network dials run outside the `operation` mutex under read leases of `seed_setup_gate` / `receive_setup_gate` and `sharing_lifetime`, so `stop()` / `stop_sharing()` still fences in-flight setup without blocking unrelated commands. `SourceSet::retained` uses `RwLock` with positional `read_exact_at`. Cleanup caches file digests keyed by `(swarm_id, index, dev, ino, len, mtime_ns, ctime_ns)` with racy-timestamp separation.
 
 ### 4.5 Private sync (`private_sync*.rs`)
 
-The runtime is serialized and revision-fenced; `cancel()` bumps the revision.
+The runtime is serialized and revision-fenced; `cancel()` bumps the revision. On mobile, if the pinned `LocalBinding` route disappears (`endpoints()` fails on an automatic-sync tick or before reuse), the listener exits and the next activation retires any prior runtime/session/activity before rebinding.
 
 Pairing: waiting → verifying → local confirm → Confirm exchange → capacity preflight → Ready exchange → policy and capacity recheck → durable local enrollment → confirmed. A pre-commit error retires the session and preserves the previous enrollment. A confirmed session stays confirmed. Invitations are single-use.
 
@@ -249,10 +273,11 @@ Status: `queued, downloading, validating, composing, paused, failed, cancelled, 
 Invariants:
 - At most one active worker.
 - Every unresolved partial or publication stays in `owned_partial ∪ recovery_records`, so it keeps a monitored-path claim.
+- `MapJob` tracks a throttled `speed` (reset on startup, resume, completion, finish, and error backoff). It has no ETA: a map's remaining work is not known in bytes. Older journals that carry `etaSeconds` still load because `MapJob` ignores unknown fields. `RetainedMapJob.eta_seconds` is always `None` (serialized as `etaSeconds: null` in the download-row shape). `RECIPE_CACHE` retains at most 1 (mobile) / 2 (desktop) parsed `Arc<Recipe>` entries for 5 minutes and is cleared by `clear_recipe_cache()` on `MapManager::clear_cache()`, `MapManager::cancel()`, `CatalogRegistry::retire()`, `Service::shutdown()`, privacy changes in `save_settings`, and mobile background entry.
 
 ### 5.2 Import verification (`imports.rs`, in memory)
 
-Queued → Verifying → Ready / Failed. Ready → `ack` removes the entry. Failed → `retry` → Queued.
+Queued → Verifying → Ready / Failed. Ready → `ack` removes the entry. Failed → `retry` → Queued. Verification reports throttled, monotonic `verified_bytes` / `verified_total` across single-file and multi-file batches (reset on start and retry).
 
 `retire_acquisition` cancels the acquisition's entries, adds a tombstone and reports whether this call inserted it. **When the delete or forget it guarded is refused, the caller that inserted the tombstone (and only that caller) releases it, together with its cancelled entries, through `unretire_acquisition`** (fix F-18). Shutdown cancels all entries.
 
@@ -269,6 +294,10 @@ Queued → Verifying → Ready / Failed. Ready → `ack` removes the entry. Fail
 ### 5.5 Catalog cache (`catalog_cache.rs`)
 
 absent → stored. The conditional request gives 200 (save), 304 (refresh the record only if the response still matches the durable representation) or an offline stale result, and is fenced by the privacy generation.
+
+### 5.6 Kokoro local speech (`kokoro.rs`)
+
+Lock order: `cache_gate` → `state`. Audio publication (`publish_audio`) and cache eviction (`clean_cache`) hold `cache_gate` rather than `state`, so `stop()`, `pause()`, `seek()`, and `status()` do not block on WAV `sync_data()` or cache sweeps. `delete()`, `drain_download()`, privacy cutover, and shutdown fence `cache_gate`.
 
 ---
 
@@ -288,22 +317,25 @@ Refs: `refreshSerial`, `hydrated`, `observedPrivacy`, `privacyPending`, `snapsho
 
 Only the newest refresh applies (`id === refreshSerial`).
 
-### 6.2 Tabs and closed-tab stack
+### 6.2 Tabs, live scroll cache and closed-tab stack
 
 `latestSession` is updated synchronously before `setTabs` in every mutation.
 
 - `appendTab` → `insertTab` (`src/tab-stack.ts`) **refuses an ID that is already open**.
 - `undoClose` pops exactly the reopened tab (`removeReopened`). If that tab is already open, its stale stack entry is dropped and the tab is selected, so older closed tabs stay reachable (fix F-9).
 - `closeTab`: freeze reader storage → re-check → push onto the closed stack (at most 20) → resume.
+- Scroll-only updates stay in `liveScrolls` and are merged lazily via `mergeLiveScrolls(tabs)` (cached on `(tabs, liveScrollVersion)` and cleared on tab/session commits), avoiding full-shell React re-renders while preserving reference stability for `flushSession` (`session.tabs === latest.tabs`) and `checkpointTabIndex`.
 
-Invariant: tab IDs are unique within a window (React keys, workspace keys, `closeTab` filter, saved session).
+Invariant: tab IDs are unique within a window (React keys, workspace keys, `closeTab` filter, saved session). `<ReaderHost>` stays continuously mounted across tab switches (its `<PaneBoundary>` sits inside `<div key={epoch}>`) so tab switches never bypass `retireReaderDocuments`.
 
-### 6.3 Reader (`src/components/Reader.tsx`)
+### 6.3 Reader (`src/components/Reader.tsx`, `src/reader-bridge.js`)
 
 - `openSequence` / `navigationSequence` are re-checked after every await.
 - `searchSequence`.
 - `bookmarkWrite` single-flight.
 - `authorityRefresh {generation, pending}`: **a refresh resolving `false` (or throwing) resets the generation, so a stale frame can ask again** (fix F-10).
+- `HistoryDisclosure` closes on `Escape` only when no `<dialog open>` is present and stops propagation.
+- `reader-bridge.js` defers `selectionchange` scans during primary-pointer drags (`pointerSelecting`) and resets on `pointerup`, `pointercancel`, `mouseup`, `blur`, `visibilitychange` (hidden), `contextmenu`, `dragstart`, `dragend`, and mouse `buttons === 0`.
 
 ### 6.4 Session save, Quit and launch queue
 
@@ -313,7 +345,7 @@ Invariant: tab IDs are unique within a window (React keys, workspace keys, `clos
 
 ### 6.5 Reader storage leases (`src/reader-storage.ts`)
 
-`freezeLeases`, `retiringDocuments`, `suppressFreezeRestore` (sticky), `deferredRestores`, `quarantinedBindings` (terminal). Restore waits until there are no leases, no retirement and no quarantine. The double-close race was traced and is handled.
+`freezeLeases`, `retiringDocuments`, `suppressFreezeRestore` (sticky), `deferredRestores`, `quarantinedBindings` (terminal; never cleared by `retireReaderStorageGeneration`). `adoptFreeze` skips pre-ready registered iframes (`!binding.ready`) rather than waiting 5 s. Restore waits until there are no leases, no retirement and no quarantine. The double-close race was traced and is handled.
 
 ---
 

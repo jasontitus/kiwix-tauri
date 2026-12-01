@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.os.ResultReceiver
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -90,6 +91,47 @@ internal object TransferEvents {
     }
 }
 
+internal enum class TransferStartStep { STALE, CONTROL_PENDING, ADMIT }
+
+/**
+ * What one delivered transfer update does. [foregroundFirst] marks a delivery
+ * that is about to stop a service which has not entered the foreground yet:
+ * when it was started with startForegroundService, Android kills the process
+ * unless Service.startForeground runs once before the service stops.
+ */
+internal data class TransferStartDecision(val step: TransferStartStep, val foregroundFirst: Boolean)
+
+/** [pendingEvents] is read only for an admitted start; it is disk-backed. */
+internal fun transferStartDecision(
+    admitted: Boolean, foreground: Boolean, pendingEvents: () -> Boolean,
+): TransferStartDecision {
+    val step = when {
+        !admitted -> TransferStartStep.STALE
+        pendingEvents() -> TransferStartStep.CONTROL_PENDING
+        else -> TransferStartStep.ADMIT
+    }
+    return TransferStartDecision(step, step != TransferStartStep.ADMIT && !foreground)
+}
+
+internal enum class TransferStop { STOP_SERVICE, LEAVE_TO_QUEUED_START }
+
+/**
+ * How the service is retired from outside. Android kills the process when a
+ * service is stopped while a start requested with startForegroundService has
+ * not been delivered yet. Such a start is never stopped from outside: its
+ * admission is retired instead, so it arrives stale, enters the foreground
+ * once and stops itself.
+ */
+internal fun transferStopDecision(queuedForegroundStarts: Int): TransferStop =
+    if (queuedForegroundStarts > 0) TransferStop.LEAVE_TO_QUEUED_START else TransferStop.STOP_SERVICE
+
+/**
+ * The start id a service instance may stop itself up to, or null while the
+ * start that created it has not been delivered: that start stops the service
+ * when it arrives.
+ */
+internal fun transferSelfStopId(deliveredStartId: Int): Int? = deliveredStartId.takeIf { it > 0 }
+
 class KiwixTransferService : Service() {
     companion object {
         const val ACTION_UPDATE = "org.kiwix.mobile.TRANSFER_UPDATE"
@@ -98,6 +140,8 @@ class KiwixTransferService : Service() {
         private const val NOTIFICATION = 7401
         private const val ADMISSION = "org.kiwix.mobile.TRANSFER_ADMISSION"
         private var generation = 0L
+        /** Foreground starts requested from Android and not yet delivered to onStartCommand. */
+        private var queuedForegroundStarts = 0
         private var instance = WeakReference<KiwixTransferService>(null)
         @Volatile var running = false
             private set
@@ -115,12 +159,39 @@ class KiwixTransferService : Service() {
             return running && isCurrent(admitted)
         }
 
+        /**
+         * Main thread. The only place a foreground start is requested, so every
+         * one is counted from the request until Android delivers it.
+         */
+        @Synchronized fun requestForegroundStart(context: Context, intent: Intent) {
+            check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+            ContextCompat.startForegroundService(context, intent)
+            queuedForegroundStarts += 1
+        }
+
+        @Synchronized private fun foregroundStartDelivered() {
+            if (queuedForegroundStarts > 0) queuedForegroundStarts -= 1
+        }
+
+        /**
+         * Retires every admission issued so far. The service is stopped from
+         * outside only when no foreground start is queued; a queued start finds
+         * its admission retired and stops the service itself.
+         */
         @Synchronized fun stop(context: Context) {
             generation += 1
+            if (transferStopDecision(queuedForegroundStarts) == TransferStop.LEAVE_TO_QUEUED_START) return
             context.stopService(Intent(context, KiwixTransferService::class.java))
         }
 
-        /** Main-thread retirement releases the owned lock before acknowledging Rust. */
+        /**
+         * Main-thread retirement releases the owned lock before acknowledging Rust.
+         * The returned latch opens when the instance that existed at this call
+         * is destroyed, which a queued foreground start may delay until that
+         * start has been delivered. Null means no instance existed: a service
+         * that a still-queued start creates afterwards stops itself and has no
+         * latch here.
+         */
         fun stopOwned(context: Context): CountDownLatch? {
             val service = instance.get()
             service?.finish()
@@ -143,6 +214,10 @@ class KiwixTransferService : Service() {
     }
     private var wakeLock: PowerManager.WakeLock? = null
     private var admittedGeneration: Long? = null
+    /** This instance is in the foreground state Android requires of it. */
+    private var foreground = false
+    /** The newest start Android has delivered; 0 until the first one arrives. */
+    private var deliveredStartId = 0
     private val destroyed = CountDownLatch(1)
 
     override fun onCreate() {
@@ -153,6 +228,12 @@ class KiwixTransferService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // updateRunning calls this directly with startId 0; only Android's own
+        // deliveries carry an id that stopSelf can be bounded by.
+        if (startId > 0) deliveredStartId = startId
+        // Android's deliveries of ACTION_UPDATE are exactly the starts requested
+        // through requestForegroundStart.
+        if (startId > 0 && intent?.action == ACTION_UPDATE) foregroundStartDelivered()
         if (intent?.action == ACTION_PAUSE) {
             TransferEvents.emit(this, "transfers-pause")
             finish()
@@ -166,7 +247,11 @@ class KiwixTransferService : Service() {
         val confirmation = intent.getParcelableExtra<ResultReceiver>("confirmation")
         try {
             val admitted = admission(intent)
-            if (admitted == null) {
+            val decision = transferStartDecision(admitted != null, foreground) {
+                TransferEvents.peek(this).length() != 0
+            }
+            if (decision.foregroundFirst) enterForegroundBeforeStop(intent)
+            if (admitted == null || decision.step == TransferStartStep.STALE) {
                 confirmation?.send(Activity.RESULT_CANCELED, Bundle().apply {
                     putString("code", "TRANSFER_START_CANCELLED")
                 })
@@ -174,7 +259,7 @@ class KiwixTransferService : Service() {
                 if (!running) stopSelf(startId)
                 return START_NOT_STICKY
             }
-            if (TransferEvents.peek(this).length() != 0) {
+            if (decision.step == TransferStartStep.CONTROL_PENDING) {
                 finish()
                 confirmation?.send(Activity.RESULT_CANCELED, Bundle().apply {
                     putString("code", "TRANSFER_CONTROL_PENDING")
@@ -213,6 +298,7 @@ class KiwixTransferService : Service() {
             } else builder.setProgress(0, 0, true)
             ServiceCompat.startForeground(this, NOTIFICATION, builder.build(),
                 if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0)
+            foreground = true
             if (wakeLock == null) {
                 wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
                     .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "$packageName:kiwix-transfers")
@@ -226,6 +312,7 @@ class KiwixTransferService : Service() {
         } catch (error: Exception) {
             TransferEvents.emit(this, "transfers-error",
                 if (error is NativeDocumentError) error.code else error.javaClass.simpleName)
+            enterForegroundBeforeStop(intent)
             finish()
             confirmation?.send(Activity.RESULT_CANCELED, Bundle().apply {
                 putString("code", if (error is NativeDocumentError) error.code else "TRANSFER_FOREGROUND_START_FAILED")
@@ -245,13 +332,54 @@ class KiwixTransferService : Service() {
         finish()
     }
 
+    /**
+     * The platform contract requires one startForeground call from a service
+     * started with startForegroundService, even when it is about to stop;
+     * [SpeechPlayback.foreground] follows the same rule. The notification is
+     * removed again by the stop that follows, and reuses the labels this start
+     * carried, falling back to the application's own name.
+     */
+    private fun enterForegroundBeforeStop(intent: Intent?) {
+        if (foreground) return
+        try {
+            val application = applicationInfo.loadLabel(packageManager).toString()
+            val channelName = intent?.getStringExtra("channelName")?.takeIf { it.isNotBlank() }
+            if (Build.VERSION.SDK_INT >= 26) {
+                val manager = getSystemService(NotificationManager::class.java)
+                // Never rename an existing channel to the fallback label.
+                if (channelName != null || manager.getNotificationChannel(CHANNEL) == null) {
+                    manager.createNotificationChannel(NotificationChannel(CHANNEL, channelName ?: application,
+                        NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) })
+                }
+            }
+            val notification = NotificationCompat.Builder(this, CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setContentTitle(intent?.getStringExtra("title")?.takeIf { it.isNotBlank() } ?: application)
+                .setOngoing(true).setOnlyAlertOnce(true).build()
+            ServiceCompat.startForeground(this, NOTIFICATION, notification,
+                if (Build.VERSION.SDK_INT >= 29) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0)
+            foreground = true
+        } catch (_: Exception) {
+            // Android refused foreground admission. Nothing more can satisfy the
+            // contract; the caller still stops the service.
+        }
+    }
+
     private fun finish() {
         retire()
         running = false
         wakeLock?.let { if (it.isHeld) it.release() }
         wakeLock = null
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        foreground = false
+        // Stop only up to the newest delivered start. A start Android has queued
+        // but not delivered yet (a foreground start racing a Pause tap or an
+        // outside stop) keeps the service alive; it then arrives with a retired
+        // admission, enters the foreground once and stops itself. An unbounded
+        // stopSelf() would stop the service under that queued foreground start.
+        // With nothing delivered yet, the start that created this instance is
+        // itself still queued and does the stopping.
+        transferSelfStopId(deliveredStartId)?.let { stopSelf(it) }
     }
 
     override fun onDestroy() {

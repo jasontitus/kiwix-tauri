@@ -37,6 +37,7 @@
 //! shares: no final `.torrent` name exists before its complete bytes are synced
 //! and its size/SHA-256 ownership intent is checkpointed. Startup and resume
 //! finish complete intents or reclaim interrupted partials without an engine.
+#![forbid(unsafe_code)]
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
@@ -634,7 +635,7 @@ struct Inner {
     /// cleanup) behind the slowest one. A job's init/reads/writes and its
     /// terminal cleanup take the same fence, so no storage call is in flight
     /// while that job's files are unlinked.
-    storage_gates: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    storage_gates: Mutex<HashMap<String, Arc<std::sync::RwLock<()>>>>,
     stop: CancellationToken,
     suspended: AtomicBool,
     /// Abandoned `add_torrent` calls whose session registration is still being

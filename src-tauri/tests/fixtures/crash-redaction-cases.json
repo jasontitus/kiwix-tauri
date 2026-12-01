@@ -1,0 +1,954 @@
+[
+  {
+    "input": "Failed to setup app: Cannot parse C:\\Users\\Jane Doe\\AppData\\Roaming\\kiwix\\My Library\\state.json: expected value at line 1 column 1",
+    "expected": "Failed to setup app: Cannot parse [path]: expected value at line 1 column 1"
+  },
+  {
+    "input": "open /Volumes/Family Backup/Health Records/medical_wikipedia.zim failed",
+    "expected": "open [path]"
+  },
+  {
+    "input": "cannot read \"/home/jane doe/My Books/a.zim\" (os error 13)",
+    "expected": "cannot read \"[path]\" (os error 13)"
+  },
+  {
+    "input": "cannot read \"C:\\\\Users\\\\Jane Doe\\\\\" (os error 5)",
+    "expected": "cannot read \"[path]\" (os error 5)"
+  },
+  {
+    "input": "cannot read \"/home/jane doe/a \\\"quoted\\\" name.zim\" (os error 2)",
+    "expected": "cannot read \"[path]\" (os error 2)"
+  },
+  {
+    "input": "missing '/Volumes/Jane's Backup/Private Notes/a.zim' on disk",
+    "expected": "missing '[path]"
+  },
+  {
+    "input": "see `/home/jane doe/a.zim` for details",
+    "expected": "see `[path]` for details"
+  },
+  {
+    "input": "open\t/home/jane doe/a.zim\tfailed",
+    "expected": "open [path]"
+  },
+  {
+    "input": "open\u00a0/home/jane doe/a.zim",
+    "expected": "open [path]"
+  },
+  {
+    "input": "open /home/jane/a.zim\nthen /home/jane doe/b.zim\nend",
+    "expected": "open [path] then [path] end"
+  },
+  {
+    "input": "invalid route /A/Main_Page for book 12 and the len is 3",
+    "expected": "invalid route [path]"
+  },
+  {
+    "input": "path=/book-uuid/A/Private relative=/.kiwix/token/A/Private",
+    "expected": "path=[path]"
+  },
+  {
+    "input": "relative=/.kiwix/token/A/Private",
+    "expected": "relative=[path]"
+  },
+  {
+    "input": "at \\\\nas\\Family Share\\a.zim now",
+    "expected": "at [path]"
+  },
+  {
+    "input": "\\\\?\\C:\\Users\\Jane Doe\\a.zim: Access is denied. (os error 5)",
+    "expected": "[path]: Access is denied. (os error 5)"
+  },
+  {
+    "input": "at ~/My Documents/Private Notes.txt now",
+    "expected": "at [path]"
+  },
+  {
+    "input": "at ~\\Documents\\Private Notes.txt now",
+    "expected": "at [path]"
+  },
+  {
+    "input": "open //nas/Family Share/a.zim failed",
+    "expected": "open [path]"
+  },
+  {
+    "input": "share: //nas/Family Share/a.zim",
+    "expected": "share: [path]"
+  },
+  {
+    "input": "open D:/Kiwix Library/a.zim now",
+    "expected": "open [path]"
+  },
+  {
+    "input": "failed->/home/jane doe/x.zim",
+    "expected": "failed->[path]"
+  },
+  {
+    "input": "path|/home/jane doe/x.zim",
+    "expected": "path|[path]"
+  },
+  {
+    "input": "at </var/mobile/Containers/Shared/File Provider Storage/My Books/a.zim> again",
+    "expected": "at <[path]> again"
+  },
+  {
+    "input": "\u201c/var/mobile/My Books/a.zim\u201d is missing",
+    "expected": "\u201c[path]"
+  },
+  {
+    "input": "\u2018/var/mobile/My Books/a.zim\u2019 is missing",
+    "expected": "\u2018[path]"
+  },
+  {
+    "input": "Could not load NIB in bundle: 'NSBundle </private/var/containers/Bundle/Application/1A2B/Kiwix.app> (loaded)' with name 'Main'",
+    "expected": "Could not load NIB in bundle: 'NSBundle <[path]> (loaded)' with name 'Main'"
+  },
+  {
+    "input": "Error Domain=NSCocoaErrorDomain Code=260 UserInfo={NSFilePath=/var/mobile/Containers/Data/My Books/a.zim, NSUnderlyingError=0x2812 {Error Domain=NSPOSIXErrorDomain Code=2 \"No such file or directory\"}}",
+    "expected": "Error Domain=NSCocoaErrorDomain Code=260 UserInfo={NSFilePath=[path] \"No such file or directory\"}}"
+  },
+  {
+    "input": "{\"path\":\"/home/jane doe/a.zim\",\"code\":2}",
+    "expected": "{\"path\":\"[path]\",\"code\":2}"
+  },
+  {
+    "input": "Os { code: 2, kind: NotFound, message: \"No such file or directory\" }, path: \"/home/jane doe/a.zim\"",
+    "expected": "Os { code: 2, kind: NotFound, message: \"No such file or directory\" }, path: \"[path]\""
+  },
+  {
+    "input": "(/home/jane doe/a.zim) [/home/jane doe/b.zim] {/home/jane doe/c.zim}",
+    "expected": "([path]"
+  },
+  {
+    "input": "the ratio a/b and 1/2 stay, and so does a // b",
+    "expected": "the ratio a/b and 1/2 stay, and so does a // b"
+  },
+  {
+    "input": "lib.rs:1234",
+    "expected": "lib.rs:1234"
+  },
+  {
+    "input": "store.rs:88:17",
+    "expected": "store.rs:88:17"
+  },
+  {
+    "input": "org.kiwix.mobile.Reader.open(Reader.kt:12)",
+    "expected": "org.kiwix.mobile.Reader.open(Reader.kt:12)"
+  },
+  {
+    "input": "File.kt:12",
+    "expected": "File.kt:12"
+  },
+  {
+    "input": "token.rs:42",
+    "expected": "token.rs:42"
+  },
+  {
+    "input": "src/private_sync/secret.rs:42:9",
+    "expected": "src/private_sync/secret.rs:42:9"
+  },
+  {
+    "input": "15: <core::pin::Pin<P> as core::future::future::Future>::poll",
+    "expected": "15: <core::pin::Pin<P> as core::future::future::Future>::poll"
+  },
+  {
+    "input": "called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }",
+    "expected": "called `Result::unwrap()` on an `Err` value: Os { code: 2, kind: NotFound, message: \"No such file or directory\" }"
+  },
+  {
+    "input": "unexpected </p> tag",
+    "expected": "unexpected <[path]> tag"
+  },
+  {
+    "input": "open file:///Users/Jane Doe/Private Notes.txt now",
+    "expected": "open [url]"
+  },
+  {
+    "input": "open file:C:/Users/Jane Doe/a.zim now",
+    "expected": "open [url]"
+  },
+  {
+    "input": "open FILE:/Users/Jane Doe/a.zim now",
+    "expected": "open [url]"
+  },
+  {
+    "input": "file:///Documents/Private%20Notes.txt",
+    "expected": "[url]"
+  },
+  {
+    "input": "cannot open file: /home/jane doe/a.zim",
+    "expected": "cannot open [url] [path]"
+  },
+  {
+    "input": "mixed file:///Users/Jane Doe/a.zim: denied, see https://example.org/help",
+    "expected": "mixed [url]: denied, see https://example.org"
+  },
+  {
+    "input": "reader http://127.0.0.1:9/.kiwix/8f4c2a9e1b/A/Secret_Page done",
+    "expected": "reader [reader-url]"
+  },
+  {
+    "input": "reader http://12b34567.localhost:9/A/Secret Page: not found",
+    "expected": "reader [reader-url]: not found"
+  },
+  {
+    "input": "reader HTTP://12b34567-1234-5678-90ab-123456789abc-deadbeef.localhost.:9/A/Pri)vate_page?secret=1",
+    "expected": "reader [reader-url]"
+  },
+  {
+    "input": "loopback http://127.0.0.2:9/book-uuid/A/Private",
+    "expected": "loopback [reader-url]"
+  },
+  {
+    "input": "ipv6 http://[::1]:9/book-uuid/A/Private",
+    "expected": "ipv6 [reader-url]"
+  },
+  {
+    "input": "bridge https://example.org/book-uuid/%2Ekiwix/token/A/Private",
+    "expected": "bridge https://example.org"
+  },
+  {
+    "input": "adjacent https://example.org/a,http://book-uuid.localhost/A/Private",
+    "expected": "adjacent https://example.org"
+  },
+  {
+    "input": "ZIM://book-uuid/A/Private",
+    "expected": "[url]"
+  },
+  {
+    "input": "MAILTO:private@example.org was rejected",
+    "expected": "[url] was rejected"
+  },
+  {
+    "input": "open content://org.kiwix.provider/My Books/a.zim now",
+    "expected": "open [url]"
+  },
+  {
+    "input": "mount smb://nas/Family Share/a.zim failed",
+    "expected": "mount [url]"
+  },
+  {
+    "input": "custom://host/Private",
+    "expected": "[url]"
+  },
+  {
+    "input": "fetch https://user:pass@example.org/a/b?token=secret#x failed",
+    "expected": "fetch https://example.org"
+  },
+  {
+    "input": "see https://example.org/docs/a for help",
+    "expected": "see https://example.org"
+  },
+  {
+    "input": "std::io::Error and a::b::c are not URLs",
+    "expected": "std::io::Error and a::b::c are not URLs"
+  },
+  {
+    "input": "frame data:text/html,<h1>Private note</h1> and more\nnext line",
+    "expected": "frame [url] next line"
+  },
+  {
+    "input": "blob:http://tauri.localhost/1234-5678 expired",
+    "expected": "[url] expired"
+  },
+  {
+    "input": "tauri://localhost/assets/index.js:1:200",
+    "expected": "[url]"
+  },
+  {
+    "input": "see https://example.org//double/slash kept",
+    "expected": "see https://example.org"
+  },
+  {
+    "input": "password=/storage/emulated/0/My Books/a.zim",
+    "expected": "password=[redacted]"
+  },
+  {
+    "input": "token: /sdcard/My Books/x",
+    "expected": "token: [redacted]"
+  },
+  {
+    "input": "bearer /storage/My Books/x",
+    "expected": "bearer [redacted]"
+  },
+  {
+    "input": "password=C:\\Users\\Jane Doe\\vault.kdbx: locked",
+    "expected": "password=[redacted]: locked"
+  },
+  {
+    "input": "open /var/x password: \"hunter2\"",
+    "expected": "open [path]: \"[redacted]\""
+  },
+  {
+    "input": "login failed password: \"correct horse: battery\" for bob",
+    "expected": "login failed password: \"[redacted]\" for bob"
+  },
+  {
+    "input": "password='it's a secret' user=bob",
+    "expected": "password='[redacted]' user=bob"
+  },
+  {
+    "input": "token=\"abc def\" next",
+    "expected": "token=\"[redacted]\" next"
+  },
+  {
+    "input": "password='/Volumes/Jane's Backup/My Vault.kdbx' failed",
+    "expected": "password='[redacted]"
+  },
+  {
+    "input": "password='/Volumes/Jane's Backup/My Vault.kdbx",
+    "expected": "password='[redacted]"
+  },
+  {
+    "input": "secret=\"unterminated value\nnext",
+    "expected": "secret=\"[redacted] next"
+  },
+  {
+    "input": "{\"user\":\"bob\",\"password\":\"hunter2\",\"pin\":1234}",
+    "expected": "{\"user\":\"bob\",\"password\":\"[redacted]\",\"pin\":[redacted]}"
+  },
+  {
+    "input": "Authorization: Bearer abc.def.ghi next",
+    "expected": "Authorization: [redacted] next"
+  },
+  {
+    "input": "Authorization: Basic dXNlcjpwYXNz next",
+    "expected": "Authorization: [redacted] next"
+  },
+  {
+    "input": "bearer abc.def.ghi",
+    "expected": "bearer [redacted]"
+  },
+  {
+    "input": "Cookie: session=abc123; theme=dark\nnext line",
+    "expected": "Cookie: [redacted] next line"
+  },
+  {
+    "input": "token=abc /home/jane doe/x",
+    "expected": "token=[redacted] [path]"
+  },
+  {
+    "input": "api_key=K1,secret=S2;passwd=P3&pin=4)",
+    "expected": "api_key=[redacted],secret=[redacted];passwd=[redacted]&pin=[redacted])"
+  },
+  {
+    "input": "access_token = AAA refresh_token:BBB apikey=CCC",
+    "expected": "access_token = [redacted] refresh_token:[redacted] apikey=[redacted]"
+  },
+  {
+    "input": "PASSWORD=hunter2 Token=abc",
+    "expected": "PASSWORD=[redacted] Token=[redacted]"
+  },
+  {
+    "input": "the password is wrong, tokens are fine, a pinned tab and spin=1 stay",
+    "expected": "the password is wrong, tokens are fine, a pinned tab and spin=1 stay"
+  },
+  {
+    "input": "client_secret=abc id_token=def db_password=ghi",
+    "expected": "client_secret=[redacted] id_token=[redacted] db_password=[redacted]"
+  },
+  {
+    "input": "X-API-Key: abc123 sent",
+    "expected": "X-API-Key: [redacted] sent"
+  },
+  {
+    "input": "Set-Cookie: sid=abc; Path=/; HttpOnly",
+    "expected": "Set-Cookie: [redacted]"
+  },
+  {
+    "input": "Proxy-Authorization: Basic dXNlcjpwYXNz",
+    "expected": "Proxy-Authorization: [redacted]"
+  },
+  {
+    "input": "authorization failed for user bob",
+    "expected": "authorization [redacted] user bob"
+  },
+  {
+    "input": "12: kiwix_app::auth::token::rotate::{{closure}}",
+    "expected": "12: kiwix_app::auth::token::rotate::{{closure}}"
+  },
+  {
+    "input": "Secret_Page and password_hint=x stay",
+    "expected": "Secret_Page and password_hint=x stay"
+  },
+  {
+    "input": "token= and password: are empty",
+    "expected": "token= [redacted] password: [redacted] empty"
+  },
+  {
+    "input": "(token=) and password:",
+    "expected": "(token=) and password:"
+  },
+  {
+    "input": "\"token\" : \"abc def\" next",
+    "expected": "\"token\" : \"[redacted]\" next"
+  },
+  {
+    "input": "password=~/My Secrets/a.kdbx",
+    "expected": "password=[redacted]"
+  },
+  {
+    "input": "token=file:///Users/Jane Doe/a.zim next",
+    "expected": "token=[redacted]"
+  },
+  {
+    "input": "password=relative/My Books/a.zim",
+    "expected": "password=[redacted]"
+  },
+  {
+    "input": "token=abc/def+ghi== and prose",
+    "expected": "token=[redacted]"
+  },
+  {
+    "input": "Authorization: Bearer\n abc.def.ghi next",
+    "expected": "Authorization: [redacted] next"
+  },
+  {
+    "input": "https://example.org/cb?token=abc/def&state=xyz#frag done",
+    "expected": "https://example.org"
+  },
+  {
+    "input": "cookie=/home/jane doe/x; y=z\nnext",
+    "expected": "cookie=[redacted] next"
+  },
+  {
+    "input": "password=//nas/My Share/a.kdbx",
+    "expected": "password=[redacted]"
+  },
+  {
+    "input": "open /Users/alice/Private/notes.txt?token=abc failed: https://example.org/read?token=secret&q=book#frag",
+    "expected": "open [path]: https://example.org"
+  },
+  {
+    "input": "id a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1 end",
+    "expected": "id [redacted] end"
+  },
+  {
+    "input": "id a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a end",
+    "expected": "id a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a end"
+  },
+  {
+    "input": "id abcdefghijabcdefghijabcdefghijabcdefghij end",
+    "expected": "id abcdefghijabcdefghijabcdefghijabcdefghij end"
+  },
+  {
+    "input": "blob=QWxhZGRpbjpvcGVuIHNlc2FtZTEyMzQ1Njc4OTBhYmNkZWY=",
+    "expected": "[redacted]"
+  },
+  {
+    "input": "  several   spaces\tand\nlines  ",
+    "expected": "several spaces and lines"
+  },
+  {
+    "input": "{\\\"password\\\":\\\"hunter2\\\"}",
+    "expected": "{\\\"password\\\":\\\"[redacted]\\\"}"
+  },
+  {
+    "input": "Err(Custom(\"{\\\"token\\\":\\\"abc123\\\"}\"))",
+    "expected": "Err(Custom(\"{\\\"token\\\":\\\"[redacted]\\\"}\"))"
+  },
+  {
+    "input": "[(\"authorization\", \"Basic dXNlcjpwYXNz\")]",
+    "expected": "[(\"authorization\", \"[redacted]\")]"
+  },
+  {
+    "input": "(authorization, Basic dXNlcjpwYXNz)",
+    "expected": "(authorization, [redacted])"
+  },
+  {
+    "input": "\"{\\\\\\\"token\\\\\\\":\\\\\\\"abc 123\\\\\\\"}\"",
+    "expected": "\"{[path]\""
+  },
+  {
+    "input": "{\\\"password\\\":\\\"say \\\\\\\"hi\\\\\\\" now\\\",\\\"user\\\":\\\"bob\\\"}",
+    "expected": "{\\\"password\\\":\\\"[redacted]\\\",\\\"user\\\":\\\"bob\\\"}"
+  },
+  {
+    "input": "(\"token\", \"abc def\") and [\"cookie\", \"sid=1\"]",
+    "expected": "(\"token\", \"[redacted]\") and [\"cookie\", \"[redacted]\"]"
+  },
+  {
+    "input": "accessToken=abc123 refreshToken=def456 apiKey=k1 authToken=z9",
+    "expected": "accessToken=[redacted] refreshToken=[redacted] apiKey=[redacted] authToken=[redacted]"
+  },
+  {
+    "input": "{\"accessToken\":\"abc123\",\"sessionId\":\"s1\"}",
+    "expected": "{\"accessToken\":\"[redacted]\",\"sessionId\":\"[redacted]\"}"
+  },
+  {
+    "input": "pwd=hunter2 pass=hunter2 passphrase=hunter2 private_key=abc sessionid=xyz auth=abc signature=sss",
+    "expected": "pwd=[redacted] pass=[redacted] passphrase=[redacted] private_key=[redacted] sessionid=[redacted] auth=[redacted] signature=[redacted]"
+  },
+  {
+    "input": "private-key: k1 privateKey=k2 session_id=s3 jsessionid=J4 credential=c5 credentials: d6 client_secret=e7",
+    "expected": "private-key: [redacted] privateKey=[redacted] session_id=[redacted] jsessionid=[redacted] credential=[redacted] credentials: [redacted] client_secret=[redacted]"
+  },
+  {
+    "input": "auth::login failed and oauth2Token=abc but author=jane stays",
+    "expected": "auth::login failed and oauth2Token=[redacted] but author=jane stays"
+  },
+  {
+    "input": "https://example.org/app;jsessionid=ABC123DEF?x=1",
+    "expected": "https://example.org"
+  },
+  {
+    "input": "password: Some(\"hunter two\")",
+    "expected": "password: Some(\"[redacted]\")"
+  },
+  {
+    "input": "token: Optional(\"abc def\") rest",
+    "expected": "token: Optional(\"[redacted]\") rest"
+  },
+  {
+    "input": "password\u00a0=hunter2",
+    "expected": "password =[redacted]"
+  },
+  {
+    "input": "password=\r\nhunter2",
+    "expected": "password= [redacted]"
+  },
+  {
+    "input": "password:\n  hunter2",
+    "expected": "password: [redacted]"
+  },
+  {
+    "input": "'pin' => '1234'",
+    "expected": "'pin' => '[redacted]'"
+  },
+  {
+    "input": "{\"password\"=>\"hunter2\"}",
+    "expected": "{\"password\"=>\"[redacted]\"}"
+  },
+  {
+    "input": "Die Datei \u201e/Users/Jane Doe/a.zim\u201c fehlt",
+    "expected": "Die Datei \u201e[path]"
+  },
+  {
+    "input": "\u300c/Users/Jane Doe/a.zim\u300d",
+    "expected": "\u300c[path]"
+  },
+  {
+    "input": "\u00ab/Users/Jane Doe/a.zim\u00bb",
+    "expected": "\u00ab[path]"
+  },
+  {
+    "input": "\uff1a/Users/Jane Doe/a.zim",
+    "expected": "\uff1a[path]"
+  },
+  {
+    "input": "@/home/jane doe/x.zim",
+    "expected": "@[path]"
+  },
+  {
+    "input": "#/home/jane doe/x.zim",
+    "expected": "#[path]"
+  },
+  {
+    "input": "x\u001f/home/jane doe/a.zim",
+    "expected": "x\u001f[path]"
+  },
+  {
+    "input": "x\u200b/home/jane doe/a.zim",
+    "expected": "x\u200b[path]"
+  },
+  {
+    "input": "open \\Device\\HarddiskVolume3\\Users\\Jane Doe\\a.zim failed",
+    "expected": "open [path]"
+  },
+  {
+    "input": "open \\Users\\Jane Doe\\a.zim failed",
+    "expected": "open [path]"
+  },
+  {
+    "input": "and/or n/a 1/2 2024/11/28 I/O w/o read_only/x v1.2/x a-b/c stay",
+    "expected": "and/or n/a 1/2 2024/11/28 I/O w/o read_only/x v1.2/x a-b/c stay"
+  },
+  {
+    "input": "tolerance +/- 5 percent",
+    "expected": "tolerance +[path]"
+  },
+  {
+    "input": "caf\u00e9/menu und/oder",
+    "expected": "caf\u00e9[path]"
+  },
+  {
+    "input": "rate 50%/year stays out",
+    "expected": "rate 50%[path]"
+  },
+  {
+    "input": "regex \\d+\\.\\d+ fails",
+    "expected": "regex [path]"
+  },
+  {
+    "input": "line1\\nline2 and a \\n b stay",
+    "expected": "line1\\nline2 and a \\n b stay"
+  },
+  {
+    "input": "kiwix:///Private Page",
+    "expected": "[url]"
+  },
+  {
+    "input": "x\u0085/home/jane doe/a.zim",
+    "expected": "x [path]"
+  },
+  {
+    "input": "x\u3000/home/jane doe/a.zim",
+    "expected": "x [path]"
+  },
+  {
+    "input": "password=hunter2\u2028rest",
+    "expected": "password=[redacted] rest"
+  },
+  {
+    "input": "token=a\u001fb next",
+    "expected": "token=[redacted] next"
+  },
+  {
+    "input": "C:\\Users\\Jane Doe\\a.zim\r\nnext line Jane",
+    "expected": "[path] next line Jane"
+  },
+  {
+    "input": "a\u200bb\u001fc\u0085d\u2028e\u3000f",
+    "expected": "a\u200bb\u001fc d e f"
+  },
+  {
+    "input": "pas\u017fword=hunter2",
+    "expected": "pas\u017fword=hunter2"
+  },
+  {
+    "input": "coo\u212aie=secret",
+    "expected": "coo\u212aie=secret"
+  },
+  {
+    "input": "cooKie=s1 PASSWORD=p2 SeCrEt=s3",
+    "expected": "cooKie=[redacted]"
+  },
+  {
+    "input": "http://127.1:8080/book/A/Private secret",
+    "expected": "[reader-url]"
+  },
+  {
+    "input": "http://0x7f.0.0.1/book/A/Private",
+    "expected": "[url]"
+  },
+  {
+    "input": "http://2130706433/book/A/Private",
+    "expected": "[url]"
+  },
+  {
+    "input": "http://[::ffff:127.0.0.1]/book/A/Private",
+    "expected": "[url]"
+  },
+  {
+    "input": "http://LOCALHOST/book/A/Private",
+    "expected": "[reader-url]"
+  },
+  {
+    "input": "http://localhost./A/Private",
+    "expected": "[reader-url]"
+  },
+  {
+    "input": "https://Example.ORG/a/%C3%A4/../b?token=x",
+    "expected": "https://example.org"
+  },
+  {
+    "input": "https://example.org/\u00e4 b",
+    "expected": "https://example.org"
+  },
+  {
+    "input": "https://user:pass@example.org/a",
+    "expected": "https://example.org"
+  },
+  {
+    "input": "https://example.org:443/a",
+    "expected": "https://example.org"
+  },
+  {
+    "input": "http://example.org:80",
+    "expected": "http://example.org"
+  },
+  {
+    "input": "https://example.org:8443/a rest",
+    "expected": "https://example.org:8443"
+  },
+  {
+    "input": "http://example.org\\@127.0.0.1/A",
+    "expected": "http://example.org"
+  },
+  {
+    "input": "see https://example.org for help",
+    "expected": "see https://example.org for help"
+  },
+  {
+    "input": "HTTPS://EXAMPLE.ORG. is up",
+    "expected": "https://example.org is up"
+  },
+  {
+    "input": "https://xn--bcher-kva.example/a",
+    "expected": "https://xn--bcher-kva.example"
+  },
+  {
+    "input": "https://b\u00fccher.example/a",
+    "expected": "[url]"
+  },
+  {
+    "input": "https://example.org:abc/a",
+    "expected": "[url]"
+  },
+  {
+    "input": "wss://example.org/socket",
+    "expected": "[url]"
+  },
+  {
+    "input": "ftp://user:pass@host/a b c",
+    "expected": "[url]"
+  },
+  {
+    "input": "http://intranet/wiki/Private Page",
+    "expected": "[url]"
+  },
+  {
+    "input": "lan http://janes-macbook.local:8080/A/Private_Diary ok",
+    "expected": "lan [url]"
+  },
+  {
+    "input": "lan http://janes-macbook.local ok",
+    "expected": "lan [url]"
+  },
+  {
+    "input": "share http://192.168.1.5:43123/.kiwix-access/0123456789abcdef0123456789abcdef ok",
+    "expected": "share [url]"
+  },
+  {
+    "input": "catalog http://10.0.0.7:8080/0123456789abcdef0123456789abcdef/catalog/v2/root.xml ok",
+    "expected": "catalog [url]"
+  },
+  {
+    "input": "nearby http://[fe80::1]:9000/nearby/0123456789abcdef0123456789abcdef ok",
+    "expected": "nearby [url]"
+  },
+  {
+    "input": "see file:",
+    "expected": "see [url]"
+  },
+  {
+    "input": "+https://example.org/wiki/Private Page",
+    "expected": "+https://example.org"
+  },
+  {
+    "input": "1.http://127.0.0.1:9/A/Private Page",
+    "expected": "1.[reader-url]"
+  },
+  {
+    "input": "file: /home/jane doe/x.zim",
+    "expected": "[url] [path]"
+  },
+  {
+    "input": "mailto:jane@example.org tel:+15551234 sent",
+    "expected": "[url] [url] sent"
+  },
+  {
+    "input": "Authorization failed for jane",
+    "expected": "Authorization [redacted] jane"
+  },
+  {
+    "input": "bearer token missing",
+    "expected": "bearer [redacted] missing"
+  },
+  {
+    "input": "token\u00a0hunter2",
+    "expected": "token hunter2"
+  },
+  {
+    "input": "\"token\" : \"x y z\"",
+    "expected": "\"token\" : \"[redacted]\""
+  },
+  {
+    "input": "smb://nas/Family Share/a.zim: denied",
+    "expected": "[url]: denied"
+  },
+  {
+    "input": "content://com.android.externalstorage.documents/tree/primary%3AJane Doe/a.zim",
+    "expected": "[url]"
+  },
+  {
+    "input": "token=abc;user=jane;password=hunter2",
+    "expected": "token=[redacted];user=jane;password=[redacted]"
+  },
+  {
+    "input": "secret:42 token.rs:42 lib.rs:1234",
+    "expected": "secret:[redacted] token.rs:42 lib.rs:1234"
+  },
+  {
+    "input": "panicked at 'called `Option::unwrap()`'",
+    "expected": "panicked at 'called `Option::unwrap()`'"
+  },
+  {
+    "input": "x-api-key: abcd X-Auth-Token: zzz Set-Cookie: sid=1; path=/",
+    "expected": "x-api-key: [redacted] X-Auth-Token: [redacted] Set-Cookie: [redacted]"
+  },
+  {
+    "input": "message: \"/home/jane doe/a\\\\\" (os error 2)",
+    "expected": "message: \"[path]\" (os error 2)"
+  },
+  {
+    "input": "Optional(\"/var/mobile/Containers/Data/Application/My Books/a.zim\")",
+    "expected": "Optional(\"[path]\")"
+  },
+  {
+    "input": "file:///storage/emulated/0/Download/Jane Doe/a.zim",
+    "expected": "[url]"
+  },
+  {
+    "input": "Error Domain=NSCocoaErrorDomain Code=260 \"The file \u201ca.zim\u201d couldn\u2019t be opened.\" UserInfo={NSFilePath=/var/mobile/My Books/a.zim, NSUnderlyingError=0x1 {Error Domain=NSPOSIXErrorDomain Code=2}}",
+    "expected": "Error Domain=NSCocoaErrorDomain Code=260 \"The file \u201ca.zim\u201d couldn\u2019t be opened.\" UserInfo={NSFilePath=[path]"
+  },
+  {
+    "input": "java.io.FileNotFoundException: /storage/emulated/0/My Books/a.zim: open failed: ENOENT (No such file or directory)",
+    "expected": "java.io.FileNotFoundException: [path]: open failed: ENOENT (No such file or directory)"
+  },
+  {
+    "input": "contact jane.doe+kiwix@mail.example.co.uk for help",
+    "expected": "contact [email] for help"
+  },
+  {
+    "input": "Jane Doe <jane@example.org>, bob_1%x@sub-1.example.museum.",
+    "expected": "Jane Doe <[email]>, [email]."
+  },
+  {
+    "input": "user=jane@example.org id=7",
+    "expected": "user=[email] id=7"
+  },
+  {
+    "input": "JANE@EXAMPLE.ORG",
+    "expected": "[email]"
+  },
+  {
+    "input": "sent to jane@example.org: bounced",
+    "expected": "sent to [email]: bounced"
+  },
+  {
+    "input": "mailto:jane@example.org tel:+15551234 jane@example.org",
+    "expected": "[url] [url] [email]"
+  },
+  {
+    "input": "mailto: jane@example.org",
+    "expected": "[url] [email]"
+  },
+  {
+    "input": "https://jane@example.org/a",
+    "expected": "https://example.org"
+  },
+  {
+    "input": "git@github.com:kiwix/app.git",
+    "expected": "[email]:kiwix/app.git"
+  },
+  {
+    "input": "/home/jane@example.org/My Docs/a.zim",
+    "expected": "[path]"
+  },
+  {
+    "input": "jane@example.org/Inbox Folder",
+    "expected": "[email][path]"
+  },
+  {
+    "input": "user@host and me@localhost and a@b.c and pkg@1.2.3 and x@y.z9 stay",
+    "expected": "user@host and me@localhost and a@b.c and pkg@1.2.3 and x@y.z9 stay"
+  },
+  {
+    "input": "@jane and jane@ and a@.org and a@b..org stay",
+    "expected": "@jane and jane@ and a@.org and a@b..org stay"
+  },
+  {
+    "input": "1://home/jane doe/a.zim failed",
+    "expected": "1:[path]"
+  },
+  {
+    "input": "relative URL ://Users/Jane Doe/Private",
+    "expected": "relative URL :[path]"
+  },
+  {
+    "input": "_://Users/Jane Doe/Private",
+    "expected": "_:[path]"
+  },
+  {
+    "input": "AWS_SECRET_ACCESS_KEY=abcd1234 secret_key=hunter2 SECRET_KEY=hunter2 access_key=AKIA1 secretKey=x accessKey=y",
+    "expected": "AWS_SECRET_ACCESS_KEY=[redacted] secret_key=[redacted] SECRET_KEY=[redacted] access_key=[redacted] secretKey=[redacted] accessKey=[redacted]"
+  },
+  {
+    "input": "secret-key: s1 access-key: a2 secretkey=s3 accesskey=a4",
+    "expected": "secret-key: [redacted] access-key: [redacted] secretkey=[redacted] accesskey=[redacted]"
+  },
+  {
+    "input": "accessTokenValue=abc authTokenString=def passwordHash=ghi",
+    "expected": "accessTokenValue=[redacted] authTokenString=[redacted] passwordHash=[redacted]"
+  },
+  {
+    "input": "{\"passwordHash\":\"h1\",\"pinCode\": 1234}",
+    "expected": "{\"passwordHash\":\"[redacted]\",\"pinCode\": [redacted]}"
+  },
+  {
+    "input": "author=jane and the Tokenizer: fast, TOKENValue=1, TokenStream::new() and PinBox<T> stay",
+    "expected": "author=jane and the Tokenizer: fast, TOKENValue=1, TokenStream::new() and PinBox<T> stay"
+  },
+  {
+    "input": "~jane/Documents/Private Notes/a.zim",
+    "expected": "[path]"
+  },
+  {
+    "input": "open ~jane.doe\\Documents\\Private Notes\\a.zim now",
+    "expected": "open [path]"
+  },
+  {
+    "input": "a~b/c and ~ alone and ~jane stay",
+    "expected": "a~b/c and ~ alone and ~jane stay"
+  },
+  {
+    "input": "jane@example.xn--p1ai",
+    "expected": "[email]"
+  },
+  {
+    "input": "jane@example.XN--P1AI and bob@example.x1 stays",
+    "expected": "[email] and bob@example.x1 stays"
+  },
+  {
+    "input": "token: Some(\n        \"abc def\",\n    )",
+    "expected": "token: Some( \"[redacted]\", )"
+  },
+  {
+    "input": "token=Some( \"x y\") z",
+    "expected": "token=Some( \"[redacted]\") z"
+  },
+  {
+    "input": "password: Some(\n    Some(\n        'p w',\n    ),\n)",
+    "expected": "password: Some( Some( '[redacted]', ), )"
+  },
+  {
+    "input": "[AnyHashable(\"token\"): abc def, AnyHashable(\"password\"): hunter2]",
+    "expected": "[AnyHashable(\"token\"): [redacted] def, AnyHashable(\"password\"): [redacted]]"
+  },
+  {
+    "input": "Optional(AnyHashable(\"secret\")): \"s 1\" and (\"pin\") = 12",
+    "expected": "Optional(AnyHashable(\"secret\")): \"[redacted]\" and (\"pin\") = [redacted]"
+  },
+  {
+    "input": "token: Some(\n    abc\n)",
+    "expected": "token: [redacted] )"
+  },
+  {
+    "input": "token: Some(\n    /home/jane doe/My Keys/id\n)",
+    "expected": "token: [redacted] )"
+  },
+  {
+    "input": "pin: Some(\n    1234,\n) and code: Ok(77) end",
+    "expected": "pin: [redacted], ) and code: Ok(77) end"
+  },
+  {
+    "input": "-[KiwixSession setAuthorization:forHost:] + 88",
+    "expected": "-[KiwixSession setAuthorization:[redacted]] + 88"
+  },
+  {
+    "input": "+[NSData(Kiwix) data:encoding:] + 88",
+    "expected": "+[NSData(Kiwix) [url]"
+  }
+]

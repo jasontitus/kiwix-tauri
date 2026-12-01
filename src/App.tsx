@@ -1,13 +1,17 @@
 import {
+  Component,
   lazy,
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ErrorInfo,
   type ReactElement,
+  type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
 import {
@@ -38,6 +42,7 @@ import {
   requestFolderAccess,
   flushPendingPreferences,
   registerDiskSpaceConfirmation,
+  type DiskSpaceDecision,
   type DiskSpaceWarning,
   isNative,
   isDesktop,
@@ -58,13 +63,30 @@ import {
   retireReaderStorageGeneration,
 } from "./reader-storage";
 import type { Book, DownloadAdmission, DownloadJob, DownloadNotificationAction, DownloadTarget, ImportResult, MapJob, Snapshot, Tab, TabLocation } from "./types";
-import { readyDownloadBooks } from "./download-state";
+import { downloadStatusDecision, readyDownloadBooks } from "./download-state";
 import { insertTab, removeReopened } from "./tab-stack";
 import { translateBookmarkDrafts, translateLocation, translateTabs } from "./reference-transitions";
 import { privateSyncRequest } from "./private-sync-api";
 import { diagnostics, reportError } from "./diagnostics";
 import { reportBootPhase, reportFrontendReady } from "./startup-ready";
-import { isProviderUnavailableFor, isSuspendedError, normalizeSeverity, type ErrorSeverity } from "./error-visibility";
+import { dismissStartupNotice, pruneStartupNoticeDismissals, visibleStartupNotices } from "./startup-notice";
+import {
+  errorSurface,
+  isProviderUnavailableFor,
+  isSuspendedError,
+  normalizeSeverity,
+  type ErrorSeverity,
+  type ErrorSurface,
+} from "./error-visibility";
+import {
+  SHELL_POPOVERS,
+  SURFACE_ATTRIBUTES,
+  backTarget,
+  escapeTarget,
+  openDialogs,
+  openPopover,
+} from "./shell-dismiss";
+import { createBackRegistration, tauriBackBridge, type BackRegistration } from "./android-back";
 import { shouldKeepReaderForBackgroundMedia } from "./media-policy";
 import {
   ReaderMediaCheckpoint,
@@ -73,10 +95,8 @@ import {
   type MediaPlaybackPosition,
 } from "./reader-media-checkpoint";
 import Library from "./components/Library";
-import CrashReportPrompt from "./components/CrashReport";
-import IncomingArchiveDialog, { type IncomingArchiveRequest } from "./components/IncomingArchiveDialog";
+import type { IncomingArchiveRequest } from "./components/IncomingArchiveDialog";
 import { retryFailedSettings, SettingsDirectoryMigration, SettingsPolicyConfirmation } from "./components/SettingsAutosave";
-import UnifiedSearch from "./components/UnifiedSearch";
 import "./tabs.css";
 import Reader, {
   createReaderWorkspace,
@@ -86,13 +106,16 @@ import Reader, {
 } from "./components/Reader";
 import { ErrorNotice, Loading, Modal, confirmAction, errorText } from "./components/UI";
 
-// Keep secondary surfaces out of the reader/library startup module graph.
+// Keep secondary surfaces and dialogs out of the reader/library startup module graph.
 const Catalog = lazy(() => import("./components/Catalog"));
 const Downloads = lazy(() => import("./components/Downloads"));
 const LocalSwarmControls = lazy(() => import("./components/LocalSwarmControls"));
 const Maps = lazy(() => import("./components/Maps"));
 const Settings = lazy(() => import("./components/Settings"));
 const Collections = lazy(() => import("./components/Collections"));
+const CrashReportPrompt = lazy(() => import("./components/CrashReport"));
+const IncomingArchiveDialog = lazy(() => import("./components/IncomingArchiveDialog"));
+const UnifiedSearch = lazy(() => import("./components/UnifiedSearch"));
 
 type Pane =
   | "library"
@@ -144,6 +167,34 @@ function isShellShortcut(action: string): action is ShellShortcut {
     isApplicationShortcut(action) ||
     TAB_SELECTION_ACTIONS.some((allowed) => allowed === action)
   );
+}
+/**
+ * Ask the top-most modal dialog to close, exactly as its own Escape would:
+ * the dialog's cancel handler keeps its busy and consent policy.
+ */
+function cancelTopDialog(dialogs: HTMLDialogElement[]) {
+  // Focus lives in the top-most modal; its backdrop covers every point of the
+  // viewport when focus was lost. Document order is only the last resort.
+  const dialog = document.activeElement?.closest<HTMLDialogElement>("dialog[open]") ??
+    document.elementFromPoint(0, 0)?.closest<HTMLDialogElement>("dialog[open]") ??
+    dialogs[dialogs.length - 1];
+  if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+}
+/**
+ * Hand an Escape that never reached the DOM (a native key command, or Android
+ * Back closing a popover) to a shell control. Returns whether one used it.
+ * The key is dispatched in the shell document only: an archive frame that has
+ * focus never receives a synthetic key.
+ */
+function offerEscape(target: Element | null = document.activeElement): boolean {
+  const receiver = target instanceof HTMLElement &&
+    !target.matches("iframe, frame, object, embed") ? target : document.body;
+  return !receiver.dispatchEvent(new KeyboardEvent("keydown", {
+    key: "Escape",
+    code: "Escape",
+    bubbles: true,
+    cancelable: true,
+  }));
 }
 type MobileIncoming = IncomingArchiveRequest;
 type MobileEntry = {
@@ -202,6 +253,28 @@ function waitForSessionOperation<T>(pending: Promise<T>): Promise<T> {
   });
 }
 
+/** Keep one pane's render or chunk failure from replacing the whole shell. */
+class PaneBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error(error, info.componentStack);
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div className="startup-state">
+        <ErrorNotice
+          message={errorText(this.state.error)}
+          onRetry={() => this.setState({ error: null })}
+        />
+      </div>
+    );
+  }
+}
+
 // Removing an iframe does not run the archive's pagehide handlers. Keep the old
 // keyed reader mounted until a real document navigation has handed off its writes.
 function ReaderHost({ reader }: { reader: ReactElement | null }) {
@@ -229,7 +302,7 @@ function ReaderHost({ reader }: { reader: ReactElement | null }) {
     retiring.current = true;
     mustRemount.current = true;
     setFailure("");
-    void retireReaderDocuments().then(
+    void retireReaderDocuments({ discardQuarantine: true }).then(
       () => {
         retained.current = desired.current;
         retiring.current = false;
@@ -266,7 +339,7 @@ function ReaderHost({ reader }: { reader: ReactElement | null }) {
         />
       )}
       <div key={epoch} style={{ display: "contents" }} inert={Boolean(failure)}>
-        {retained.current}
+        <PaneBoundary>{retained.current}</PaneBoundary>
       </div>
     </div>
   );
@@ -285,6 +358,13 @@ export default function App() {
     () => window.matchMedia("(max-width: 540px)"),
     [],
   );
+  const [isNarrowReaderChrome, setNarrowReaderChrome] = useState(() => narrowReaderChrome.matches);
+  useEffect(() => {
+    const update = () => setNarrowReaderChrome(narrowReaderChrome.matches);
+    narrowReaderChrome.addEventListener("change", update);
+    update();
+    return () => narrowReaderChrome.removeEventListener("change", update);
+  }, [narrowReaderChrome]);
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [pane, setPane] = useState<Pane>("library");
   const hydrated = useRef(false);
@@ -359,6 +439,9 @@ export default function App() {
     Array.from(document.querySelectorAll<HTMLElement>('[data-mobile-tabs-trigger="true"]'))
       .find((button) => button.getClientRects().length > 0)?.focus();
   };
+  // Read by listeners that outlive a render (native key commands, Android Back).
+  const shellSurfaces = useRef({ tabSheet: false, dismissTabSheet: dismissMobileTabs });
+  shellSurfaces.current = { tabSheet: mobileTabsOpen, dismissTabSheet: dismissMobileTabs };
   const [mapChoices, setMapChoices] = useState<Record<string, string>>({});
   const [readerGeneration, setReaderGeneration] = useState(0);
   const [readerWorkspaces, setReaderWorkspaces] = useState<{
@@ -376,9 +459,65 @@ export default function App() {
   const workspaceEpoch = workspaceContext.current.epoch;
   // The band's generic prefix frames only a blocking failure. A recoverable
   // diagnostic shown with technical details on stands as its own sentence.
-  const [error, setError] = useState<{ message: string; severity: ErrorSeverity } | null>(null);
+  // One owner per failure: the band, or an alert dialog when a modal covers it.
+  const [error, setError] = useState<{
+    message: string;
+    severity: ErrorSeverity;
+    surface: ErrorSurface;
+  } | null>(null);
+  const errorDismiss = useRef<HTMLButtonElement>(null);
+  const errorMessageId = useId();
+  // Where keyboard focus was when a failure interrupted a dialog. A button
+  // that disables itself while its action runs has already lost focus by the
+  // time the action fails, so the last focused control is tracked as well.
+  const lastFocus = useRef<HTMLElement | null>(null);
+  const errorOrigin = useRef<{ control: HTMLElement | null } | null>(null);
+  useEffect(() => {
+    const remember = (event: FocusEvent) => {
+      if (event.target instanceof HTMLElement && !event.target.closest('dialog[role="alertdialog"]'))
+        lastFocus.current = event.target;
+    };
+    document.addEventListener("focusin", remember, true);
+    return () => document.removeEventListener("focusin", remember, true);
+  }, []);
+  useEffect(() => {
+    if (error?.surface === "dialog") return;
+    const origin = errorOrigin.current;
+    errorOrigin.current = null;
+    // The dialog restores focus itself when its opener can take it. Step in
+    // only when focus was left on nothing, and never across another modal.
+    if (!origin || document.activeElement !== document.body) return;
+    const dialogs = openDialogs(document);
+    const top = dialogs.length
+      ? document.elementFromPoint(0, 0)?.closest<HTMLDialogElement>("dialog[open]") ?? dialogs[dialogs.length - 1]
+      : null;
+    const control = origin.control;
+    if (control?.isConnected && !control.matches(":disabled") && (!top || top.contains(control)))
+      control.focus({ preventScroll: true });
+    // The control is gone or still disabled. Under a modal the page is inert,
+    // so focus on nothing would strand the keyboard: enter the dialog instead.
+    else top?.querySelector<HTMLElement>(
+      'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+    )?.focus({ preventScroll: true });
+  }, [error]);
   const [initialError, setInitialError] = useState("");
-  const [startupNoticeDismissed, setStartupNoticeDismissed] = useState(false);
+  // The notices the person closed; a new one brings the band back.
+  const [startupNoticeDismissed, setStartupNoticeDismissed] = useState<string[]>([]);
+  const startupWarnings = snapshot?.startupWarnings;
+  // A withdrawn notice is forgotten, so the same notice noted again is new.
+  // (No snapshot is not "no notices": keep what was closed.)
+  useEffect(() => {
+    if (startupWarnings)
+      setStartupNoticeDismissed((dismissed) => pruneStartupNoticeDismissals(startupWarnings, dismissed));
+  }, [startupWarnings]);
+  const startupNotices = visibleStartupNotices(startupWarnings, startupNoticeDismissed);
+  const [pageVisible, setPageVisible] = useState(document.visibilityState === "visible");
+  useEffect(() => {
+    const update = () => setPageVisible(document.visibilityState === "visible");
+    document.addEventListener("visibilitychange", update);
+    update();
+    return () => document.removeEventListener("visibilitychange", update);
+  }, []);
   const [importing, setImporting] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [quitting, setQuitting] = useState(false);
@@ -399,7 +538,7 @@ export default function App() {
   const [diskSpaceWarning, setDiskSpaceWarning] = useState<DiskSpaceWarning | null>(null);
   const diskSpaceConfirmation = useRef<{
     privacy: PrivacyContext;
-    resolve: (accepted: boolean) => void;
+    resolve: (decision: DiskSpaceDecision) => void;
   } | null>(null);
   const dismissedIncoming = useRef(new Set<string>());
   const mobileRetirementRevision = useRef(0);
@@ -545,7 +684,41 @@ export default function App() {
   const observedPrivacy = useRef<{ mode: boolean; generation: number } | null>(
     null,
   );
-  const current = tabs.find((tab) => tab.id === activeTab);
+  // Live per-tab scroll positions updated during active reading without
+  // re-rendering the entire App tree; cached by (base tabs, scroll version) so
+  // unrelated App renders preserve referential stability for flushSession and
+  // checkpointTabIndex, and flushed into `tabs` state on tab switch/close/nav.
+  const liveScrolls = useRef(new Map<string, number>());
+  const liveScrollVersion = useRef(0);
+  const mergedTabsCache = useRef<{ base: Tab[]; version: number; merged: Tab[] }>({
+    base: tabs,
+    version: 0,
+    merged: tabs,
+  });
+  const mergeLiveScrolls = (list: Tab[]): Tab[] => {
+    const cache = mergedTabsCache.current;
+    if (cache.base === list && cache.version === liveScrollVersion.current)
+      return cache.merged;
+    let merged = list;
+    if (liveScrolls.current.size) {
+      let changed = false;
+      const next = list.map((item) => {
+        const scroll = liveScrolls.current.get(item.id);
+        if (scroll === undefined || scroll === item.scroll) return item;
+        changed = true;
+        return { ...item, scroll };
+      });
+      if (changed) merged = next;
+    }
+    mergedTabsCache.current = {
+      base: list,
+      version: liveScrollVersion.current,
+      merged,
+    };
+    return merged;
+  };
+  const mergedTabs = mergeLiveScrolls(tabs);
+  const current = mergedTabs.find((tab) => tab.id === activeTab);
   const tabFocusContext = useRef({
     activeTab, pane, workspaceEpoch,
     bookId: current?.bookId,
@@ -567,7 +740,7 @@ export default function App() {
       readOnly: snapshot?.settings.readOnly,
     };
   const latestSession = useRef({
-    tabs,
+    tabs: mergedTabs,
     activeTab,
     activeSurface: pane,
     settings: snapshot?.settings,
@@ -575,7 +748,7 @@ export default function App() {
     referenceRevision: referenceRevision.current,
   });
   latestSession.current = {
-    tabs,
+    tabs: mergedTabs,
     activeTab,
     activeSurface: pane,
     settings: snapshot?.settings,
@@ -715,19 +888,42 @@ export default function App() {
   const showTechnicalErrors = useRef(false);
   showTechnicalErrors.current = snapshot?.settings.showTechnicalErrors === true;
   const onError = useCallback(
-    (value: unknown, severity: ErrorSeverity = "blocking") => {
+    (value: unknown, severity: ErrorSeverity = "blocking", showGlobally = true) => {
       const render = reportError(
         diagnostics,
         value,
         severity,
         showTechnicalErrors.current,
       );
-      if (render) setError({ message: errorText(value), severity: normalizeSeverity(severity) });
+      if (!render || !showGlobally) return;
+      // The band is in the page. Under an open modal it is behind the
+      // backdrop, inert and cannot be dismissed, so a failure reported then
+      // is presented above the modal instead. The quit and recovery dialogs
+      // are the shell's own: the first hides the band's shell altogether and
+      // the second already shows this message.
+      const covered = openDialogs(document).some((dialog) =>
+        dialog !== quitDialog.current && dialog !== mobileRecoveryDialog.current);
+      const surface = errorSurface(severity, covered);
+      if (surface === "dialog") {
+        const active = document.activeElement;
+        // Keep the first origin while a newer failure replaces the message.
+        if (!(active instanceof HTMLElement && active.closest('dialog[role="alertdialog"]')))
+          errorOrigin.current = {
+            control: active instanceof HTMLElement && active !== document.body ? active : lastFocus.current,
+          };
+      }
+      const next = { message: errorText(value), severity: normalizeSeverity(severity), surface };
+      // A diagnostic never takes the place of a blocking failure that is
+      // waiting in the alert: it would move to the band under the modal, where
+      // it cannot be read or dismissed. It is still in the diagnostics log.
+      setError((current) =>
+        current?.surface === "dialog" && next.severity !== "blocking" ? current : next);
     },
     [],
   );
   useEffect(() => {
-    if (!isIOS) return;
+    // iOS Dynamic Type and the Android system font scale.
+    if (!isIOS && !isAndroid) return;
     let cancelled = false;
     let revision = 0;
     let unlisten: (() => void) | undefined;
@@ -764,21 +960,24 @@ export default function App() {
     }).catch((value) => { if (!cancelled) onError(value, "recoverable"); });
     return () => { cancelled = true; };
   }, [snapshot?.settings.locale, mobileInteraction.revision, mobileSuspended, onError]);
-  const finishDiskSpaceConfirmation = useCallback((accepted: boolean) => {
+  // `declined` is only the user's own Cancel/close. Consent that arrives after
+  // the lifecycle or privacy context moved on authorizes nothing.
+  const finishDiskSpaceConfirmation = useCallback((decision: DiskSpaceDecision) => {
     const pending = diskSpaceConfirmation.current;
     if (!pending) return;
     diskSpaceConfirmation.current = null;
     setDiskSpaceWarning(null);
-    pending.resolve(accepted && mounted.current && downloadConsentAllowed.current &&
-      !privacyPending.current && !quitRequest.current && isPrivacyContextCurrent(pending.privacy));
+    pending.resolve(decision !== "accepted" || (mounted.current && downloadConsentAllowed.current &&
+      !privacyPending.current && !quitRequest.current && isPrivacyContextCurrent(pending.privacy))
+      ? decision : "unavailable");
   }, []);
   useEffect(() => {
     const unregister = registerDiskSpaceConfirmation((warning) => {
       const privacy = capturePrivacyContext();
       if (!mounted.current || !downloadConsentAllowed.current || diskSpaceConfirmation.current ||
           privacyPending.current || quitRequest.current || !privacy || privacy.privateMode || privacy.readOnly)
-        return Promise.resolve(false);
-      return new Promise<boolean>((resolve) => {
+        return Promise.resolve<DiskSpaceDecision>("unavailable");
+      return new Promise<DiskSpaceDecision>((resolve) => {
         diskSpaceConfirmation.current = { privacy, resolve };
         setDiskSpaceWarning(warning);
       });
@@ -787,13 +986,13 @@ export default function App() {
       unregister();
       const pending = diskSpaceConfirmation.current;
       diskSpaceConfirmation.current = null;
-      pending?.resolve(false);
+      pending?.resolve("unavailable");
     };
   }, []);
   useEffect(() => {
     const pending = diskSpaceConfirmation.current;
     if (pending && (!downloadConsentAllowed.current || !isPrivacyContextCurrent(pending.privacy)))
-      finishDiskSpaceConfirmation(false);
+      finishDiskSpaceConfirmation("unavailable");
   }, [diskSpaceWarning, quitting, mobileSuspended, mobileInteraction.interactive,
       snapshot?.privacyGeneration, snapshot?.settings.privateMode,
       snapshot?.settings.readOnly, finishDiskSpaceConfirmation]);
@@ -839,6 +1038,8 @@ export default function App() {
         consumedLaunches.current.clear();
         launchHistoryPending.current.clear();
         launchCapacityPending.current = false;
+        liveScrolls.current.clear();
+        liveScrollVersion.current++;
         sessionGeneration.current++;
         setClosed([]);
         setDownloadTarget(null);
@@ -973,8 +1174,13 @@ export default function App() {
         privacyGeneration: data.privacyGeneration,
         referenceRevision: referenceRevision.current,
       };
-      if (restore || opened || referencesChanged || next.length !== previous.tabs.length)
+      if (restore || opened || referencesChanged || next.length !== previous.tabs.length) {
+        if (liveScrolls.current.size) {
+          liveScrolls.current.clear();
+          liveScrollVersion.current++;
+        }
         setTabs(next);
+      }
       if (restore || active !== previous.activeTab) setActiveTab(active);
       if (restore || opened) {
         if (selectedAtStartup !== "nearby" || opened || data.launchSearch) setNearbyDiscoveryIntent(0);
@@ -1031,14 +1237,19 @@ export default function App() {
   // Downloads owns its visible progress polling. Keep only user-started work
   // observed elsewhere so completion never steals the current reading surface.
   useEffect(() => {
-    if (!watchedDownloads.length || pane === "downloads" || mobileSuspended || quitting) return;
+    if (!watchedDownloads.length || pane === "downloads" || mobileSuspended || quitting || !pageVisible) return;
     let cancelled = false;
     let timer: number | undefined;
     async function poll() {
       const current = watchedDownloads.filter((entry) => isPrivacyPolicyContextCurrent(entry.privacy));
       if (!current.length) {
-        timer = window.setTimeout(() => void poll(), 1500);
+        setWatchedDownloads((previous) =>
+          previous.filter((entry) => isPrivacyPolicyContextCurrent(entry.privacy)));
         return;
+      }
+      if (current.length !== watchedDownloads.length) {
+        setWatchedDownloads((previous) =>
+          previous.filter((entry) => isPrivacyPolicyContextCurrent(entry.privacy)));
       }
       const [downloads, map] = await Promise.allSettled([
         current.some((entry) => entry.target.kind === "download")
@@ -1056,7 +1267,8 @@ export default function App() {
           : map.status === "fulfilled" && map.value?.id === entry.target.id ? map.value : null;
         return job && isPrivacyPolicyContextCurrent(entry.privacy) ? [{ ...entry, job }] : [];
       });
-      if (matched.some(({ job }) => job.importState === "imported")) await refresh();
+      let refreshed = true;
+      if (matched.some(({ job }) => job.importState === "imported")) refreshed = await refresh() !== false;
       if (cancelled) return;
       // One library scan per ready job, reused by both the check and the update.
       const ready: { target: DownloadTarget; books: Book[] }[] = [];
@@ -1072,11 +1284,31 @@ export default function App() {
         setWatchedDownloads((previous) => previous.filter((entry) =>
           !ready.some(({ target }) => target.kind === entry.target.kind && target.id === entry.target.id)));
       }
+      const missing = current.filter(({ target }) => target.kind === "download"
+        ? downloads.status === "fulfilled" && !downloadJobs?.has(target.id)
+        : map.status === "fulfilled" && map.value?.id !== target.id);
+      if (missing.length) {
+        setWatchedDownloads((previous) => previous.filter((entry) =>
+          !missing.some(({ target }) =>
+            target.kind === entry.target.kind && target.id === entry.target.id)));
+      }
+      const finished = matched.filter(({ job }) => {
+        const decision = downloadStatusDecision(
+          job, readyDownloadBooks(job, mobileBooks.current).length > 0, false);
+        const kind = typeof decision === "string" ? decision : decision.kind;
+        return job.status === "failed" || kind === "cancelled" || kind === "failed" ||
+          (kind === "unavailable" && refreshed);
+      });
+      if (finished.length) {
+        setWatchedDownloads((previous) => previous.filter((entry) =>
+          !finished.some(({ target }) =>
+            target.kind === entry.target.kind && target.id === entry.target.id)));
+      }
       if (!cancelled) timer = window.setTimeout(() => void poll(), 1500);
     }
     void poll();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [watchedDownloads, pane, mobileSuspended, quitting, refresh]);
+  }, [watchedDownloads, pane, mobileSuspended, quitting, pageVisible, refresh]);
   privacyRetry.current.run = () => void refresh();
   useEffect(() => {
     mounted.current = true;
@@ -1110,7 +1342,9 @@ export default function App() {
       } catch (cause) {
         if (!cancelled && isPrivacyContextCurrent(privacy) &&
             document.visibilityState === "visible" && document.hasFocus() &&
-            !isSuspendedError(cause)) onError(cause, "recoverable");
+            !isSuspendedError(cause) &&
+            !String(cause).includes("Return to the app before syncing private reading data"))
+          onError(cause, "recoverable");
       } finally { reading = false; }
     }
     void reconcilePrivateSync();
@@ -1159,12 +1393,14 @@ export default function App() {
     query.addEventListener("change", sync);
     return () => query.removeEventListener("change", sync);
   }, []);
-  useEffect(() => {
+  const scheduleSessionAutosave = useCallback(() => {
+    const currentSnapshot = latestSession.current;
     if (
       !hydrated.current ||
-      !snapshot ||
-      snapshot.settings.privateMode ||
-      snapshot.settings.readOnly ||
+      !currentSnapshot.settings ||
+      currentSnapshot.privacyGeneration === undefined ||
+      currentSnapshot.settings.privateMode ||
+      currentSnapshot.settings.readOnly ||
       privacyPending.current ||
       quitRequest.current ||
       sessionFlushes.current ||
@@ -1172,9 +1408,13 @@ export default function App() {
     )
       return;
     const privacy = capturePrivacyContext();
-    if (!privacy || privacy.generation !== snapshot.privacyGeneration) return;
+    if (!privacy || privacy.generation !== currentSnapshot.privacyGeneration) return;
     const generation = sessionGeneration.current;
     const privacyGeneration = privacy.generation;
+    if (sessionTimer.current !== undefined) {
+      window.clearTimeout(sessionTimer.current);
+      sessionTimer.current = undefined;
+    }
     const timer = window.setTimeout(() => {
       sessionTimer.current = undefined;
       if (quitRequest.current || sessionFlushes.current) return;
@@ -1215,11 +1455,17 @@ export default function App() {
     // publish; the timer still fires once shortly after scrolling stops.
     }, 600);
     sessionTimer.current = timer;
+  }, [onError]);
+  useEffect(() => {
+    scheduleSessionAutosave();
     return () => {
-      window.clearTimeout(timer);
-      if (sessionTimer.current === timer) sessionTimer.current = undefined;
+      if (sessionTimer.current !== undefined) {
+        window.clearTimeout(sessionTimer.current);
+        sessionTimer.current = undefined;
+      }
     };
   }, [
+    scheduleSessionAutosave,
     tabs,
     activeTab,
     pane,
@@ -1286,12 +1532,19 @@ export default function App() {
   );
   const selectTab = useCallback((id: string, focus = false) => {
     if (privacyPending.current || quitRequest.current) return;
+    readerScrollFlush.current?.();
     const current = latestSession.current;
     if (!current.tabs.some((tab) => tab.id === id)) return;
+    const commitScrolls = liveScrolls.current.size > 0;
+    if (commitScrolls) {
+      liveScrolls.current.clear();
+      liveScrollVersion.current++;
+    }
     latestSession.current = { ...current, activeTab: id, activeSurface: "reader" };
     if (focus && (current.activeTab !== id || current.activeSurface !== "reader"))
       retainedTabFocus.current = { activeTab: id, pane: "reader" };
     const select = () => {
+      if (commitScrolls) setTabs(current.tabs);
       setActiveTab(id);
       setPane("reader");
       if (focus && window.matchMedia("(max-width: 760px)").matches)
@@ -1311,6 +1564,10 @@ export default function App() {
     const next = [...current.tabs];
     const [tab] = next.splice(from, 1);
     next.splice(to, 0, tab);
+    if (liveScrolls.current.size) {
+      liveScrolls.current.clear();
+      liveScrollVersion.current++;
+    }
     latestSession.current = { ...current, tabs: next };
     setTabs(next);
   }, []);
@@ -1457,6 +1714,10 @@ export default function App() {
         if (restoreFocus &&
             (current.activeTab !== active || current.activeSurface !== surface))
           retainedTabFocus.current = { activeTab: active, pane: surface };
+        if (liveScrolls.current.size) {
+          liveScrolls.current.clear();
+          liveScrollVersion.current++;
+        }
         latestSession.current = {
           ...current,
           tabs: remaining,
@@ -2694,19 +2955,25 @@ export default function App() {
             mobileReconcile.current?.();
             return;
           }
-          const dialogs = document.querySelectorAll<HTMLDialogElement>("dialog[open]");
-          if (dialogs.length) {
-            if (action === "escape") {
-              // Native capture consumes Escape before DOM dispatch. Preserve
-              // the current dialog's cancel/busy policy, without also sending
-              // Escape to the reader underneath it.
-              const focused = document.activeElement?.closest<HTMLDialogElement>("dialog[open]");
-              const dialog = focused ?? dialogs[dialogs.length - 1];
-              if (dialog.dispatchEvent(new Event("cancel", { cancelable: true })))
-                dialog.close();
-            }
+          const dialogs = openDialogs(document);
+          if (action === "escape") {
+            // Native capture consumes Escape before DOM dispatch, so the key
+            // handlers of the shell's own popovers never run. Close the
+            // top-most surface: a dialog keeps its cancel/busy policy, the
+            // tab sheet closes wherever focus is, and a picker or suggestion
+            // list gets the key it would have received. Only an Escape that
+            // no shell control used reaches the reader underneath.
+            const target = escapeTarget({
+              dialog: dialogs.length > 0,
+              tabSheet: shellSurfaces.current.tabSheet,
+            });
+            if (target === "dialog") cancelTopDialog(dialogs);
+            else if (target === "tab-sheet") shellSurfaces.current.dismissTabSheet();
+            else if (!offerEscape() && pane === "reader")
+              mobileReaderShortcut.current?.("escape");
             return;
           }
+          if (dialogs.length) return;
           if (isShellShortcut(action) && action !== "new-window")
             applicationShortcut(action);
           else if (action === "search" && pane !== "reader")
@@ -2725,6 +2992,94 @@ export default function App() {
       dispose?.();
     };
   }, [applicationShortcut, pane, onError]);
+  // Android system Back. Tauri delivers the press to the page only while a
+  // listener is registered and offers no call that hands it back, so the
+  // listener is held exactly while the shell has something to dismiss (see
+  // src/android-back.ts). At the library with nothing open, Back stays the
+  // platform's: the WebView first walks its own page history, then the task
+  // goes to the background and transfers keep running.
+  const [androidSurfaceOpen, setAndroidSurfaceOpen] = useState(false);
+  const readAndroidSurfaces = useCallback(() => {
+    setAndroidSurfaceOpen(openDialogs(document).length > 0 ||
+      document.querySelector(SHELL_POPOVERS) !== null);
+  }, []);
+  useEffect(() => {
+    if (!isAndroid) return;
+    // Dialogs and pickers belong to many components; their open state is in
+    // the DOM, not in this component. Read it at most once per frame: list
+    // and progress updates mutate the tree far more often than a surface opens.
+    let frame = 0;
+    const observer = new MutationObserver(() => {
+      frame ||= requestAnimationFrame(() => {
+        frame = 0;
+        readAndroidSurfaces();
+      });
+    });
+    observer.observe(document.body, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: SURFACE_ATTRIBUTES,
+    });
+    readAndroidSurfaces();
+    return () => {
+      observer.disconnect();
+      cancelAnimationFrame(frame);
+    };
+  }, [readAndroidSurfaces]);
+  const focusMainAfterBack = useRef(false);
+  const androidBackPress = useRef(() => {});
+  androidBackPress.current = () => {
+    if (document.visibilityState !== "visible" || quitRequest.current ||
+        document.querySelector(".app-shell[hidden]")) return;
+    const dialogs = openDialogs(document);
+    const popover = dialogs.length ? null : openPopover(document,
+      (element) => getComputedStyle(element).position === "absolute");
+    const target = backTarget({
+      dialog: dialogs.length > 0,
+      tabSheet: mobileTabsOpen,
+      popover: popover !== null,
+      search: globalSearch,
+      pane,
+      readerHistory: pane === "reader" && !!mobileReaderShortcut.current &&
+        !!tabs.find((tab) => tab.id === activeTab)?.back.length,
+    });
+    if (target === "dialog") cancelTopDialog(dialogs);
+    else if (target === "tab-sheet") dismissMobileTabs();
+    else if (target === "popover" && popover) {
+      if (popover.kind === "reader") mobileReaderShortcut.current?.("escape");
+      else if (!offerEscape(popover.element) && popover.element instanceof HTMLDetailsElement)
+        popover.element.open = false;
+    } else if (target === "search") setGlobalSearch(false);
+    else if (target === "reader-history") mobileReaderShortcut.current?.("back");
+    else if (target === "library") {
+      // Focus was inside the pane that is about to unmount.
+      focusMainAfterBack.current = true;
+      navigate("library");
+    }
+    // `leave`: the surface closed between the registration and this press.
+    // Re-read so the listener is withdrawn and the next Back is the system's.
+    else readAndroidSurfaces();
+  };
+  useEffect(() => {
+    if (!focusMainAfterBack.current) return;
+    focusMainAfterBack.current = false;
+    document.getElementById("main-content")?.focus({ preventScroll: true });
+  }, [pane]);
+  const androidBackWanted = isAndroid && !quitting && !mobileSuspended &&
+    (androidSurfaceOpen || mobileTabsOpen || globalSearch || pane !== "library");
+  // The ref outlives an effect replay, so there is one registration per shell.
+  const androidBackRegistration = useRef<BackRegistration | null>(null);
+  useEffect(() => {
+    if (!isAndroid) return;
+    const registration = androidBackRegistration.current ??= createBackRegistration(
+      tauriBackBridge(),
+      () => androidBackPress.current(),
+      (value) => onError(value, "recoverable"),
+    );
+    registration.want(androidBackWanted);
+    return () => registration.want(false);
+  }, [androidBackWanted, onError]);
   // Native menu labels only change with the resolved locale; rebuilding ~50
   // catalog lookups on every poll/progress render is wasted work.
   const nativeMenuLabels = useMemo(() => ({
@@ -2754,6 +3109,11 @@ export default function App() {
     paste: t("Paste"),
     selectAll: t("Select all"),
     quit: t("Quit"),
+    about: t("About Kiwix"),
+    services: t("Services"),
+    hide: t("Hide Kiwix"),
+    hideOthers: t("Hide others"),
+    showAll: t("Show all"),
     reader: {
       search: t("Search books"),
       find: t("Find in article"),
@@ -2881,8 +3241,10 @@ export default function App() {
   const currentBook = current?.bookId
     ? bookIndex.byId.get(current.bookId)
     : undefined;
-  const readerChromeOwner = `${current?.id || ""}:${currentBook?.installationId || ""}:${workspaceEpoch}:${mobileInteraction.revision}`;
-  const readerChromeHidden = !isDesktop && narrowReaderChrome.matches &&
+  // Keep hidden chrome bound to the document, not to lifecycle revisions:
+  // a foreground/interaction reconcile after a scroll must not pull it back.
+  const readerChromeOwner = `${current?.id || ""}:${currentBook?.installationId || ""}:${workspaceEpoch}`;
+  const readerChromeHidden = !isDesktop && isNarrowReaderChrome &&
     pane === "reader" && !quitting &&
     !mobileSuspended && mobileInteraction.interactive && !mobileTabsOpen &&
     readerChrome?.owner === readerChromeOwner && readerChrome.hidden;
@@ -2984,7 +3346,7 @@ export default function App() {
                   if (item.id === "nearby") setNearbyDiscoveryIntent((intent) => intent + 1);
                   navigate(item.id);
                 }}
-                aria-label={item.label}
+                aria-label={item.count ? `${item.label}, ${formatNumber(item.count)}` : item.label}
                 title={item.label}
                 aria-current={pane === item.id ? "page" : undefined}
               >
@@ -3335,7 +3697,7 @@ export default function App() {
               </button>
             )}
           </div>
-          {error && (
+          {error?.surface === "band" && (
             <div className="global-error">
               <ErrorNotice
                 message={
@@ -3353,15 +3715,15 @@ export default function App() {
               </button>
             </div>
           )}
-          {!!snapshot?.startupWarnings?.length && !startupNoticeDismissed && (
+          {startupNotices.length > 0 && (
             <div className="startup-notice" role="status">
               <div>
                 <strong>{t("Some saved items need attention.")}</strong>
-                <p>{snapshot.startupWarnings.join("\n")}</p>
+                <p>{startupNotices.join("\n")}</p>
               </div>
               <button
                 className="icon-button"
-                onClick={() => setStartupNoticeDismissed(true)}
+                onClick={() => setStartupNoticeDismissed(dismissStartupNotice(startupWarnings))}
                 aria-label={t("Dismiss")}
               >
                 <X size={17} />
@@ -3371,7 +3733,7 @@ export default function App() {
           {importing && (
             <div className="import-progress" role="status">
               <Upload size={16} />
-              {t("Importing archives… Your original files stay in place.")}
+              {t("Importing archives…")}
             </div>
           )}
           {pane !== "downloads" && !mobileSuspended && completedVisible.length > 0 && (
@@ -3414,6 +3776,7 @@ export default function App() {
               )
             ) : (
               <>
+                <PaneBoundary key={pane}>
                 {pane === "library" && (
                   <Library
                     {...{
@@ -3569,6 +3932,7 @@ export default function App() {
                   />
                 )}
                 </Suspense>
+                </PaneBoundary>
                 <ReaderHost
                   reader={
                     pane === "reader" && current && !quitting ? (
@@ -3620,26 +3984,43 @@ export default function App() {
                           const session = latestSession.current;
                           const existing = session.tabs.find((item) => item.id === tab.id);
                           if (!existing || tab.id !== current.id) return;
-                          if (session.activeTab !== current.id || quitRequest.current) {
-                            // The reader may flush its trailing scroll after a
-                            // tab switch has moved activeTab or after quit has
-                            // begun. Accept only a scroll-only final update for
-                            // this tab; navigation/history changes still
-                            // require an active, non-quitting reader.
-                            const scrollOnly =
-                              tab.bookId === existing.bookId &&
-                              tab.path === existing.path &&
-                              tab.title === existing.title &&
-                              tab.restricted === existing.restricted &&
-                              JSON.stringify(tab.back) === JSON.stringify(existing.back) &&
-                              JSON.stringify(tab.forward) === JSON.stringify(existing.forward);
-                            if (!scrollOnly) return;
+                          const scrollOnly =
+                            tab.bookId === existing.bookId &&
+                            tab.path === existing.path &&
+                            tab.title === existing.title &&
+                            tab.restricted === existing.restricted &&
+                            (tab.back === existing.back ||
+                              JSON.stringify(tab.back) === JSON.stringify(existing.back)) &&
+                            (tab.forward === existing.forward ||
+                              JSON.stringify(tab.forward) === JSON.stringify(existing.forward));
+                          if (scrollOnly) {
+                            // Keep live scroll updates out of React `tabs` state
+                            // so scrolling never re-renders the whole App shell;
+                            // update the cached merged array so unrelated renders
+                            // preserve reference stability for flushSession.
+                            if (
+                              existing.scroll === tab.scroll &&
+                              liveScrolls.current.get(tab.id) === tab.scroll
+                            )
+                              return;
+                            liveScrolls.current.set(tab.id, tab.scroll);
+                            liveScrollVersion.current++;
                             const next = session.tabs.map((item) =>
                               item.id === tab.id ? { ...item, scroll: tab.scroll } : item,
                             );
+                            mergedTabsCache.current = {
+                              base: mergedTabsCache.current.base,
+                              version: liveScrollVersion.current,
+                              merged: next,
+                            };
                             latestSession.current = { ...session, tabs: next };
-                            setTabs(next);
+                            scheduleSessionAutosave();
                             return;
+                          }
+                          if (session.activeTab !== current.id || quitRequest.current) return;
+                          if (liveScrolls.current.size) {
+                            liveScrolls.current.clear();
+                            liveScrollVersion.current++;
                           }
                           const next = session.tabs.map((item) =>
                             item.id === tab.id ? tab : item,
@@ -3674,10 +4055,10 @@ export default function App() {
                             return;
                           openReaderTab(location);
                         }}
-                        onError={(value, severity) => {
+                        onError={(value, severity, showGlobally) => {
                           // Reader owns a visible reconnect/reload notice for
                           // temporary absence of this exact retained source.
-                          if (!isProviderUnavailableFor(value, currentBook)) onError(value, severity);
+                          if (!isProviderUnavailableFor(value, currentBook)) onError(value, severity, showGlobally);
                         }}
                         onOpenLibrary={() => setPane("library")}
                       />
@@ -3694,7 +4075,7 @@ export default function App() {
                 : t("Connecting to local service…")}
             </span>
             {isMobile && documentProgress !== null && (
-              <span role="status">{t("{count} bytes copied", { count: documentProgress })}</span>
+              <span role="status">{t("{size} copied", { size: formatBytes(documentProgress) })}</span>
             )}
           </footer>
         </div>
@@ -3710,30 +4091,35 @@ export default function App() {
           </div>
         )}
         {globalSearch && snapshot && !quitting && (
-          <UnifiedSearch
-            books={snapshot.books}
-            tabs={tabs}
-            bookmarks={snapshot.bookmarks}
-            history={snapshot.history}
-            onSelectTab={selectTab}
-            onOpen={open}
-            onClose={() => setGlobalSearch(false)}
-          />
+          <Suspense fallback={null}>
+            <UnifiedSearch
+              books={snapshot.books}
+              tabs={tabs}
+              bookmarks={snapshot.bookmarks}
+              history={snapshot.history}
+              onSelectTab={selectTab}
+              onOpen={open}
+              onClose={() => setGlobalSearch(false)}
+            />
+          </Suspense>
         )}
       </div>
-      {snapshot && !quitting && !mobileSuspended && (
-        <CrashReportPrompt
-          books={snapshot.books}
-          readOnly={snapshot.settings.readOnly}
-          onError={onError}
-        />
+      {snapshot && !quitting && (
+        <Suspense fallback={null}>
+          <CrashReportPrompt
+            available={!mobileSuspended}
+            books={snapshot.books}
+            readOnly={snapshot.settings.readOnly}
+            onError={onError}
+          />
+        </Suspense>
       )}
       <SettingsPolicyConfirmation available={!quitting && !mobileSuspended &&
         (!isMobile || mobileInteraction.interactive)} />
       <SettingsDirectoryMigration available={!quitting && !mobileSuspended &&
         (!isMobile || mobileInteraction.interactive)} />
       {diskSpaceWarning && downloadConsentAllowed.current && (
-        <Modal title={t("Review low storage warning")} onClose={() => finishDiskSpaceConfirmation(false)}>
+        <Modal title={t("Review low storage warning")} onClose={() => finishDiskSpaceConfirmation("declined")}>
           <p className="disk-space-message">{t(
             "This download would leave less than 1 GB of free space in {directory}.\nAvailable: {available}. Remaining download: {remaining}.\nContinue anyway?",
             {
@@ -3743,10 +4129,29 @@ export default function App() {
             },
           )}</p>
           <div className="modal-actions">
-            <button autoFocus onClick={() => finishDiskSpaceConfirmation(false)}>{t("Cancel")}</button>
+            <button autoFocus onClick={() => finishDiskSpaceConfirmation("declined")}>{t("Cancel")}</button>
             <button className="primary" onClick={(event) => {
-              if (event.isTrusted) finishDiskSpaceConfirmation(true);
+              if (event.isTrusted) finishDiskSpaceConfirmation("accepted");
             }}>{t("Continue")}</button>
+          </div>
+        </Modal>
+      )}
+      {error?.surface === "dialog" && !quitting && !mobileSuspended && (
+        // A failure reported while a modal is open. It is the only place the
+        // message is painted, so dismissing it here dismisses the failure.
+        <Modal
+          role="alertdialog"
+          title={t("The operation could not be completed.")}
+          onClose={() => setError(null)}
+          initialFocus={errorDismiss}
+          describedBy={errorMessageId}
+          presentation="confirmation"
+        >
+          <p className="confirm-message" id={errorMessageId}>{error.message}</p>
+          <div className="modal-actions">
+            <button ref={errorDismiss} type="button" onClick={() => setError(null)}>
+              {t("Dismiss")}
+            </button>
           </div>
         </Modal>
       )}
@@ -3766,21 +4171,23 @@ export default function App() {
         </dialog>
       )}
       {isMobile && !mobileSuspended && snapshot && mobileIncoming[0] && (
-        <IncomingArchiveDialog
-          key={mobileIncoming[0].requestId}
-          request={mobileIncoming[0]}
-          sessionOnly={snapshot.settings.privateMode || snapshot.settings.readOnly}
-          busy={mobileIncomingBusy || importing}
-          copiedBytes={documentProgress}
-          onCancel={() => void dismissMobileIncoming()}
-          onOpenOriginals={() => void acceptMobileIncoming(false)}
-          onSaveCopy={() => void acceptMobileIncoming(true)}
-          onChooseFiles={() => {
-            void pickArchives(false, false).then((opened) => {
-              if (opened) void dismissMobileIncoming();
-            });
-          }}
-        />
+        <Suspense fallback={null}>
+          <IncomingArchiveDialog
+            key={mobileIncoming[0].requestId}
+            request={mobileIncoming[0]}
+            sessionOnly={snapshot.settings.privateMode || snapshot.settings.readOnly}
+            busy={mobileIncomingBusy || importing}
+            copiedBytes={documentProgress}
+            onCancel={() => void dismissMobileIncoming()}
+            onOpenOriginals={() => void acceptMobileIncoming(false)}
+            onSaveCopy={() => void acceptMobileIncoming(true)}
+            onChooseFiles={() => {
+              void pickArchives(false, false).then((opened) => {
+                if (opened) void dismissMobileIncoming();
+              });
+            }}
+          />
+        </Suspense>
       )}
       <dialog
         ref={quitDialog}

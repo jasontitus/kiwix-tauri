@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 use super::*;
 use crate::imports::ImportState;
 struct Profile(PathBuf);
@@ -535,6 +536,36 @@ async fn deleted_history_stays_deleted_until_explicit_navigation() {
     restored.clone().dispatch("record_visit", autosave).await.unwrap();
     assert!(restored.store.read().unwrap().history.is_empty());
     restored.shutdown().await.unwrap();
+}
+
+/// A settled-scroll refresh is repeatable telemetry: it updates the live
+/// profile at once, is written at most once per coalescing window, and is
+/// carried to disk by the next write-through visit.
+#[tokio::test]
+async fn scroll_refreshes_coalesce_and_the_next_visit_flushes_them() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let generation = service.launch_generation();
+    let visit = |path: &str, create, scroll| json!({
+        "privacyGeneration":generation, "bookId":"book", "path":path,
+        "title":"Chapter", "scroll":scroll, "create":create,
+    });
+    let durable = |profile: &Profile| -> Vec<serde_json::Value> {
+        let bytes = std::fs::read(profile.0.join("state.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["history"]
+            .as_array().cloned().unwrap()
+    };
+    service.clone().dispatch("record_visit", visit("A/one", true, 0.0)).await.unwrap();
+    assert_eq!(durable(&profile).len(), 1);
+    service.clone().dispatch("record_visit", visit("A/one", false, 500.0)).await.unwrap();
+    assert_eq!(service.store.read().unwrap().history[0].scroll, 500.0);
+    assert_eq!(durable(&profile)[0]["scroll"], json!(0.0));
+    service.clone().dispatch("record_visit", visit("A/two", true, 0.0)).await.unwrap();
+    let saved = durable(&profile);
+    assert_eq!(saved.len(), 2);
+    assert!(saved.iter().any(|entry| entry["path"] == json!("A/one") && entry["scroll"] == json!(500.0)),
+        "{saved:?}");
+    service.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2210,6 +2241,22 @@ async fn private_cutover_signals_search_before_waiting_for_accepted_read_lease()
 }
 
 #[tokio::test]
+async fn presentation_settings_save_does_not_wait_for_a_reader_lease() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let lease = service.privacy_gate.read().await;
+    let save = service
+        .clone()
+        .dispatch("save_settings", json!({"settings":{"fontSize":19}}));
+    let result = tokio::time::timeout(std::time::Duration::from_secs(2), save).await;
+    assert!(result.is_ok(), "presentation settings must not queue behind imports");
+    result.unwrap().unwrap();
+    drop(lease);
+    assert_eq!(service.store.settings().unwrap().font_size, 19.0);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn empty_search_page_has_no_more_results_and_respects_offset_lower_bound() {
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();
@@ -2505,6 +2552,30 @@ async fn reader_storage_uses_live_listener_identity_and_survives_tab_unmount() {
         json!({"status":"retired","privacyGeneration":2})
     );
     service.shutdown().await.unwrap();
+}
+
+#[cfg(desktop)]
+#[tokio::test]
+async fn navigation_keeps_live_reader_authority_during_storage_lease() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let imported = service.import_paths(vec![fixture().to_string_lossy().into_owned()], false).unwrap();
+    let args = json!({"bookId": imported["books"][0]["id"], "parentOrigin": "tauri://localhost"});
+    let first = service.clone().dispatch("open_article", args.clone()).await.unwrap();
+    let first = tauri::Url::parse(first["url"].as_str().unwrap()).unwrap();
+    let allowed = |url| crate::navigation_allowed(url, |origin| service.has_reader_origin(origin));
+    {
+        let _storage_lease = service.readers.lock().await;
+        assert!(allowed(&first), "archive navigation must not contend with storage");
+    }
+    let mut reopen = args;
+    reopen["freshOrigin"] = json!(true);
+    let second = service.clone().dispatch("open_article", reopen).await.unwrap();
+    let second = tauri::Url::parse(second["url"].as_str().unwrap()).unwrap();
+    assert!(!allowed(&first), "the retired listener has no navigation authority");
+    assert!(allowed(&second));
+    service.shutdown().await.unwrap();
+    assert!(!allowed(&second), "shutdown withdraws the listener's navigation authority");
 }
 
 /// Background retirement advances reader IPC authority without changing the
@@ -4475,6 +4546,11 @@ async fn accepted_map_replacement_survives_reader_retirement_but_not_privacy_pol
         // Removing one archive must refuse it at request time while the other
         // archive keeps working.
         let removed = books[0].clone();
+        // Windows refuses to delete an archive that the share still holds
+        // open, so removal there first evicts its cached handles, as
+        // `remove_book` does.
+        #[cfg(windows)]
+        server.evict_library_archive(&removed.metadata.id);
         std::fs::remove_file(&removed.path).unwrap();
         let refused = client
             .get(format!("{}download/{}", index_url, removed.metadata.id))
@@ -4947,8 +5023,11 @@ async fn unreadable_book_record_does_not_block_startup_or_snapshot() {
         .unwrap();
     assert_eq!(snapshot["books"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["activeSurface"], "library");
-    // Recoverable record skips stay out of the blocking migration band.
-    assert!(snapshot["startupWarnings"].as_array().unwrap().is_empty());
+    // The skipped record is preserved in a sibling copy, and the one notice
+    // (the store's current one, carried by the snapshot) names that copy.
+    let warnings = snapshot["startupWarnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].as_str().unwrap().contains("state.skipped-"));
     assert!(service
         .store
         .load_warnings()
@@ -5943,5 +6022,658 @@ async fn agent_connector_tools_are_off_by_default_and_return_bounded_clean_resul
     service.agent_call("list_archives", json!({})).await.unwrap();
     service.store.update(|state| { state.settings.private_mode = true; Ok(()) }).unwrap();
     assert!(service.agent_call("list_archives", json!({})).await.is_err(), "never in private mode");
+    service.shutdown().await.unwrap();
+}
+
+/// A copy of the small fixture under its own archive UUID, with a matching
+/// checksum, so two copies can be in one library.
+fn fixture_with_new_uuid(path: &Path) {
+    let mut bytes = std::fs::read(fixture()).unwrap();
+    bytes[8..24].copy_from_slice(Uuid::new_v4().as_bytes());
+    let checksum = u64::from_le_bytes(bytes[72..80].try_into().unwrap()) as usize;
+    let digest = md5::compute(&bytes[..checksum]).0;
+    bytes[checksum..checksum + 16].copy_from_slice(&digest);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Change a file's modification time in place, as a sync tool or `touch` does.
+fn touch_archive(path: &Path) {
+    let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(modified - std::time::Duration::from_secs(3600)).unwrap();
+}
+
+#[tokio::test]
+async fn an_archive_changed_in_place_is_reopened_for_the_library_and_its_reader() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let copy = profile.0.join("touched.zim");
+    std::fs::copy(fixture(), &copy).unwrap();
+    let imported = service.import_paths(vec![copy.to_string_lossy().into_owned()], false).unwrap();
+    let id = imported["books"][0]["id"].as_str().unwrap().to_owned();
+    let held = service.archive(&id).unwrap();
+    let opened = service.clone().dispatch("open_article", json!({
+        "bookId":id, "parentOrigin":"tauri://localhost"
+    })).await.unwrap();
+    let origin = opened["origin"].as_str().unwrap().to_owned();
+    let path = opened["path"].as_str().unwrap().to_owned();
+
+    touch_archive(&copy);
+    // The handle that was cached before the change can only fail now.
+    assert!(held.main_entry().unwrap_err().contains("contents changed"));
+    // The library reopens it, through the same identity check, instead of
+    // returning that handle until restart.
+    let reopened = service.archive(&id).unwrap();
+    assert_eq!(reopened.metadata().unwrap().id, id);
+    reopened.main_entry().unwrap();
+    assert_eq!(service.archives.lock().unwrap().len(), 1);
+
+    // Opening the book again replaces the listener that holds the old handle.
+    let again = service.clone().dispatch("open_article", json!({
+        "bookId":id, "parentOrigin":"tauri://localhost"
+    })).await.unwrap();
+    assert_ne!(again["origin"], json!(origin));
+    let page = fetch_reader(again["origin"].as_str().unwrap(), &path, Some("iframe"), false).await;
+    assert_eq!(page.status(), reqwest::StatusCode::OK);
+    assert!(page.text().await.unwrap().contains("bridge.js"));
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn availability_changes_release_cached_handles_and_readers() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let copy = profile.0.join("deleted.zim");
+    std::fs::copy(fixture(), &copy).unwrap();
+    let imported = service.import_paths(vec![copy.to_string_lossy().into_owned()], false).unwrap();
+    let id = imported["books"][0]["id"].as_str().unwrap().to_owned();
+    let installation = imported["books"][0]["installationId"].as_str().unwrap().to_owned();
+    service.clone().dispatch("open_article", json!({
+        "bookId":id, "parentOrigin":"tauri://localhost"
+    })).await.unwrap();
+    assert_eq!(service.archives.lock().unwrap().len(), 1);
+    assert!(service.readers.lock().await.values().any(|reader| reader.installation_id == installation));
+
+    // Deleting the file must not leave its descriptors open (and its space
+    // allocated) in the cache or a listener until Kiwix restarts.
+    std::fs::remove_file(&copy).unwrap();
+    service.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert!(!service.store.book(&id).unwrap().unwrap().available);
+    assert!(service.archives.lock().unwrap().iter().all(|cached| cached.id != id));
+    assert!(service.readers.lock().await.values().all(|reader| reader.installation_id != installation));
+
+    // When the file comes back, the next open uses it. A listener opened
+    // while it was back (before maintenance noticed) is not retired by the
+    // flip back to available: it serves the present file.
+    std::fs::copy(fixture(), &copy).unwrap();
+    let reopened = service.clone().dispatch("open_article", json!({
+        "bookId":id, "parentOrigin":"tauri://localhost"
+    })).await.unwrap();
+    service.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert!(service.store.book(&id).unwrap().unwrap().available);
+    assert!(service.readers.lock().await.values().any(|reader| reader.origin == reopened["origin"].as_str().unwrap()));
+    service.archive(&id).unwrap().main_entry().unwrap();
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_file_renamed_over_a_registered_path_is_verified_and_its_old_handles_released() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let path = profile.0.join("renamed.zim");
+    std::fs::copy(fixture(), &path).unwrap();
+    let imported = service.import_paths(vec![path.to_string_lossy().into_owned()], false).unwrap();
+    let id = imported["books"][0]["id"].as_str().unwrap().to_owned();
+    let installation = imported["books"][0]["installationId"].as_str().unwrap().to_owned();
+    // A listener and the cache both hold the original file.
+    service.clone().dispatch("open_article", json!({
+        "bookId":id, "parentOrigin":"tauri://localhost"
+    })).await.unwrap();
+    let held = service.archive(&id).unwrap();
+    // A different archive is renamed over the path (mv, rsync, a downloader).
+    // The old descriptor keeps its own size and modification time.
+    let incoming = profile.0.join("incoming.tmp");
+    fixture_with_new_uuid(&incoming);
+    std::fs::rename(&incoming, &path).unwrap();
+    held.retained_unchanged().unwrap();
+
+    let verified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    *service.import_hook.lock().unwrap() = Some(Arc::new({
+        let verified = verified.clone();
+        move |_: &tokio_util::sync::CancellationToken| { verified.fetch_add(1, Ordering::SeqCst); }
+    }));
+    let again = service.import_paths(vec![path.to_string_lossy().into_owned()], false).unwrap();
+    assert_eq!(verified.load(Ordering::SeqCst), 1, "the renamed-in archive was not verified");
+    let new_id = again["books"][0]["id"].as_str().unwrap().to_owned();
+    assert_ne!(new_id, id, "{again}");
+    assert!(service.store.book(&new_id).unwrap().is_some());
+
+    // Maintenance drops the old entry's handle and its listener.
+    service.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert!(service.archives.lock().unwrap().iter().all(|cached| cached.id != id));
+    assert!(service.readers.lock().await.values().all(|reader| reader.installation_id != installation));
+    service.shutdown().await.unwrap();
+}
+
+// Device numbers are what tell an unmounted mount point apart (Unix only).
+#[cfg(all(desktop, unix))]
+#[tokio::test]
+async fn an_empty_monitored_mount_point_keeps_its_books_but_a_single_deletion_is_retired() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let monitored = profile.0.join("mount");
+    std::fs::create_dir_all(&monitored).unwrap();
+    let first = monitored.join("first.zim");
+    let second = monitored.join("second.zim");
+    fixture_with_new_uuid(&first);
+    fixture_with_new_uuid(&second);
+    let imported = service.import_paths(vec![
+        first.to_string_lossy().into_owned(),
+        second.to_string_lossy().into_owned(),
+    ], false).unwrap();
+    assert_eq!(imported["books"].as_array().unwrap().len(), 2, "{imported}");
+    let saved = (std::fs::read(&first).unwrap(), std::fs::read(&second).unwrap());
+    let installations: Vec<String> = service.store.read().unwrap().books.iter().map(|book| book.installation_id.clone()).collect();
+    service.store.update(|state| {
+        for installation in &installations {
+            state.reader_storage.insert(installation.clone(), json!({"cookie": "kept"}));
+        }
+        Ok(())
+    }).unwrap();
+
+    let restore = || {
+        std::fs::write(&first, &saved.0).unwrap();
+        std::fs::write(&second, &saved.1).unwrap();
+    };
+    let offline = || {
+        std::fs::remove_file(&first).unwrap();
+        std::fs::remove_file(&second).unwrap();
+    };
+    let kept = |service: &Service| {
+        let state = service.store.read().unwrap();
+        state.books.len() == 2
+            && installations.iter().all(|installation| state.reader_storage.contains_key(installation))
+    };
+
+    // Launched while the share is offline: the mount point exists and lists
+    // as empty, and this run has never seen the folder holding its archives.
+    offline();
+    service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    assert!(kept(&service));
+
+    // Mounted: seen with its archives. Then the share drops, and the folder
+    // is back on the filesystem underneath (modelled by the remembered device
+    // being the mounted volume's, not this one's).
+    restore();
+    service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    let canonical = monitored.canonicalize().unwrap();
+    {
+        let mut devices = service.watched_devices.lock().unwrap();
+        let device = devices.get_mut(&canonical).expect("the mounted folder's device was not noted");
+        *device ^= 1;
+    }
+    offline();
+    service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    assert!(kept(&service));
+
+    // On the same filesystem, one deletion next to a survivor is retired, and
+    // so is deleting the last archive in the folder.
+    restore();
+    service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    assert!(kept(&service));
+    std::fs::remove_file(&first).unwrap();
+    service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    let state = service.store.read().unwrap();
+    assert_eq!(state.books.len(), 1);
+    assert_eq!(Path::new(&state.books[0].path), second.canonicalize().unwrap());
+    drop(state);
+    std::fs::remove_file(&second).unwrap();
+    service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    assert!(service.store.read().unwrap().books.is_empty());
+    service.shutdown().await.unwrap();
+}
+
+#[cfg(all(desktop, unix))]
+#[tokio::test]
+async fn an_archive_written_under_an_unmounted_mount_point_does_not_retire_the_volumes_books() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let monitored = profile.0.join("mount");
+    std::fs::create_dir_all(&monitored).unwrap();
+    let on_volume = monitored.join("volume.zim");
+    fixture_with_new_uuid(&on_volume);
+    service.import_paths(vec![on_volume.to_string_lossy().into_owned()], false).unwrap();
+    service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    let canonical = monitored.canonicalize().unwrap();
+    // The volume is unmounted (modelled as above by the noted device being
+    // another filesystem's), then a download lands in the directory beneath.
+    *service.watched_devices.lock().unwrap().get_mut(&canonical).unwrap() ^= 1;
+    std::fs::remove_file(&on_volume).unwrap();
+    let underneath = monitored.join("underneath.zim");
+    fixture_with_new_uuid(&underneath);
+    // Long settled, so the scan imports it.
+    touch_archive(&underneath);
+    let device = watched_directory_device(&canonical);
+    // Neither a settled-file observation nor a reconciliation may adopt this
+    // filesystem while the volume's book is missing.
+    assert_eq!(service.watched_folder_evidence(&canonical, device, true, true), (false, false));
+    for _ in 0..2 {
+        service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
+    }
+    let state = service.store.read().unwrap();
+    assert_eq!(state.books.len(), 2, "the volume's book was retired");
+    assert!(state.books.iter().any(|book| Path::new(&book.path) == underneath.canonicalize().unwrap()));
+    drop(state);
+    assert_ne!(service.watched_devices.lock().unwrap().get(&canonical).copied(), device);
+    service.shutdown().await.unwrap();
+}
+
+#[cfg(desktop)]
+#[tokio::test]
+async fn a_cancelled_monitored_import_is_retried_not_remembered_as_damaged() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let cancelled = profile.0.join("cancelled.zim");
+    let damaged = profile.0.join("damaged.zim");
+    std::fs::copy(fixture(), &cancelled).unwrap();
+    std::fs::copy(fixture(), &damaged).unwrap();
+    service.record_watch_result(&json!({"books":[],"errors":[
+        {"path":cancelled.to_string_lossy(),"error":crate::imports::IMPORT_CANCELLED},
+        {"path":damaged.to_string_lossy(),"error":crate::archive::CORRUPT_ARCHIVE},
+    ]})).unwrap();
+    {
+        let failures = service.watch_failures.lock().unwrap();
+        assert!(!failures.should_skip(&cancelled));
+        assert!(failures.should_skip(&damaged));
+    }
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_intake_stays_pending_and_does_not_orphan_its_copy() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    // As `mobile_staging` lays it out: one fresh folder per native copy.
+    let staged = |name: &str| {
+        let attempt = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&attempt).unwrap();
+        let copy = attempt.join(name);
+        std::fs::copy(fixture(), &copy).unwrap();
+        (attempt, copy)
+    };
+    let (attempt, copy) = staged("small.zim");
+    // The app went to the background during verification.
+    let cutover = ImportCutover::begin(service.as_ref());
+    let result = service
+        .admit_intake_batch(vec![copy.to_string_lossy().into_owned()], Some("native-incoming:suspended".into()), "main")
+        .await
+        .unwrap();
+    drop(cutover);
+    assert!(result["books"].as_array().unwrap().is_empty(), "{result}");
+    assert_eq!(result["errors"][0]["error"], crate::imports::IMPORT_CANCELLED);
+    // Nothing admitted, the request still pending (receipt unconsumed), and
+    // this attempt's full-size copy gone rather than orphaned.
+    assert!(service.store.read().unwrap().books.is_empty());
+    assert!(!service.store.acquisition_consumed("native-incoming:suspended").unwrap());
+    assert!(!copy.exists());
+    assert!(!attempt.exists());
+    // Offered again in the foreground, the native side copies afresh.
+    let (_, retry) = staged("small.zim");
+    let result = service
+        .admit_intake_batch(vec![retry.to_string_lossy().into_owned()], Some("native-incoming:suspended".into()), "main")
+        .await
+        .unwrap();
+    assert_eq!(result["books"].as_array().unwrap().len(), 1, "{result}");
+    assert!(service.store.acquisition_consumed("native-incoming:suspended").unwrap());
+    assert!(retry.is_file());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_staged_copy_is_removed_only_where_the_app_owns_it_exclusively() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let attempt = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&attempt).unwrap();
+    // One picked copy was admitted, the other's verification was cancelled.
+    let admitted = attempt.join("admitted.zim");
+    let cancelled = attempt.join("cancelled.zim");
+    fixture_with_new_uuid(&admitted);
+    std::fs::copy(fixture(), &cancelled).unwrap();
+    service.import_paths(vec![admitted.to_string_lossy().into_owned()], false).unwrap();
+
+    let entered = hold_import_until_cancelled(&service);
+    let importing = tokio::spawn({
+        let service = service.clone();
+        let cancelled = cancelled.clone();
+        async move {
+            service.dispatch("import_archives", json!({"paths":[cancelled.to_string_lossy()]})).await
+        }
+    });
+    tokio::task::spawn_blocking(move || entered.recv_timeout(std::time::Duration::from_secs(10)).unwrap())
+        .await
+        .unwrap();
+    service.clone().dispatch("save_settings", json!({"settings":{"privateMode":true}})).await.unwrap();
+    let result = importing.await.unwrap().unwrap();
+    assert_eq!(result["errors"][0]["error"], crate::imports::IMPORT_CANCELLED);
+    assert!(!cancelled.exists(), "the cancelled copy was orphaned");
+    // The admitted neighbour, and so the attempt folder, stay.
+    assert!(admitted.is_file());
+    assert!(attempt.is_dir());
+    *service.import_hook.lock().unwrap() = None;
+    service.clone().dispatch("save_settings", json!({"settings":{"privateMode":false}})).await.unwrap();
+
+    // Never a file an entry points at, never one outside the staging folders.
+    service.discard_cancelled_staged_copy(admitted.to_str().unwrap());
+    assert!(admitted.is_file());
+    let library = profile.0.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let outside = library.join("outside.zim");
+    std::fs::copy(fixture(), &outside).unwrap();
+    service.discard_cancelled_staged_copy(outside.to_str().unwrap());
+    assert!(outside.is_file());
+    let foreign = profile.0.join("archives/mobile-imports-v1/not-a-uuid");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::copy(fixture(), foreign.join("x.zim")).unwrap();
+    service.discard_cancelled_staged_copy(foreign.join("x.zim").to_str().unwrap());
+    assert!(foreign.join("x.zim").is_file());
+    service.shutdown().await.unwrap();
+}
+
+#[test]
+fn overlapping_cutovers_keep_imports_cancelled_until_the_last_one_ends() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let before = service.import_cancellation().unwrap();
+    let settings = ImportCutover::begin(service.as_ref());
+    let background = ImportCutover::begin(service.as_ref());
+    assert!(before.is_cancelled());
+    drop(settings);
+    // The background retirement still waits for its writer.
+    assert!(service.import_cancellation().unwrap().is_cancelled());
+    drop(background);
+    assert!(!service.import_cancellation().unwrap().is_cancelled());
+    // Quit's cancellation outlasts any cutover.
+    let late = ImportCutover::begin(service.as_ref());
+    service.stopping.store(true, Ordering::SeqCst);
+    service.cancel_imports();
+    drop(late);
+    assert!(service.import_cancellation().unwrap().is_cancelled());
+}
+
+#[tokio::test]
+async fn opening_an_archive_already_in_the_library_does_not_verify_it_again() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let copy = profile.0.join("registered.zim");
+    std::fs::copy(fixture(), &copy).unwrap();
+    let verified = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    *service.import_hook.lock().unwrap() = Some(Arc::new({
+        let verified = verified.clone();
+        move |_: &tokio_util::sync::CancellationToken| { verified.fetch_add(1, Ordering::SeqCst); }
+    }));
+    let first = service.import_paths(vec![copy.to_string_lossy().into_owned()], false).unwrap();
+    assert_eq!(verified.load(Ordering::SeqCst), 1);
+    let again = service.clone()
+        .dispatch("import_archives", json!({"paths":[copy.to_string_lossy()]}))
+        .await
+        .unwrap();
+    assert_eq!(verified.load(Ordering::SeqCst), 1, "a registered archive was verified again");
+    assert!(again["errors"].as_array().unwrap().is_empty(), "{again}");
+    assert_eq!(again["books"][0]["installationId"], first["books"][0]["installationId"]);
+
+    // A different archive now at that path is not that entry: it takes the
+    // full, verified import.
+    fixture_with_new_uuid(&copy);
+    service.import_paths(vec![copy.to_string_lossy().into_owned()], false).unwrap();
+    assert_eq!(verified.load(Ordering::SeqCst), 2);
+    service.shutdown().await.unwrap();
+}
+
+/// Hold a manual import inside verification until its token is cancelled
+/// (or ten seconds pass), the way a whole-archive checksum would.
+fn hold_import_until_cancelled(service: &Service) -> std::sync::mpsc::Receiver<()> {
+    let (entered, waiting) = std::sync::mpsc::channel();
+    *service.import_hook.lock().unwrap() = Some(Arc::new(move |cancel: &tokio_util::sync::CancellationToken| {
+        let _ = entered.send(());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !cancel.is_cancelled() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }));
+    waiting
+}
+
+#[tokio::test]
+async fn quit_cancels_a_running_manual_import_instead_of_waiting_for_it() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let entered = hold_import_until_cancelled(&service);
+    let importing = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service.dispatch("import_archives", json!({"paths":[fixture().to_string_lossy()]})).await
+        }
+    });
+    tokio::task::spawn_blocking(move || entered.recv_timeout(std::time::Duration::from_secs(10)).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), service.shutdown())
+        .await
+        .expect("Quit waited for the import")
+        .unwrap();
+    let result = importing.await.unwrap().unwrap();
+    assert!(result["books"].as_array().unwrap().is_empty(), "{result}");
+    assert!(result["errors"][0]["error"].as_str().unwrap().starts_with("Import cancelled"), "{result}");
+    assert!(service.store.read().unwrap().books.is_empty());
+    assert!(!service.startup_warnings.lock().unwrap().iter().any(|warning| warning == crate::imports::IMPORT_CANCELLED));
+}
+
+#[tokio::test]
+async fn a_privacy_switch_cancels_a_running_import_and_later_imports_still_work() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let entered = hold_import_until_cancelled(&service);
+    let importing = tokio::spawn({
+        let service = service.clone();
+        async move {
+            service.dispatch("import_archives", json!({"paths":[fixture().to_string_lossy()]})).await
+        }
+    });
+    tokio::task::spawn_blocking(move || entered.recv_timeout(std::time::Duration::from_secs(10)).unwrap())
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        service.clone().dispatch("save_settings", json!({"settings":{"privateMode":true}})),
+    ).await.expect("the privacy switch waited for the import").unwrap();
+    let result = importing.await.unwrap().unwrap();
+    assert!(result["errors"][0]["error"].as_str().unwrap().starts_with("Import cancelled"), "{result}");
+    assert!(service.store.read().unwrap().books.is_empty());
+    // The shell drops the reply from before the switch; the reloaded shell
+    // shows the notice instead.
+    let snapshot = service.clone().dispatch("snapshot", json!({})).await.unwrap();
+    assert!(snapshot["startupWarnings"].as_array().unwrap().iter()
+        .any(|warning| warning == crate::imports::IMPORT_CANCELLED), "{snapshot}");
+
+    *service.import_hook.lock().unwrap() = None;
+    service.clone().dispatch("save_settings", json!({"settings":{"privateMode":false}})).await.unwrap();
+    let notice_shown = |snapshot: &Value| snapshot["startupWarnings"].as_array().unwrap().iter()
+        .any(|warning| warning == crate::imports::IMPORT_CANCELLED);
+    // Another archive, added and then reopened through the registered-path
+    // shortcut, is not the cancelled one: the notice stays.
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let other = profile.0.join("other.zim");
+    fixture_with_new_uuid(&other);
+    for _ in 0..2 {
+        let added = service.import_paths(vec![other.to_string_lossy().into_owned()], false).unwrap();
+        assert_eq!(added["books"].as_array().unwrap().len(), 1, "{added}");
+        let snapshot = service.clone().dispatch("snapshot", json!({})).await.unwrap();
+        assert!(notice_shown(&snapshot), "an unrelated import withdrew the notice");
+    }
+    let imported = service.import_paths(vec![fixture().to_string_lossy().into_owned()], false).unwrap();
+    assert_eq!(imported["books"].as_array().unwrap().len(), 1, "{imported}");
+    // Added again, so the advice to add it again is withdrawn.
+    let snapshot = service.clone().dispatch("snapshot", json!({})).await.unwrap();
+    assert!(!snapshot["startupWarnings"].as_array().unwrap().iter()
+        .any(|warning| warning == crate::imports::IMPORT_CANCELLED), "{snapshot}");
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_intake_copy_replaces_an_unusable_entry_instead_of_being_deleted() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(profile.0.join("card")).unwrap();
+    let original = profile.0.join("card/small.zim");
+    std::fs::copy(fixture(), &original).unwrap();
+    let imported = service.import_paths(vec![original.to_string_lossy().into_owned()], false).unwrap();
+    let id = imported["books"][0]["id"].as_str().unwrap().to_owned();
+    let old_installation = imported["books"][0]["installationId"].as_str().unwrap().to_owned();
+    // The card is removed; the person shares the same archive into Kiwix.
+    std::fs::remove_file(&original).unwrap();
+    let copy = profile.0.join("incoming/small.zim");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    std::fs::copy(fixture(), &copy).unwrap();
+
+    let result = service
+        .admit_intake_batch(vec![copy.to_string_lossy().into_owned()], Some("native-incoming:relink".into()), "main")
+        .await
+        .unwrap();
+    assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
+    assert!(copy.is_file(), "the fresh copy was deleted as a duplicate");
+    let book = service.store.book(&id).unwrap().unwrap();
+    assert_eq!(Path::new(&book.path), copy.canonicalize().unwrap());
+    assert!(book.available);
+    assert_ne!(book.installation_id, old_installation);
+    assert_eq!(result["books"][0]["installationId"], json!(book.installation_id));
+    assert!(service.store.acquisition_consumed("native-incoming:relink").unwrap());
+    service.archive(&id).unwrap().main_entry().unwrap();
+
+    // A copy of an entry that still opens is a duplicate, as before.
+    let second = profile.0.join("incoming/again.zim");
+    std::fs::copy(fixture(), &second).unwrap();
+    let result = service
+        .admit_intake_batch(vec![second.to_string_lossy().into_owned()], None, "main")
+        .await
+        .unwrap();
+    assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
+    assert!(!second.exists());
+    assert_eq!(Path::new(&service.store.book(&id).unwrap().unwrap().path), copy.canonicalize().unwrap());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_intake_batch_is_verified_before_admission() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let copy = profile.0.join("incoming/damaged.zim");
+    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    let mut bytes = std::fs::read(fixture()).unwrap();
+    // The stored checksum no longer matches; the header stays readable.
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&copy, bytes).unwrap();
+    load_book(copy.to_str().unwrap(), true, false).unwrap();
+    let result = service
+        .admit_intake_batch(vec![copy.to_string_lossy().into_owned()], Some("native-incoming:damaged".into()), "main")
+        .await
+        .unwrap();
+    assert!(result["books"].as_array().unwrap().is_empty(), "{result}");
+    assert!(result["errors"][0]["error"].as_str().unwrap().contains(crate::archive::CORRUPT_ARCHIVE), "{result}");
+    assert!(service.store.read().unwrap().books.is_empty());
+    assert!(!service.store.acquisition_consumed("native-incoming:damaged").unwrap());
+    assert!(copy.is_file());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn library_maintenance_keeps_live_spelling_dictionaries_and_collects_orphans() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let imported = service.import_paths(vec![fixture().to_string_lossy().into_owned()], false).unwrap();
+    let id = imported["books"][0]["id"].as_str().unwrap().to_owned();
+    let installation = imported["books"][0]["installationId"].as_str().unwrap().to_owned();
+    service.store.update(|state| { state.settings.spelling_enabled = true; Ok(()) }).unwrap();
+    service.spelling.set_writable(true).unwrap();
+    let book = service.store.book(&id).unwrap().unwrap();
+    let archive = service.archive_for_book(book.clone()).unwrap();
+    let key = crate::spelling::Identity::from_archive(&archive, &book.metadata, &installation).unwrap().key();
+    let args = json!({"bookId":id,"installationId":installation,"sourceKey":key,"privacyGeneration":service.launch_generation()});
+    service.clone().dispatch("spelling_build", args.clone()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let status = service.clone().dispatch("spelling_status", args.clone()).await.unwrap();
+            assert_ne!(status["state"], "error", "{status}");
+            if status["state"] == "ready" { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let dictionary = profile.0.join(format!("spelling/{key}.words"));
+    assert!(dictionary.is_file());
+    let interrupted = profile.0.join(format!("spelling/.{key}.{}.tmp", Uuid::new_v4()));
+    std::fs::write(&interrupted, b"left by a killed build").unwrap();
+
+    // The key derived without opening the archive matches the build's key.
+    service.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert!(dictionary.is_file(), "a live dictionary was collected");
+    assert!(!interrupted.exists());
+    service.shutdown().await.unwrap();
+    drop(service);
+
+    // In a later run nothing is in memory: only the derived key keeps it.
+    let restarted = Service::new(profile.0.clone(), false, false).unwrap();
+    restarted.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert!(restarted.spelling_swept_at.lock().unwrap().is_some(), "the sweep did not run");
+    assert!(dictionary.is_file(), "a live dictionary was collected after a restart");
+
+    // After a relink (new installation), the old one is garbage.
+    restarted.store.update(|state| {
+        state.books[0].installation_id = crate::store::new_installation_id();
+        Ok(())
+    }).unwrap();
+    *restarted.spelling_swept_at.lock().unwrap() = None;
+    restarted.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert!(!dictionary.exists());
+    restarted.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_archive_pauses_spelling_cache_collection() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let copy = profile.0.join("away.zim");
+    std::fs::copy(fixture(), &copy).unwrap();
+    service.import_paths(vec![copy.to_string_lossy().into_owned()], false).unwrap();
+    service.store.update(|state| { state.settings.spelling_enabled = true; Ok(()) }).unwrap();
+    service.spelling.set_writable(true).unwrap();
+    let spelling = profile.0.join("spelling");
+    std::fs::create_dir_all(&spelling).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&spelling, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let unknown = spelling.join(format!("{}.words", "a".repeat(64)));
+    std::fs::write(&unknown, b"dictionary of an archive on an unplugged drive").unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    service.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert!(unknown.is_file());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn retired_internal_commands_are_no_longer_dispatched() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    for command in ["torrent_limits", "localswarm_hotspot_start", "localswarm_hotspot_stop"] {
+        let error = service.clone().dispatch(command, json!({"download":0,"upload":0})).await.unwrap_err();
+        assert!(error.contains("Unknown application command"), "{command}: {error}");
+    }
     service.shutdown().await.unwrap();
 }

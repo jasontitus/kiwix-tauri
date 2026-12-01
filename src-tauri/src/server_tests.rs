@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for `server`, kept beside it rather than inline.
+#![forbid(unsafe_code)]
 use super::parse_range;
 use super::{ArchiveWorkers, ReaderConnection, ReaderListener, ReaderStorage, Store};
+use futures_util::FutureExt;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
@@ -699,7 +701,7 @@ fn malformed_locations_are_rejected_instead_of_resolved() {
 /// A live reader origin over the real archive fixture, so the streaming
 /// path is exercised end to end instead of through a hand-built handler.
 struct ReaderFixture {
-    _server: super::ReaderServer,
+    server: Option<super::ReaderServer>,
     host: String,
     port: u16,
     directory: PathBuf,
@@ -743,7 +745,11 @@ impl ReaderFixture {
             .rsplit_once(':')
             .and_then(|(_, port)| port.parse().ok())
             .expect("reader origin names its port");
-        Self { _server: server, host, port, directory, archive }
+        Self { server: Some(server), host, port, directory, archive }
+    }
+
+    async fn shutdown(mut self) {
+        self.server.take().unwrap().shutdown().await.unwrap();
     }
 
     fn url(&self, path: &str) -> String {
@@ -908,6 +914,57 @@ async fn ranged_media_request_returns_exact_bytes_and_headers() {
 }
 
 #[tokio::test]
+async fn ranged_resource_is_served_from_one_reader_lock_acquisition() {
+    let fixture = ReaderFixture::start().await;
+    // Warm the metadata lookup outside the measured window.
+    let _ = fixture.archive.entry(MEDIA_PATH).unwrap();
+    let before = fixture.archive.lock_acquisitions();
+    let response = fetch(
+        fixture.port,
+        &fixture.host,
+        "GET",
+        &fixture.url(MEDIA_PATH),
+        &[("Range", "bytes=1000-1999")],
+    )
+    .await;
+    let acquisitions = fixture.archive.lock_acquisitions() - before;
+    assert_eq!(response.status, 206);
+    assert_eq!(response.body.len(), 1000);
+    assert_eq!(
+        acquisitions, 1,
+        "a ranged resource must resolve the entry and read its bytes under one retained read lock"
+    );
+}
+
+#[tokio::test]
+async fn malformed_archive_media_type_still_serves_ranged_bytes() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media.zim");
+    let mut archive = std::fs::read(source).unwrap();
+    let offset = archive.windows(b"video/mp4\0".len())
+        .position(|bytes| bytes == b"video/mp4\0").unwrap();
+    archive[offset + 6] = b'\n';
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("media.zim");
+    std::fs::write(&path, archive).unwrap();
+    let fixture = ReaderFixture::start_path(path).await;
+    let expected = fixture.archive.read(MEDIA_PATH, 1000, 1000).unwrap();
+    let response = std::panic::AssertUnwindSafe(async {
+        fetch(
+            fixture.port, &fixture.host, "GET", &fixture.url(MEDIA_PATH), &[("Range", "bytes=1000-1999")],
+        ).await
+    })
+    .catch_unwind()
+    .await;
+    fixture.shutdown().await;
+    directory.close().unwrap();
+    let response = response.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert_eq!(response.status, 206);
+    assert_eq!(response.header("content-type"), Some("application/octet-stream"));
+    assert_eq!(response.header("x-content-type-options"), Some("nosniff"));
+    assert_eq!(response.body, expected);
+}
+
+#[tokio::test]
 async fn media_seek_returns_the_requested_middle_slice() {
     let fixture = ReaderFixture::start().await;
     let size = fixture.archive.entry(MEDIA_PATH).unwrap().size;
@@ -1069,4 +1126,49 @@ async fn unsatisfiable_range_is_rejected_with_the_entry_size() {
     assert_eq!(response.status, 416);
     assert_eq!(response.header("content-range"), Some(format!("bytes */{size}").as_str()));
     assert!(response.body.is_empty());
+}
+
+#[tokio::test]
+async fn document_navigations_that_fail_still_load_the_reader_bridge() {
+    let directory = std::env::temp_dir().join(format!("kiwix-reader-failure-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let copy = directory.join("media.zim");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media.zim"),
+        &copy,
+    )
+    .unwrap();
+    let fixture = ReaderFixture::start_path(copy.clone()).await;
+    let main = format!("/{}", super::encode_path(&fixture.archive.main_or_random_entry().unwrap().0.path));
+    let iframe = [("sec-fetch-dest", "iframe")];
+    let instrumented = |response: &HttpResponse| {
+        response.header("content-type") == Some("text/html; charset=utf-8")
+            && String::from_utf8_lossy(&response.body).contains("bridge.js")
+    };
+
+    // A malformed escape and an archive form post are refused, as a page.
+    let malformed = fetch(fixture.port, &fixture.host, "GET", "/%zz", &iframe).await;
+    assert_eq!(malformed.status, 400);
+    assert!(instrumented(&malformed));
+    let posted = fetch(fixture.port, &fixture.host, "POST", &main, &iframe).await;
+    assert_eq!(posted.status, 405);
+    assert!(instrumented(&posted));
+    let plain_post = fetch(fixture.port, &fixture.host, "POST", &main, &[]).await;
+    assert_eq!(plain_post.status, 405);
+    assert!(!instrumented(&plain_post));
+
+    // The archive can no longer be read: its file changed in place.
+    let file = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
+    let modified = file.metadata().unwrap().modified().unwrap();
+    file.set_modified(modified - std::time::Duration::from_secs(3600)).unwrap();
+    let document = fetch(fixture.port, &fixture.host, "GET", &main, &iframe).await;
+    assert_eq!(document.status, 500);
+    assert!(instrumented(&document), "{}", String::from_utf8_lossy(&document.body));
+    assert!(String::from_utf8_lossy(&document.body).contains("The archive could not read this entry."));
+    // A subresource fetch keeps the honest plain status.
+    let resource = fetch(fixture.port, &fixture.host, "GET", &main, &[]).await;
+    assert_eq!(resource.status, 500);
+    assert_eq!(resource.header("content-type"), Some("text/plain; charset=utf-8"));
+    fixture.shutdown().await;
+    let _ = std::fs::remove_dir_all(&directory);
 }

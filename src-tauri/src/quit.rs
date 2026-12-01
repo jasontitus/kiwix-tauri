@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Native Quit waits for each trusted shell's latest session, never archive messages.
+#![forbid(unsafe_code)]
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
@@ -255,9 +256,157 @@ fn cancel(app: &AppHandle, manager: &QuitManager, request_id: &str, error: &str)
     }
 }
 
-/// Call before Service::shutdown; on Err leave the application running and reset
-/// the caller's exiting flag. Repeated ExitRequested events must stay prevented.
-/// The ten-second deadline fails closed for an unresponsive or unhydrated shell.
+/// Why a Quit attempt stopped before the process could exit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuitFailure {
+    /// A shell could not save or acknowledge its session. `prepare` cancelled
+    /// the attempt and every shell resumed.
+    Flush,
+    /// The sessions were flushed but `Service::shutdown` reported an error. The
+    /// attempt stays prepared and its shells stay frozen.
+    Retirement,
+}
+
+/// The button labels of the failed-Quit dialog, as shown to the person.
+pub(crate) struct FailedQuitLabels {
+    pub retry: String,
+    pub quit_without_saving: String,
+    pub cancel: String,
+}
+
+/// What the lib.rs exit handler does after the failed-Quit dialog closes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum FailedQuitAction {
+    /// Request Quit again. A pending relaunch stays armed.
+    Retry,
+    /// The person accepted the loss: retire the service once more and exit
+    /// whatever that reports.
+    QuitWithoutSaving,
+    /// Keep Kiwix running. After a failed flush the attempt is over, so a
+    /// pending relaunch is dropped; a prepared attempt keeps it for its retry.
+    Stay { clear_relaunch: bool },
+}
+
+/// Only the button labelled "Quit Without Saving" may give up unsaved state.
+/// Closing the dialog or an unexpected result leaves Kiwix running: the dialog
+/// plugin reports a closed dialog as the Cancel button, so that slot must
+/// never mean "quit".
+///
+/// A translation may give two buttons one label. The destructive answer is
+/// accepted only while its label differs from both others, and Retry only
+/// while it differs from Cancel; a label shared with Cancel means Cancel.
+pub(crate) fn failed_quit_action(
+    failure: QuitFailure,
+    result: &tauri_plugin_dialog::MessageDialogResult,
+    labels: &FailedQuitLabels,
+) -> FailedQuitAction {
+    use tauri_plugin_dialog::MessageDialogResult::Custom;
+    let discard_is_unambiguous =
+        labels.quit_without_saving != labels.retry && labels.quit_without_saving != labels.cancel;
+    let retry_is_unambiguous = labels.retry != labels.cancel;
+    match result {
+        Custom(label) if discard_is_unambiguous && *label == labels.quit_without_saving => {
+            FailedQuitAction::QuitWithoutSaving
+        }
+        Custom(label) if retry_is_unambiguous && *label == labels.retry => FailedQuitAction::Retry,
+        _ => FailedQuitAction::Stay {
+            clear_relaunch: failure == QuitFailure::Flush,
+        },
+    }
+}
+
+/// What the answer becomes once the dialog has closed.
+///
+/// Staying needs a window to stay in. With no application window left, a
+/// running Kiwix would be invisible, would still hold the profile, and could
+/// only be ended from a system monitor. A Quit asked for while the dialog was
+/// open (the menu, or closing the last window) was held back by the exit
+/// handler and is still wanted. In both cases Cancel becomes Retry: Quit is
+/// attempted again and, if it still cannot finish, asked about again. Retry
+/// never gives up state.
+pub(crate) fn settle_failed_quit(
+    action: FailedQuitAction,
+    shell_window_remains: bool,
+    quit_requested_while_asking: bool,
+) -> FailedQuitAction {
+    match action {
+        FailedQuitAction::Stay { .. } if !shell_window_remains || quit_requested_while_asking => {
+            FailedQuitAction::Retry
+        }
+        action => action,
+    }
+}
+
+/// No one reads a question and answers it sooner than this.
+const DIALOG_ANSWER_FLOOR: Duration = Duration::from_millis(50);
+
+/// Whether the failed-Quit dialog was really put in front of the person.
+///
+/// The dialog plugin has no error path: a dialog that the platform could not
+/// display comes back at once as "Cancel", exactly like a closed one. Retry
+/// and Quit Without Saving can only come from their buttons, so only a Cancel
+/// that arrived faster than a person can answer counts as "not shown".
+pub(crate) fn failed_quit_dialog_was_shown(answer: &FailedQuitAction, elapsed: Duration) -> bool {
+    !matches!(answer, FailedQuitAction::Stay { .. }) || elapsed >= DIALOG_ANSWER_FLOOR
+}
+
+/// How long to wait before Quit is attempted again when `unshown` dialogs in a
+/// row could not be shown: no wait after a dialog that was shown, then 1 s,
+/// 2 s, 4 s and so on, at most 60 s. With no window and no dialog, Cancel
+/// becomes Retry (`settle_failed_quit`), and without this wait that would spin.
+pub(crate) fn unshown_dialog_retry_delay(unshown: u32) -> Duration {
+    match unshown {
+        0 => Duration::ZERO,
+        failures => Duration::from_secs(1_u64.checked_shl(failures - 1).unwrap_or(u64::MAX).min(60)),
+    }
+}
+
+/// How long to wait before the Quit attempt that follows the failed-Quit
+/// dialog.
+///
+/// Nobody pressed Retry when the answer is `Stay` and Quit is retried only
+/// because no window is left to stay in. Such automatic retries are at least
+/// one second apart, however the dialog was classified: a dialog that could
+/// not be shown but took longer than the 50 ms floor to say so (a busy main
+/// thread) would otherwise retry many times a second.
+pub(crate) fn failed_quit_retry_delay(answer: &FailedQuitAction, shell_window_remains: bool, unshown: u32) -> Duration {
+    let backoff = unshown_dialog_retry_delay(unshown);
+    if matches!(answer, FailedQuitAction::Stay { .. }) && !shell_window_remains {
+        backoff.max(Duration::from_secs(1))
+    } else {
+        backoff
+    }
+}
+
+/// The failed-Quit dialog text: what could not be done, the cause, how to fix
+/// it, and exactly what quitting without saving gives up.
+pub(crate) fn failed_quit_message(
+    strings: &crate::localization::Localizer,
+    failure: QuitFailure,
+    error: &str,
+) -> String {
+    let summary = match failure {
+        QuitFailure::Flush => strings.text(
+            "Kiwix could not save your open tabs and reading positions, so it did not quit.",
+            &[],
+        ),
+        QuitFailure::Retirement => strings.text(
+            "Kiwix could not finish saving its work, so it did not quit.",
+            &[],
+        ),
+    };
+    let choices = strings.text(
+        "Retry after fixing the problem, for example by freeing disk space or reconnecting the drive that holds your Kiwix data. If you quit without saving, changes to open tabs and reading positions since the last successful save are lost, and unfinished transfers may have to repeat their most recent progress.",
+        &[],
+    );
+    format!("{summary}\n\n{error}\n\n{choices}")
+}
+
+/// Call before Service::shutdown. On Err the attempt is cancelled and every
+/// shell resumes; the caller keeps its exiting flag set until the person has
+/// answered the failed-Quit dialog. Repeated ExitRequested events must stay
+/// prevented. The ten-second deadline fails closed for an unresponsive or
+/// unhydrated shell.
 pub async fn prepare(app: &AppHandle) -> Result<(), String> {
     let manager = app
         .try_state::<QuitManager>()
@@ -302,7 +451,13 @@ pub async fn prepare(app: &AppHandle) -> Result<(), String> {
         }
         // Geometry is persisted only after all session acknowledgements succeeded.
         let service = app.try_state::<Arc<crate::service::Service>>().ok_or("Library service unavailable during Quit")?;
-        crate::windows::capture(app, &service.store)?;
+        // Window positions are a convenience, like the session snapshot below.
+        // A profile that can no longer be written must not make Quit impossible
+        // for them: with no shell left to flush, this was the write that kept
+        // the process alive with no window.
+        if let Err(error) = crate::windows::capture(app, &service.store) {
+            eprintln!("Saving window positions: {error}");
+        }
         // Snapshot only the windows that were actually open. Private and
         // read-only profiles skip this inside the store; a failure to write the
         // convenience snapshot must not cancel a user's Quit.
@@ -341,5 +496,166 @@ mod tests {
         // Ordinary shell-flush cancellation clears the attempt and must flush again.
         slot = None;
         assert!(needs_flush(&mut slot, "after cancellation").unwrap());
+    }
+
+    fn labels() -> FailedQuitLabels {
+        FailedQuitLabels {
+            retry: "Retry".into(),
+            quit_without_saving: "Quit Without Saving".into(),
+            cancel: "Cancel".into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_quit_can_be_retried_left_open_or_overridden_only_by_the_explicit_button() {
+        use tauri_plugin_dialog::MessageDialogResult::{Cancel, Custom, No, Ok, Yes};
+        for failure in [QuitFailure::Flush, QuitFailure::Retirement] {
+            // The person can always leave: a profile that cannot be written no
+            // longer makes Quit impossible.
+            assert_eq!(
+                failed_quit_action(failure, &Custom("Quit Without Saving".into()), &labels()),
+                FailedQuitAction::QuitWithoutSaving
+            );
+            assert_eq!(
+                failed_quit_action(failure, &Custom("Retry".into()), &labels()),
+                FailedQuitAction::Retry
+            );
+            // Closing the dialog arrives as the Cancel button or as a bare
+            // Cancel. Neither that nor any other result may discard state.
+            let stay = FailedQuitAction::Stay { clear_relaunch: failure == QuitFailure::Flush };
+            for dismissed in [Custom("Cancel".into()), Cancel, Ok, Yes, No, Custom(String::new()), Custom("quit without saving".into())] {
+                assert_eq!(failed_quit_action(failure, &dismissed, &labels()), stay, "{dismissed:?}");
+            }
+        }
+        let stay = FailedQuitAction::Stay { clear_relaunch: false };
+        let answer = |label: &str, labels: &FailedQuitLabels| {
+            failed_quit_action(QuitFailure::Retirement, &Custom(label.into()), labels)
+        };
+        // A translation gave the destructive button the Cancel label: a closed
+        // dialog looks the same, so nothing is discarded. Retry still works.
+        let ambiguous = FailedQuitLabels { cancel: "Quit Without Saving".into(), ..labels() };
+        assert_eq!(answer("Quit Without Saving", &ambiguous), stay);
+        assert_eq!(answer("Retry", &ambiguous), FailedQuitAction::Retry);
+        // The destructive button shares the Retry label: it only ever retries.
+        let ambiguous = FailedQuitLabels { retry: "Quit Without Saving".into(), ..labels() };
+        assert_eq!(answer("Quit Without Saving", &ambiguous), FailedQuitAction::Retry);
+        assert_eq!(answer("Cancel", &ambiguous), stay);
+        // Retry and Cancel share a label: that label means Cancel, and the
+        // destructive button, still unmistakable, keeps the way out open.
+        let ambiguous = FailedQuitLabels { retry: "Cancel".into(), ..labels() };
+        assert_eq!(answer("Cancel", &ambiguous), stay);
+        assert_eq!(answer("Quit Without Saving", &ambiguous), FailedQuitAction::QuitWithoutSaving);
+        // All three alike: nothing but staying.
+        let ambiguous = FailedQuitLabels { retry: "OK".into(), quit_without_saving: "OK".into(), cancel: "OK".into() };
+        assert_eq!(answer("OK", &ambiguous), stay);
+    }
+
+    #[test]
+    fn cancel_cannot_leave_kiwix_running_without_a_window_or_drop_a_second_quit() {
+        for clear_relaunch in [true, false] {
+            let stay = FailedQuitAction::Stay { clear_relaunch };
+            // A window is open and nobody asked again: Cancel means stay.
+            assert_eq!(
+                settle_failed_quit(FailedQuitAction::Stay { clear_relaunch }, true, false),
+                stay
+            );
+            // The last window was closed while the dialog was open (or there
+            // never was one): staying would leave an invisible process that
+            // holds the profile, so Quit is attempted and asked about again.
+            assert_eq!(
+                settle_failed_quit(FailedQuitAction::Stay { clear_relaunch }, false, false),
+                FailedQuitAction::Retry
+            );
+            // Quit was chosen again while the dialog was open: it is not lost.
+            assert_eq!(
+                settle_failed_quit(FailedQuitAction::Stay { clear_relaunch }, true, true),
+                FailedQuitAction::Retry
+            );
+            assert_eq!(
+                settle_failed_quit(FailedQuitAction::Stay { clear_relaunch }, false, true),
+                FailedQuitAction::Retry
+            );
+        }
+        // An explicit answer is never changed, and nothing here can turn into
+        // the destructive one.
+        for (window, again) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(
+                settle_failed_quit(FailedQuitAction::Retry, window, again),
+                FailedQuitAction::Retry
+            );
+            assert_eq!(
+                settle_failed_quit(FailedQuitAction::QuitWithoutSaving, window, again),
+                FailedQuitAction::QuitWithoutSaving
+            );
+            assert_ne!(
+                settle_failed_quit(FailedQuitAction::Stay { clear_relaunch: true }, window, again),
+                FailedQuitAction::QuitWithoutSaving
+            );
+        }
+    }
+
+    #[test]
+    fn a_dialog_that_cannot_be_shown_is_retried_with_backoff_and_never_quits() {
+        let stay = FailedQuitAction::Stay { clear_relaunch: false };
+        // A Cancel faster than a person can answer: the dialog was not shown.
+        for elapsed in [Duration::ZERO, Duration::from_millis(3), Duration::from_millis(49)] {
+            assert!(!failed_quit_dialog_was_shown(&stay, elapsed), "{elapsed:?}");
+            assert!(!failed_quit_dialog_was_shown(&FailedQuitAction::Stay { clear_relaunch: true }, elapsed));
+        }
+        for elapsed in [Duration::from_millis(50), Duration::from_secs(2), Duration::from_secs(3600)] {
+            assert!(failed_quit_dialog_was_shown(&stay, elapsed), "{elapsed:?}");
+        }
+        // A button was pressed, however quickly: that is an answer.
+        for answer in [FailedQuitAction::Retry, FailedQuitAction::QuitWithoutSaving] {
+            assert!(failed_quit_dialog_was_shown(&answer, Duration::ZERO));
+        }
+        // No wait after a real answer; then 1, 2, 4 … seconds, at most 60.
+        let delays: Vec<u64> = (0..=9).map(|unshown| unshown_dialog_retry_delay(unshown).as_secs()).collect();
+        assert_eq!(delays, [0, 1, 2, 4, 8, 16, 32, 60, 60, 60]);
+        for unshown in [64, 65, 1_000, u32::MAX] {
+            assert_eq!(unshown_dialog_retry_delay(unshown), Duration::from_secs(60));
+        }
+        // An unshown dialog with no window left is retried, never turned into
+        // quitting without saving.
+        assert_eq!(settle_failed_quit(stay, false, false), FailedQuitAction::Retry);
+    }
+
+    #[test]
+    fn automatic_retries_without_a_window_are_at_least_a_second_apart() {
+        let cancel = FailedQuitAction::Stay { clear_relaunch: false };
+        // No window left, so Cancel retries by itself: never sooner than 1 s,
+        // also when the dialog was (rightly or wrongly) counted as shown.
+        let delays: Vec<u64> = (0..=8)
+            .map(|unshown| failed_quit_retry_delay(&cancel, false, unshown).as_secs())
+            .collect();
+        assert_eq!(delays, [1, 1, 2, 4, 8, 16, 32, 60, 60]);
+        // A person pressed Retry: at once, window or not.
+        for window in [true, false] {
+            assert_eq!(failed_quit_retry_delay(&FailedQuitAction::Retry, window, 0), Duration::ZERO);
+        }
+        // A window remains and Quit was chosen again while the dialog was
+        // open: that is a person's request too.
+        assert_eq!(failed_quit_retry_delay(&cancel, true, 0), Duration::ZERO);
+        // The backoff for unshown dialogs still applies with a window.
+        assert_eq!(failed_quit_retry_delay(&cancel, true, 3), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn the_failed_quit_dialog_states_the_cause_and_what_quitting_without_saving_loses() {
+        let strings = crate::localization::Localizer::new("en", "en");
+        let cause = "Session flush failed for main: No space left on device (os error 28)";
+        let flush = failed_quit_message(&strings, QuitFailure::Flush, cause);
+        let retirement = failed_quit_message(&strings, QuitFailure::Retirement, cause);
+        assert!(flush.starts_with("Kiwix could not save your open tabs and reading positions"), "{flush}");
+        assert!(retirement.starts_with("Kiwix could not finish saving its work"), "{retirement}");
+        for message in [flush, retirement] {
+            assert!(message.contains(cause), "{message}");
+            assert!(message.contains("Retry after fixing the problem"), "{message}");
+            assert!(
+                message.contains("changes to open tabs and reading positions since the last successful save are lost"),
+                "{message}"
+            );
+            assert!(message.contains("unfinished transfers may have to repeat"), "{message}");
+        }
     }
 }

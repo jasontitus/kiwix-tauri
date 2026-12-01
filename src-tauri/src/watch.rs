@@ -10,6 +10,7 @@
 //! The periodic `library_maintenance` scan remains the fallback: it keeps
 //! running when no OS watcher can be installed, when a backend silently misses
 //! an event, and when the watcher thread has already stopped.
+#![forbid(unsafe_code)]
 use crate::store::Store;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::{
@@ -620,7 +621,14 @@ impl FolderWatch {
             }
         }
         if let Some(thread) = self.thread.take() {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
+            // A watcher blocked on a stalled network volume must not hang Quit
+            // indefinitely; bound the join and let an unresponsive OS thread
+            // detach as in Drop.
+            let _ = tokio::time::timeout(
+                DRAIN_LIMIT,
+                tokio::task::spawn_blocking(move || thread.join()),
+            )
+            .await;
         }
     }
 }

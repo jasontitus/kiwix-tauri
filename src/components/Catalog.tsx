@@ -11,6 +11,7 @@ import {
   Search,
 } from "lucide-react";
 import { api, capturePrivacyContext, getConfirmedSettings, isPrivacyContextCurrent } from "../api";
+import { reportError, diagnostics } from "../diagnostics";
 import {
   t,
   formatBytes,
@@ -22,6 +23,7 @@ import {
 import type { Book, CatalogCacheStatus, CatalogEntry, CatalogPage, DownloadAdmission, DownloadJob, DownloadTarget, Settings } from "../types";
 import { deviceCatalogLanguages } from "../catalog-languages";
 import {
+  ArchiveTags,
   BookCover,
   Empty,
   ErrorNotice,
@@ -53,10 +55,16 @@ type CatalogFacets = {
   categories: FacetChoice[];
   cache?: CatalogCacheStatus;
 };
-function catalogURL(source: string) {
-  const url = new URL(source || "https://library.kiwix.org/catalog/v2/entries");
-  url.searchParams.set("count", "48");
-  return url.href;
+function catalogURL(source: string): URL | null {
+  try {
+    const url = new URL(source || "https://library.kiwix.org/catalog/v2/entries");
+    if (!["http:", "https:"].includes(url.protocol) || !url.hostname || url.username || url.password)
+      return null;
+    url.searchParams.set("count", "48");
+    return url;
+  } catch {
+    return null;
+  }
 }
 
 // Only producer metadata declares this requirement. Names, URLs, and the
@@ -67,23 +75,119 @@ function requiresLegacyServiceWorker(entry: CatalogEntry): boolean {
 function archiveName(value: string): string {
   return value.trim().replace(/\.zim$/i, "").toLowerCase();
 }
-/// The catalog entry a library book already satisfies, if any. An exact
-/// name+date match is the installed edition; another date of the same name is
-/// an older or newer edition, never a duplicate of this one.
+/// Flavour as Kiwix states it: the `_flavour:` tag, else the token Kiwix
+/// archive and file names carry. Unknown when neither says, as many archives'
+/// own metadata does not.
+const FLAVOUR_IN_NAME = /(?:^|_)(maxi|mini|nopic)(?=[_.]|$)/i;
+function archiveFlavour(tags: string[], names: string[]): string | null {
+  const tagged = tags.find((tag) => tag.startsWith("_flavour:"))?.slice(9).trim().toLowerCase();
+  if (tagged) return tagged;
+  for (const name of names) {
+    const found = FLAVOUR_IN_NAME.exec(name)?.[1];
+    if (found) return found.toLowerCase();
+  }
+  return null;
+}
+/// Content variants both sides must agree on when both state them, as in the
+/// Rust series match: a picture-less archive is not the full one.
+const VARIANT_KEYS = ["_pictures", "_videos", "_details"];
+function archiveVariants(tags: string[]): Map<string, string> {
+  const variants = new Map<string, string>();
+  for (const tag of tags) {
+    const [key, value] = tag.split(":", 2);
+    if (VARIANT_KEYS.includes(key) && value) variants.set(key, value.trim().toLowerCase());
+  }
+  return variants;
+}
+function variantsCompatible(left: Map<string, string>, right: Map<string, string>): boolean {
+  for (const [key, value] of left) {
+    const other = right.get(key);
+    if (other !== undefined && other !== value) return false;
+  }
+  return true;
+}
+/// The Rust `catalog_index::series_key` variants, as one comparable value, or
+/// null when a variant is empty or stated twice with different values
+/// (unmatchable there). `series_compatible` compares them with `==`, so a
+/// variant stated on one side only is a different series.
+const SERIES_VARIANT_KEYS = ["_pictures", "_videos", "_details", "_ftindex"];
+function seriesVariants(tags: string[]): string | null {
+  const variants = new Map<string, string>();
+  for (const tag of tags) {
+    const split = tag.indexOf(":");
+    if (split < 0) continue;
+    const key = tag.slice(0, split);
+    const value = tag.slice(split + 1);
+    if (!SERIES_VARIANT_KEYS.includes(key)) continue;
+    if (!value || (variants.has(key) && variants.get(key) !== value)) return null;
+    variants.set(key, value);
+  }
+  return [...variants].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, value]) => `${key}:${value}`).join(";");
+}
+function lastSegment(value: string): string {
+  return value.split(/[?#]/)[0].replace(/\\/g, "/").split("/").pop() || "";
+}
+/// The calendar day of an edition date. A ZIM `Date` is `YYYY-MM-DD`; an OPDS
+/// `issued` is an RFC 3339 timestamp, taken in UTC as the Rust catalog index does.
+/// A timestamp without `Z` or an offset is not RFC 3339 (Rust rejects it), and
+/// reading it in local time would make the match depend on the time zone.
+function editionDay(value: string): string | null {
+  const trimmed = value.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  if (!/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(trimmed)) return null;
+  const time = Date.parse(trimmed);
+  return Number.isFinite(time) ? new Date(time).toISOString().slice(0, 10) : null;
+}
+interface InstalledArchive {
+  book: Book;
+  flavour: string | null;
+  variants: Map<string, string>;
+  series: string | null;
+  language: string;
+  day: string | null;
+}
+function installedArchive(book: Book): InstalledArchive {
+  return {
+    book,
+    flavour: archiveFlavour(book.tags, [book.name, lastSegment(book.sourceReference?.displayName ?? book.path)]),
+    variants: archiveVariants(book.tags),
+    series: seriesVariants(book.tags),
+    language: book.language.trim().toLowerCase(),
+    day: editionDay(book.date),
+  };
+}
+/// The catalog entry a library book already satisfies, if any. The same name,
+/// flavour and edition day is the installed edition; another day is an older
+/// or newer edition, never a duplicate of this one. A different stated flavour
+/// or content variant is a different archive. A flavour only one side states
+/// may still be another archive, so it is only ever a related edition: Download
+/// stays offered. Exact, which removes Download, also needs what the Rust
+/// series match needs: the same language and exactly the same variants.
 /// `installed` is built once per library, so resolving a card is a map lookup
 /// instead of a full library scan with a regex per book.
 function installedEdition(
   entry: CatalogEntry,
-  installed: Map<string, Book[]>,
+  installed: Map<string, InstalledArchive[]>,
 ): { book: Book; exact: boolean } | null {
   const name = archiveName(entry.name);
   if (!name) return null;
-  const matching = installed.get(name);
+  const flavour = archiveFlavour(entry.tags, [entry.name, lastSegment(entry.url)]);
+  const variants = archiveVariants(entry.tags);
+  const matching = installed.get(name)?.filter((archive) =>
+    (!flavour || !archive.flavour || archive.flavour === flavour) &&
+    variantsCompatible(variants, archive.variants));
   if (!matching || !matching.length) return null;
-  const exact = matching.find((book) => book.date === entry.date);
-  if (exact) return { book: exact, exact: true };
+  const day = editionDay(entry.date);
+  const series = seriesVariants(entry.tags);
+  const language = entry.language.trim().toLowerCase();
+  const exact = day && series !== null
+    ? matching.find((archive) => archive.flavour === flavour && archive.series === series &&
+      archive.language === language && archive.day === day)
+    : undefined;
+  if (exact) return { book: exact.book, exact: true };
   return {
-    book: [...matching].sort((a, b) => b.date.localeCompare(a.date))[0],
+    book: [...matching].sort((a, b) => b.book.date.localeCompare(a.book.date))[0].book,
     exact: false,
   };
 }
@@ -184,15 +288,20 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
   const [direction, setDirection] = useState<"asc" | "desc">("asc");
   const [view, setView] = useState<"grid" | "list">("grid");
   const [source, setSource] = useState(settings.catalogUrl);
-  const [url, setUrl] = useState(() => catalogURL(settings.catalogUrl));
+  const sourceRef = useRef(source);
+  const sourceRevision = useRef(0);
+  const baseURL = useMemo(() => catalogURL(source)?.href ?? null, [source]);
+  const [url, setUrl] = useState(() => catalogURL(settings.catalogUrl)?.href ?? null);
   const [trail, setTrail] = useState<string[]>([]);
   const [page, setPage] = useState<CatalogPage | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
   const [retry, setRetry] = useState(0);
   const [detail, setDetail] = useState<CatalogEntry | null>(null);
+  const detailRef = useRef(detail);
+  detailRef.current = detail;
   const [starting, setStarting] = useState<string | null>(null);
-  const [startError, setStartError] = useState("");
+  const [actionError, setActionError] = useState<{ entryId: string; message: string } | null>(null);
   const alive = useRef(true);
   const startPending = useRef(false);
   useEffect(() => {
@@ -206,6 +315,10 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
     setBusy(true);
     setError("");
     setPage(null);
+    if (!url) {
+      setBusy(false);
+      return;
+    }
     if (!privacy || privacy.generation !== privacyGeneration) {
       setError(t("Browsing session expired after a privacy transition"));
       setBusy(false);
@@ -232,31 +345,40 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
   }, [url, locale, retry, privacyGeneration]);
   useEffect(() => {
     setDetail(null);
-    setStartError("");
+    setActionError(null);
   }, [privacyGeneration]);
+  const changeSource = useCallback((next: string) => {
+    if (sourceRef.current === next) return;
+    sourceRef.current = next;
+    sourceRevision.current++;
+    setRetry((n) => n + 1);
+    setSource(next);
+    setUrl(catalogURL(next)?.href ?? null);
+    setPage(null);
+    setTrail([]);
+    setDetail(null);
+    setActionError(null);
+  }, []);
   useEffect(() => {
-    setSource(settings.catalogUrl);
-  }, [settings.catalogUrl]);
+    changeSource(settings.catalogUrl);
+  }, [settings.catalogUrl, changeSource]);
   const filterURL = useMemo(() => {
-    try {
-      const next = new URL(catalogURL(source));
-      if (query.trim()) next.searchParams.set("q", query.trim());
-      if (filters.languages.length)
-        next.searchParams.set("lang", filters.languages.join(","));
-      if (filters.categories.length)
-        next.searchParams.set("category", filters.categories.join(","));
-      const tags = filters.content.filter(
-        (tag) =>
-          filters.content.filter(
-            (other) => other.split(":")[0] === tag.split(":")[0],
-          ).length === 1,
-      );
-      if (tags.length) next.searchParams.set("tag", tags.join(";"));
-      return next.href;
-    } catch {
-      return null;
-    }
-  }, [source, query, filters]);
+    if (!baseURL) return null;
+    const next = new URL(baseURL);
+    if (query.trim()) next.searchParams.set("q", query.trim());
+    if (filters.languages.length)
+      next.searchParams.set("lang", filters.languages.join(","));
+    if (filters.categories.length)
+      next.searchParams.set("category", filters.categories.join(","));
+    const tags = filters.content.filter(
+      (tag) =>
+        filters.content.filter(
+          (other) => other.split(":")[0] === tag.split(":")[0],
+        ).length === 1,
+    );
+    if (tags.length) next.searchParams.set("tag", tags.join(";"));
+    return next.href;
+  }, [baseURL, query, filters]);
   useEffect(() => {
     const timer = window.setTimeout(() => {
       if (filterURL) {
@@ -271,6 +393,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
     const privacy = capturePrivacyContext();
     setFacetError("");
     setFacets({ languages: [], categories: [] });
+    if (!baseURL) return;
     if (!privacy || privacy.generation !== privacyGeneration) {
       setFacetError(t("Browsing session expired after a privacy transition"));
       return;
@@ -294,13 +417,10 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
     return () => {
       alive = false;
     };
-  }, [source, locale, facetRetry, privacyGeneration]);
+  }, [baseURL, source, locale, facetRetry, privacyGeneration]);
   function filter(event: React.FormEvent) {
     event.preventDefault();
-    if (!filterURL) {
-      onError(t("The catalog source URL is invalid."));
-      return;
-    }
+    if (!filterURL) return;
     setTrail([]);
     if (filterURL === url) setRetry((previous) => previous + 1);
     else setUrl(filterURL);
@@ -312,14 +432,31 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
           (direction === "asc" ? 1 : -1) * compareArchives(a, b, sort) ||
           a.id.localeCompare(b.id),
       ),
-    [page, sort, direction],
+    [page, sort, direction, locale],
   );
+  function openDetail(entry: CatalogEntry) {
+    setActionError((current) => current?.entryId === entry.id ? current : null);
+    setDetail(entry);
+  }
+  function reportActionError(entry: CatalogEntry, error: unknown) {
+    // The open detail dialog shows its entry's failure beside the action. A
+    // card can be scrolled anywhere in the page, so its failure goes to the
+    // shell's always-visible surface instead of the top of the scrolled page.
+    if (detailRef.current?.id !== entry.id) {
+      onError(error);
+      return;
+    }
+    if (reportError(diagnostics, error, "blocking", true)) {
+      setActionError({ entryId: entry.id, message: errorText(error) });
+    }
+  }
   async function preview(entry: CatalogEntry) {
+    const privacy = capturePrivacyContext();
+    if (!baseURL || !privacy || settings.externalLinks === "deny") return;
+    const revision = sourceRevision.current;
+    const current = () => alive.current && revision === sourceRevision.current && isPrivacyContextCurrent(privacy);
+    setActionError(null);
     try {
-      if (settings.externalLinks === "deny") {
-        onError(t("External links are disabled in Settings."));
-        return;
-      }
       const acquisition = new URL(entry.url);
       const filename = decodeURIComponent(
         acquisition.pathname.split("/").pop() || "",
@@ -331,7 +468,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
             "This catalog entry does not provide an archive name for online preview.",
           ),
         );
-      const viewer = new URL("/viewer", source);
+      const viewer = new URL("/viewer", baseURL);
       if (viewer.hostname === "opds.library.kiwix.org")
         viewer.hostname = "library.kiwix.org";
       viewer.hash = encodeURIComponent(name);
@@ -349,9 +486,10 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
         ))
       )
         return;
+      if (!current() || getConfirmedSettings()?.externalLinks === "deny") return;
       await api("open_external", { url: viewer.href, confirmed: true });
     } catch (error) {
-      onError(error);
+      if (current()) reportActionError(entry, error);
     }
   }
   async function download(
@@ -361,6 +499,8 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
     const privacy = capturePrivacyContext();
     if (startPending.current || settings.privateMode || settings.readOnly ||
       !privacy || privacy.privateMode || privacy.readOnly) return;
+    const revision = sourceRevision.current;
+    const current = () => alive.current && revision === sourceRevision.current && isPrivacyContextCurrent(privacy);
     if (
       requiresLegacyServiceWorker(entry) &&
       !(await confirmAction(
@@ -370,11 +510,10 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
       ))
     )
       return;
-    if (!alive.current || !isPrivacyContextCurrent(privacy)) return;
+    if (startPending.current || !current()) return;
     startPending.current = true;
-    setStartError("");
+    setActionError(null);
     setStarting(entry.id);
-    const current = () => alive.current && isPrivacyContextCurrent(privacy);
     try {
       let url = entry.url;
       if (transport === "torrent") {
@@ -390,10 +529,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
       onDownload({ kind: "download", id: job.id }, { privacy, focus: present });
       if (present) setDetail(null);
     } catch (e) {
-      if (current()) {
-        setStartError(errorText(e));
-        onError(e);
-      }
+      if (current()) reportActionError(entry, e);
     } finally {
       startPending.current = false;
       if (alive.current) setStarting(null);
@@ -403,14 +539,14 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
   // Normalizing every installed archive name once per library keeps the regex
   // and lowercase work out of the per-card render path.
   const installedArchives = useMemo(() => {
-    const index = new globalThis.Map<string, Book[]>();
+    const index = new globalThis.Map<string, InstalledArchive[]>();
     for (const book of books) {
       if (!book.available) continue;
       const name = archiveName(book.name);
       if (!name) continue;
       const matching = index.get(name);
-      if (matching) matching.push(book);
-      else index.set(name, [book]);
+      if (matching) matching.push(installedArchive(book));
+      else index.set(name, [installedArchive(book)]);
     }
     return index;
   }, [books]);
@@ -422,10 +558,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
         {t("Catalog source")}
         <select
           value={source}
-          onChange={(e) => {
-            setSource(e.target.value);
-            setTrail([]);
-          }}
+          onChange={(e) => changeSource(e.target.value)}
         >
           {sources.map((url, index) => (
             <option key={url} value={url}>
@@ -436,9 +569,10 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
       </label>
     ) : null;
   const installedDetail = detail ? installedEdition(detail, installedArchives) : null;
+  const actionNotice = actionError &&
+    <ErrorNotice message={actionError.message} onDismiss={() => setActionError(null)} />;
   return (
     <section className="page catalog-page">
-      {startError && <p className="inline-error" role="alert">{startError}</p>}
       <PageHeader title={t("Discover")} />
       <form className="catalog-filters" onSubmit={filter}>
         <div className="toolbar compact-toolbar">
@@ -452,7 +586,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
               aria-label={t("Search books")}
             />
           </label>
-          <button className="primary" disabled={busy}>
+          <button className="primary" disabled={!baseURL || busy}>
             <Search size={16} aria-hidden="true" />
             {t("Search")}
           </button>
@@ -531,14 +665,14 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
             </button>
           )}
           <p className="muted catalog-result-count" aria-live="polite">
-            {!busy && !error && page && (
+            {baseURL && !busy && !error && page && (
               page.total === null
                 ? t("{count} archives on this page", { count: page.entries.length })
                 : t("{count} archives found", { count: page.total })
             )}
           </p>
         </div>
-        {facetError && (
+        {baseURL && facetError && (
           <p className="inline-error" role="status">
             {t("Could not load catalog filter choices.")} {facetError}
             <button
@@ -556,7 +690,9 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
           onRetry={() => setFacetRetry((previous) => previous + 1)}
         />
       </form>
-      {error ? (
+      {!baseURL ? (
+        <ErrorNotice message={t("The catalog source URL is invalid. Choose another source or correct the archive catalog URL in Settings.")} />
+      ) : error ? (
         <ErrorNotice
           message={t("Could not load the catalog.") + "\n" + error}
           onRetry={() => setRetry((n) => n + 1)}
@@ -591,7 +727,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
                   <article className="catalog-card" key={entry.id}>
                     <button
                       className="catalog-cover"
-                      onClick={() => setDetail(entry)}
+                      onClick={() => openDetail(entry)}
                       aria-label={t("Details for {title}", {
                         title: entry.title,
                       })}
@@ -601,7 +737,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
                     <div className="catalog-card-content">
                       <button
                         className="text-button book-title"
-                        onClick={() => setDetail(entry)}
+                        onClick={() => openDetail(entry)}
                       >
                         {entry.title}
                       </button>
@@ -682,11 +818,19 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
                 {t("Page {number}", { number: formatNumber(trail.length + 1) })}
               </span>
               <button
-                disabled={!page.next}
+                disabled={!page.next || !url}
                 onClick={() => {
-                  if (page.next) {
+                  if (!page.next || !url) return;
+                  try {
+                    const base = new URL(url);
+                    const next = new URL(page.next, base);
+                    if (!["http:", "https:"].includes(next.protocol) || !next.hostname ||
+                        next.username || next.password || next.hash || next.origin !== base.origin)
+                      throw new Error(t("The catalog page link is invalid."));
                     setTrail((previous) => [...previous, url]);
-                    setUrl(new URL(page.next, url).href);
+                    setUrl(next.href);
+                  } catch (error) {
+                    setError(errorText(error));
                   }
                 }}
               >
@@ -729,14 +873,8 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
               {t("BitTorrent shares pieces with peers while downloading. Continued seeding after completion requires your permission.")}
             </p>
           )}
-          {startError && <p className="inline-error" role="alert">{startError}</p>}
-          <div className="tag-list">
-            {detail.tags.map((tag) => (
-              <span key={tag} className="badge">
-                {tag}
-              </span>
-            ))}
-          </div>
+          {actionError?.entryId === detail.id && actionNotice}
+          <ArchiveTags tags={detail.tags} />
           <p className="muted file-path">{detail.url}</p>
           <div className="modal-actions">
             <button

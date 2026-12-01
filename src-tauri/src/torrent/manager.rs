@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The public `TorrentManager` API: admission, sharing, control, import handoff and persistence.
+#![forbid(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
 use futures_util::FutureExt;
@@ -11,6 +12,32 @@ use futures_util::FutureExt;
 /// mutex, and a poisoned gate still admits writes: another writer's panic must
 /// not make the history permanently unwritable.
 static JOURNAL: Mutex<()> = Mutex::new(());
+
+/// Whether this host provides the IPv6 sockets behind the `[::]` dual-stack
+/// TCP and UDP binds the torrent engine uses by default. A kernel without IPv6
+/// refuses to create them at all. Only that refusal counts: any other failure
+/// is left for the engine to report when it binds.
+pub(super) fn dual_stack_available() -> bool {
+    let unsupported = |kind, protocol| {
+        socket2::Socket::new(socket2::Domain::IPV6, kind, Some(protocol))
+            .is_err_and(|error| address_family_unsupported(&error))
+    };
+    !unsupported(socket2::Type::STREAM, socket2::Protocol::TCP)
+        && !unsupported(socket2::Type::DGRAM, socket2::Protocol::UDP)
+}
+
+/// The same rule as the vendored socket crate's IPv4 fallback.
+fn address_family_unsupported(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(error.raw_os_error(), Some(libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT))
+    }
+    #[cfg(windows)]
+    {
+        // WSAEAFNOSUPPORT
+        error.raw_os_error() == Some(10047)
+    }
+}
 
 impl TorrentManager {
     /// Snapshot one durably published member, including a completed member of
@@ -583,7 +610,7 @@ impl TorrentManager {
         };
         {
             let gate = self.storage_gate(id)?;
-            let _storage = gate.lock().map_err(display)?;
+            let _storage = gate.write().map_err(display)?;
         }
         retirement
     }
@@ -684,7 +711,7 @@ impl TorrentManager {
                 return Err("The transfer did not stop cleanly, so Kiwix did not delete any files. Restart the app, then retry".into());
             }
             let gate = self.storage_gate(id)?;
-            let _storage = gate.lock().map_err(display)?;
+            let _storage = gate.write().map_err(display)?;
             let record = self.record(id)?;
             if !record.can_authorize_cleanup() { return Err("Only finished torrents can authorize cleanup".into()); }
             let generation = self.inner.runtimes.lock().map_err(display)?.get(id).map(|runtime| runtime.generation);
@@ -787,7 +814,7 @@ impl TorrentManager {
         // held by every storage mutation of this job and stays held through
         // disk cleanup.
         let storage_gate = self.storage_gate(id)?;
-        let _storage = storage_gate.lock().map_err(display)?;
+        let _storage = storage_gate.write().map_err(display)?;
         let record = self.record(id)?;
         if self.inner.retirement_failures.lock().map_err(display)?.contains_key(id) {
             return Err("The transfer did not stop cleanly. Restart the app, then retry".into());
@@ -1009,7 +1036,7 @@ impl TorrentManager {
                 .collect();
             let _storage = gates
                 .iter()
-                .map(|gate| gate.lock())
+                .map(|gate| gate.write())
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(display)?;
         }
@@ -1132,7 +1159,7 @@ impl TorrentManager {
                 .collect();
             let _storage = gates
                 .iter()
-                .map(|gate| gate.lock())
+                .map(|gate| gate.write())
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(display)?;
         }
@@ -1260,7 +1287,7 @@ impl TorrentManager {
     /// files and its terminal cleanup take it, so a cleanup never unlinks a
     /// file while a storage call on it is in flight. Jobs never share a
     /// staging tree, so the fence is per job rather than app-wide.
-    pub(super) fn storage_gate(&self, id: &str) -> Result<Arc<Mutex<()>>, String> {
+    pub(super) fn storage_gate(&self, id: &str) -> Result<Arc<std::sync::RwLock<()>>, String> {
         Ok(self
             .inner
             .storage_gates
@@ -1300,12 +1327,17 @@ impl TorrentManager {
             };
             let startup = self.inner.stop.child_token();
             let startup_guard = startup.clone().drop_guard();
+            // The engine's default peer listener and DHT socket are `[::]`
+            // dual-stack. A host without IPv6 cannot create them, so use the
+            // engine's IPv4 addresses there instead of failing every torrent.
+            let ipv4_only = !dual_stack_available();
             let opts = SessionOptions {
                 // Persistent torrent metadata belongs to this adapter; avoid
                 // engine auto-restoration opening paths before our validation.
                 persistence: None, fastresume: false,
                 dht: Some(DhtSessionConfig { persistence: None, ..Default::default() }),
-                listen: Some(ListenerOptions::default()),
+                listen: Some(ListenerOptions { ipv4_only, ..Default::default() }),
+                ipv4_only,
                 cancellation_token: Some(startup),
                 ratelimits: config, concurrent_init_limit: Some(2),
                 client_name_and_version: Some("Kiwix Workbench".into()),
@@ -1315,6 +1347,7 @@ impl TorrentManager {
             // that creates it. If this caller is abandoned, the startup guard
             // cancels whatever session the routed call still produces.
             let folder = self.inner.folder.clone();
+            crate::install_crypto_provider();
             let session = tokio::select! {
                 _ = self.inner.stop.cancelled() => Err("Torrent manager has shut down".to_string()),
                 result = on_torrent_runtime(Session::new_with_opts(folder, opts)) => result?.map_err(display),
@@ -1964,13 +1997,28 @@ impl TorrentManager {
                 // The engine must open any files this adapter created. A
                 // missing file is still created by ConfinedFactory.
                 factory.existing = true;
-                match super::web_seed::download(token, &factory, &seed, &|downloaded, total| {
-                    let _ = self.update_record(id, |record| {
-                        if record.paused || record.job.status == "cancelled" { return; }
-                        record.job.downloaded = downloaded.min(total);
-                        record.job.status = "downloading".into();
-                    });
-                }).await {
+                // A row is display progress, not recovery evidence. Resume
+                // reopens the owned files and verifies against torrent pieces.
+                let result = super::web_seed::download(token, &factory, &seed, &|downloaded, total, speed| {
+                    if let Ok(mut state) = self.inner.state.lock() {
+                        if let Some(record) = state.jobs.iter_mut().find(|record| record.job.id == id
+                            && !token.is_cancelled() && !record.paused && record.job.status != "cancelled")
+                        {
+                            record.job.downloaded = downloaded.min(total);
+                            record.job.total = Some(total);
+                            record.job.speed = speed;
+                            record.job.eta_seconds = (speed > 0.0 && downloaded < total)
+                                .then(|| ((total - downloaded) as f64 / speed).ceil() as u64);
+                        }
+                    }
+                }).await;
+                if let Ok(mut state) = self.inner.state.lock() {
+                    if let Some(record) = state.jobs.iter_mut().find(|record| record.job.id == id) {
+                        record.job.speed = 0.0;
+                        record.job.eta_seconds = None;
+                    }
+                }
+                match result {
                     Ok(()) => {}
                     Err(_) if token.is_cancelled() => return Ok(()),
                     Err(error) => {

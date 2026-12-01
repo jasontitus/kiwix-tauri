@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Terminal cleanup retains ownership until both deletion and its receipt commit.
+#![forbid(unsafe_code)]
 use super::*;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -57,6 +58,45 @@ fn owned_directory(parent: &Directory, name: &str, saved: &StoredJob) -> Result<
     Ok(directory)
 }
 
+/// Whether an interrupted capture left only its placeholder, which is then
+/// removed so the capture can run again.
+///
+/// Where the storage has no exclusive rename, a directory is captured in two
+/// steps: an empty private directory is made at the cleanup name, then the
+/// source is renamed over it. Stopping between the two leaves that empty
+/// directory beside the untouched source, and every later attempt would end
+/// at "both names exist" although nothing was captured or lost.
+///
+/// Only exactly that state qualifies: the source is still the journaled
+/// directory, and the cleanup name is an empty, private directory of this
+/// user that is not the journaled one. `rmdir` removes it and refuses anything
+/// that gained an entry since it was inspected, so nothing with content can
+/// be removed here. Every other combination is left for the caller's error.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn discard_capture_placeholder(parent: &Directory, name: &str, source: &str, saved: &StoredJob) -> Result<bool, String> {
+    use cap_fs_ext::DirExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    parent.unchanged()?;
+    if !parent.child(source, false).is_ok_and(|directory| directory.identity == saved.owned.identity) { return Ok(false); }
+    // No-follow: a symbolic link or a file at the cleanup name is not ours.
+    let Ok(placeholder) = parent.dir.open_dir_nofollow(name) else { return Ok(false); };
+    let metadata = placeholder.try_clone().map_err(err)?.into_std_file().metadata().map_err(err)?;
+    if !metadata.is_dir() || metadata.uid() != crate::fs_ext::effective_uid() || metadata.mode() & 0o077 != 0
+        || storage::Identity::of(&placeholder.dir_metadata().map_err(err)?) == saved.owned.identity
+        || placeholder.entries().map_err(err)?.next().is_some()
+    { return Ok(false); }
+    drop(placeholder);
+    if parent.dir.remove_dir(name).is_err() { return Ok(false); }
+    parent.sync()?;
+    Ok(true)
+}
+
+/// The two-step capture exists only on Linux and Android.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn discard_capture_placeholder(_parent: &Directory, _name: &str, _source: &str, _saved: &StoredJob) -> Result<bool, String> {
+    Ok(false)
+}
+
 fn known_entries(directory: &Directory, saved: &StoredJob) -> Result<(), String> {
     directory.unchanged()?;
     for entry in directory.dir.entries().map_err(err)? {
@@ -104,27 +144,61 @@ type PreparedCleanup = (CleanupIntent, Vec<(usize, File)>, Vec<[u8; 32]>);
 /// the full content proof, and a digest is reused only when the kernel proves
 /// the bytes cannot have changed; any write, truncate or replacement changes
 /// the key and is re-hashed. Never populated where ctime is not authoritative.
-pub(super) type CleanupDigestCache = Mutex<HashMap<(u64, u64, u64, i128, i128), [u8; 32]>>;
+type CleanupDigestKey = (String, usize, u64, u64, u64, i128, i128);
+pub(super) type CleanupDigestCache = Mutex<HashMap<CleanupDigestKey, [u8; 32]>>;
 #[cfg(unix)]
 const CLEANUP_DIGEST_CACHE: usize = 256;
 #[cfg(unix)]
-fn digest_key(file: &File) -> Result<(u64, u64, u64, i128, i128), String> {
+const RACY_TIMESTAMP_MARGIN_NS: i128 = 1_000_000_000;
+#[cfg(unix)]
+fn unix_now_ns() -> Option<i128> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_nanos() as i128)
+}
+#[cfg(unix)]
+fn digest_key(saved: &StoredJob, index: usize, file: &File) -> Result<Option<CleanupDigestKey>, String> {
     use std::os::unix::fs::MetadataExt;
     let metadata = file.metadata().map_err(err)?;
-    Ok((metadata.dev(), metadata.ino(), metadata.len(),
-        i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec()),
-        i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec())))
+    // Refuse caching where timestamps are missing or coarse (zero sub-second
+    // part on FAT/exFAT/SMB/HFS+ mounts), or within the racy-timestamp margin
+    // where a same-tick rewrite could preserve the tuple.
+    if metadata.ctime() <= 0
+        || metadata.mtime() <= 0
+        || metadata.ctime_nsec() == 0
+        || metadata.mtime_nsec() == 0
+    {
+        return Ok(None);
+    }
+    let mtime_ns = i128::from(metadata.mtime()) * 1_000_000_000 + i128::from(metadata.mtime_nsec());
+    let ctime_ns = i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec());
+    let Some(now_ns) = unix_now_ns() else {
+        return Ok(None);
+    };
+    if mtime_ns.max(ctime_ns).saturating_add(RACY_TIMESTAMP_MARGIN_NS) > now_ns {
+        return Ok(None);
+    }
+    Ok(Some((
+        saved.manifest.swarm_id.clone(),
+        index,
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        mtime_ns,
+        ctime_ns,
+    )))
 }
 
 /// Prove a published member against the manifest and return its publication
-/// digest, reusing one already proven for the same inode state.
+/// digest, reusing one already proven for the same manifest member and inode state.
 fn published_digest(file: &mut File, saved: &StoredJob, index: usize, bytes: &mut Vec<u8>,
     cache: Option<&CleanupDigestCache>, cancel: &CancellationToken) -> Result<[u8; 32], String> {
     #[cfg(unix)]
-    let key = digest_key(file)?;
+    let key = if cache.is_some() { digest_key(saved, index, file)? } else { None };
     #[cfg(unix)]
-    if let Some(cache) = cache {
-        if let Some(digest) = cache.lock().unwrap_or_else(|error| error.into_inner()).get(&key).copied() {
+    if let (Some(cache), Some(key)) = (cache, key.as_ref()) {
+        if let Some(digest) = cache.lock().unwrap_or_else(|error| error.into_inner()).get(key).copied() {
             return Ok(digest);
         }
     }
@@ -133,10 +207,11 @@ fn published_digest(file: &mut File, saved: &StoredJob, index: usize, bytes: &mu
     let mut hash = Sha256::new();
     verify_published(file, saved, index, bytes, Some(&mut hash), cancel)?;
     let digest: [u8; 32] = hash.finalize().into();
-    // Only a state that survived the read may authorize a later reuse.
+    // Only a state that survived the read and satisfies the racy-timestamp
+    // separation guard may authorize a later reuse.
     #[cfg(unix)]
-    if let Some(cache) = cache {
-        if digest_key(file)? == key {
+    if let (Some(cache), Some(key)) = (cache, key) {
+        if digest_key(saved, index, file)?.as_ref() == Some(&key) {
             let mut cache = cache.lock().unwrap_or_else(|error| error.into_inner());
             if cache.len() >= CLEANUP_DIGEST_CACHE { cache.clear(); }
             cache.insert(key, digest);
@@ -145,8 +220,8 @@ fn published_digest(file: &mut File, saved: &StoredJob, index: usize, bytes: &mu
     Ok(digest)
 }
 
-fn prepare(saved: &StoredJob, cancel: &CancellationToken) -> Result<CleanupIntent, String> {
-    prepare_with_access(saved, true, cancel, None).map(|(intent, _, _)| intent)
+fn prepare(saved: &StoredJob, cancel: &CancellationToken, cache: Option<&CleanupDigestCache>) -> Result<CleanupIntent, String> {
+    prepare_with_access(saved, true, cancel, cache).map(|(intent, _, _)| intent)
 }
 
 fn prepare_with_access(saved: &StoredJob, writable: bool, cancel: &CancellationToken, cache: Option<&CleanupDigestCache>) -> Result<PreparedCleanup, String> {
@@ -178,7 +253,7 @@ fn prepare_with_access(saved: &StoredJob, writable: bool, cancel: &CancellationT
         }
         let (mut file, stamp) = owned_file(&directory, saved, index, writable)?;
         if published && writable {
-            verify_published(&mut file, saved, index, &mut bytes, None, cancel)?;
+            published_digest(&mut file, saved, index, &mut bytes, cache, cancel)?;
         } else if published {
             digests.push(published_digest(&mut file, saved, index, &mut bytes, cache, cancel)?);
         }
@@ -224,6 +299,9 @@ fn erase_with_hook(saved: &StoredJob, intent: &CleanupIntent, before_capture: im
     let parent = parent(saved)?;
     let name = cleanup_name(saved)?;
     let source = intent.source(saved);
+    if !parent.absent(&name)? && !parent.absent(source)? && !discard_capture_placeholder(&parent, &name, source, saved)? {
+        return Err("Both LocalSwarm cleanup and source names exist; all remaining files were preserved".into());
+    }
     if parent.absent(&name)? {
         if parent.absent(source)? { return Ok(()); }
         let directory = owned_directory(&parent, source, saved)?;
@@ -240,8 +318,6 @@ fn erase_with_hook(saved: &StoredJob, intent: &CleanupIntent, before_capture: im
         parent.capture_directory(source, &name, &saved.owned.identity)?;
         #[cfg(not(windows))]
         drop(files);
-    } else if !parent.absent(source)? {
-        return Err("Both LocalSwarm cleanup and source names exist; all remaining files were preserved".into());
     }
     let directory = owned_directory(&parent, &name, saved)?;
     // Check the entire remaining set before deleting any member, including retry
@@ -351,9 +427,13 @@ impl LocalSwarmManager {
             return Ok(Vec::new());
         }
         let source = intent.source(&saved);
-        let captured = !parent.absent(&cleanup)?;
+        let mut captured = !parent.absent(&cleanup)?;
         if captured && !parent.absent(source)? {
-            return Err("Both LocalSwarm cleanup and source names exist; cleanup ownership must be resolved first".into());
+            if !discard_capture_placeholder(&parent, &cleanup, source, &saved)? {
+                return Err("Both LocalSwarm cleanup and source names exist; cleanup ownership must be resolved first".into());
+            }
+            // Only the placeholder of an interrupted capture was there.
+            captured = false;
         }
         let name = if captured { cleanup.as_str() } else { source };
         if parent.absent(name)? { return Ok(Vec::new()); }
@@ -495,7 +575,7 @@ impl LocalSwarmManager {
         let intent = match &saved.cleanup {
             Some(intent) => intent.clone(),
             None => {
-                let intent = prepare(&saved, admission)?;
+                let intent = prepare(&saved, admission, Some(&self.inner.cleanup_digests))?;
                 check_cancel(admission)?;
                 self.save_cleanup(id, intent.clone())?;
                 intent
@@ -1004,7 +1084,7 @@ mod tests {
             assert!(worker_staging.join("book.zim").exists());
             exited.send(()).unwrap();
         });
-        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel: cancel.clone(), task });
+        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel: cancel.clone(), task, progress: None });
         assert!(manager.delete_terminal(&id).await.unwrap_err().contains("worker"));
         assert!(staging.exists());
         cancel.cancel();
@@ -1026,7 +1106,7 @@ mod tests {
             let task = tokio::spawn(async {});
             manager.inner.state.lock().unwrap().running.insert(
                 id.to_string(),
-                Running { cancel: CancellationToken::new(), task },
+                Running { cancel: CancellationToken::new(), task, progress: None },
             );
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -1058,7 +1138,7 @@ mod tests {
         let root = Temp::new();
         let (manager, id) = fixture(&root.0, 2, false, "failed");
         let receipt = saved(&manager, &id);
-        let intent = prepare(&receipt, &manager.cancel_token()).unwrap();
+        let intent = prepare(&receipt, &manager.cancel_token(), None).unwrap();
         manager.save_cleanup(&id, intent.clone()).unwrap();
         let staging = receipt.owned.parent.join(&receipt.owned.staging);
         let retained = root.0.join("retained-stage");
@@ -1077,12 +1157,101 @@ mod tests {
         assert!(saved(&manager, &id).cleanup.is_some());
     }
 
+    /// Where the storage has no exclusive rename, capture makes an empty
+    /// private directory at the cleanup name and then renames the source over
+    /// it. Stopping between the two used to leave cleanup, and the proof that
+    /// authorizes removing the archive from the library, failing for good.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn an_interrupted_capture_leaves_a_placeholder_that_cleanup_discards_and_nothing_else() {
+        use std::os::unix::fs::PermissionsExt;
+        fn private_dir(path: &Path) {
+            fs::create_dir(path).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        const BOTH: &str = "Both LocalSwarm cleanup and source names exist";
+        let root = Temp::new();
+        let (manager, id) = fixture(&root.0, 2, true, "complete");
+        let receipt = saved(&manager, &id);
+        let intent = prepare(&receipt, &manager.cancel_token(), None).unwrap();
+        manager.save_cleanup(&id, intent).unwrap();
+        let name = cleanup_name(&receipt).unwrap();
+        let placeholder = receipt.owned.parent.join(&name);
+        let source = receipt.owned.parent.join(&receipt.owned.destination);
+        let archive = source.join("book.zim");
+        let original = fs::read(&archive).unwrap();
+        let elsewhere = root.0.join("elsewhere");
+        private_dir(&elsewhere);
+
+        // Anything at the cleanup name that is not exactly that placeholder
+        // still stops both paths, and is left exactly as it was found.
+        let refused = |what: &str| {
+            let proof = manager.terminal_owned_publications(&id).err().unwrap_or_else(|| panic!("{what}: proof was granted"));
+            assert!(proof.starts_with(BOTH), "{what}: {proof}");
+            assert!(fs::symlink_metadata(&placeholder).is_ok(), "{what}: the entry was removed");
+            assert_eq!(fs::read(&archive).unwrap(), original, "{what}");
+        };
+        // A directory that has content.
+        private_dir(&placeholder);
+        fs::write(placeholder.join("kept"), b"someone's file").unwrap();
+        refused("non-empty");
+        let error = manager.delete_terminal(&id).await.unwrap_err();
+        assert!(error.starts_with(BOTH), "{error}");
+        assert_eq!(fs::read(placeholder.join("kept")).unwrap(), b"someone's file");
+        assert_eq!(fs::read(&archive).unwrap(), original);
+        fs::remove_file(placeholder.join("kept")).unwrap();
+        // An empty directory that is not private to this user.
+        fs::set_permissions(&placeholder, fs::Permissions::from_mode(0o755)).unwrap();
+        refused("not private");
+        if crate::fs_ext::effective_uid() == 0 {
+            fs::set_permissions(&placeholder, fs::Permissions::from_mode(0o700)).unwrap();
+            std::os::unix::fs::chown(&placeholder, Some(12345), None).unwrap();
+            refused("another user's");
+        }
+        fs::remove_dir(&placeholder).unwrap();
+        // A symbolic link to an empty private directory, and a plain file.
+        std::os::unix::fs::symlink(&elsewhere, &placeholder).unwrap();
+        refused("symbolic link");
+        assert!(elsewhere.exists());
+        fs::remove_file(&placeholder).unwrap();
+        fs::write(&placeholder, b"").unwrap();
+        refused("file");
+        fs::remove_file(&placeholder).unwrap();
+        // The right placeholder, but the source is no longer the journaled
+        // directory: nothing here is known to be an interrupted capture.
+        private_dir(&placeholder);
+        let moved = root.0.join("moved-source");
+        fs::rename(&source, &moved).unwrap();
+        private_dir(&source);
+        let proof = manager.terminal_owned_publications(&id).unwrap_err();
+        assert!(proof.starts_with(BOTH), "{proof}");
+        assert!(placeholder.exists());
+        fs::remove_dir(&source).unwrap();
+        fs::rename(&moved, &source).unwrap();
+
+        // The interrupted capture itself: the proof is granted again...
+        let publications = manager.terminal_owned_publications(&id).unwrap();
+        assert_eq!(publications.len(), 1);
+        assert_eq!(publications[0].0, archive);
+        assert!(!placeholder.exists(), "the placeholder was not discarded");
+        assert_eq!(fs::read(&archive).unwrap(), original);
+        drop(publications);
+        // ...and cleanup runs to completion from the same state.
+        private_dir(&placeholder);
+        manager.delete_terminal(&id).await.unwrap();
+        assert!(!placeholder.exists());
+        assert!(!source.exists());
+        assert!(saved(&manager, &id).cleanup.is_some_and(|intent| intent.complete));
+        assert!(elsewhere.exists());
+        assert_eq!(fs::read(root.0.join("downloads/user.zim")).unwrap(), b"unrelated user archive");
+    }
+
     #[tokio::test]
     async fn captured_cleanup_recovery_uses_durable_identity_not_original_names() {
         let root = Temp::new();
         let (manager, id) = fixture(&root.0, 239, false, "failed");
         let receipt = saved(&manager, &id);
-        let intent = prepare(&receipt, &manager.cancel_token()).unwrap();
+        let intent = prepare(&receipt, &manager.cancel_token(), None).unwrap();
         manager.save_cleanup(&id, intent).unwrap();
         let parent = parent(&receipt).unwrap();
         let name = cleanup_name(&receipt).unwrap();
@@ -1109,7 +1278,7 @@ mod tests {
         cancel.cancel();
         let (release, released) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move { released.await.unwrap(); });
-        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel, task });
+        manager.inner.state.lock().unwrap().running.insert(id.clone(), Running { cancel, task, progress: None });
         let deleting = manager.clone();
         let deleting_id = id.clone();
         let caller = tokio::spawn(async move { deleting.delete_terminal(&deleting_id).await });
@@ -1179,13 +1348,37 @@ mod tests {
         let root = Temp::new();
         let (manager, id) = fixture(&root.0, 2, true, "complete");
         let receipt = saved(&manager, &id);
-        let intent = prepare(&receipt, &manager.cancel_token()).unwrap();
+        let intent = prepare(&receipt, &manager.cancel_token(), None).unwrap();
         manager.save_cleanup(&id, intent).unwrap();
         let file = receipt.owned.final_path("book.zim");
         fs::write(&file, b"useredit").unwrap();
         assert!(manager.terminal_owned_publications(&id).is_err());
         assert_eq!(fs::read(file).unwrap(), b"useredit");
         assert_eq!(manager.list().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_digest_cache_reuses_unchanged_file_and_invalidates_on_write() {
+        let root = Temp::new();
+        let (manager, id) = fixture(&root.0, 2, true, "complete");
+        let receipt = saved(&manager, &id);
+        let cache = CleanupDigestCache::default();
+        // Immediately after creation (<1s), the racy-timestamp guard refuses
+        // caching so a same-tick rewrite can never reuse a cached proof.
+        let _ = prepare(&receipt, &manager.cancel_token(), Some(&cache)).unwrap();
+        assert_eq!(cache.lock().unwrap().len(), 0);
+        // Once past the 1s racy-timestamp separation margin, sub-second Unix
+        // mounts populate and reuse the digest for the unchanged inode.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let _ = prepare(&receipt, &manager.cancel_token(), Some(&cache)).unwrap();
+        let cached = cache.lock().unwrap().len();
+        let _ = prepare(&receipt, &manager.cancel_token(), Some(&cache)).unwrap();
+        assert_eq!(cache.lock().unwrap().len(), cached);
+        // Mutating the file changes its inode mtime/ctime so cached proof is NOT reused.
+        let file = receipt.owned.final_path("book.zim");
+        fs::write(&file, b"tampered").unwrap();
+        assert!(prepare(&receipt, &manager.cancel_token(), Some(&cache)).is_err());
     }
 
     #[test]

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for `torrent`, kept beside it rather than inline.
+#![forbid(unsafe_code)]
 use super::*;
 
 struct Profile(PathBuf, Arc<Store>);
@@ -1519,7 +1520,7 @@ fn publication_factory(record: &Record) -> ConfinedFactory {
         sources: Arc::new(Mutex::new(HashMap::new())),
         existing: true,
         stop: CancellationToken::new(),
-        gate: Arc::new(Mutex::new(())),
+        gate: Arc::new(std::sync::RwLock::new(())),
         dirs: Arc::new(Mutex::new(HashSet::new())),
         owner: None,
     }
@@ -1768,6 +1769,68 @@ fn publication_succeeds_with_readable_0755_parent_and_capture() {
 
 #[cfg(unix)]
 #[test]
+fn publication_rejects_a_temporary_rewritten_after_its_digest() {
+    use std::io::{Seek, SeekFrom, Write};
+    let (_profile, manager, id) = publication_fixture();
+    let record = manager.record(&id).unwrap();
+    let factory = publication_factory(&record);
+    factory
+        .open_file(Path::new("archive.zim"), TEST_ARCHIVE.len() as u64)
+        .unwrap();
+    let sources = factory.sources.lock().unwrap().clone();
+    let mut substituted = TEST_ARCHIVE.to_vec();
+    substituted[4..8].copy_from_slice(b"EVIL");
+    let result = publish_archives(
+        &record,
+        &manager.inner.store,
+        &sources,
+        &CancellationToken::new(),
+        |temporary, remove| {
+            manager.update_record(&id, |r| {
+                r.publication_temporaries
+                    .retain(|prior| prior.name != temporary.name);
+                if !remove {
+                    r.publication_temporaries.push(temporary);
+                }
+            })
+        },
+        |intent| {
+            manager.update_record(&id, |r| r.publication_intents.push(intent))?;
+            // Rewrite the exact temporary in place, keeping its length, and put
+            // mtime back. The rename must still refuse because ctime moved.
+            let temporary = fs::read_dir(&record.directory)
+                .unwrap()
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .find(|path| {
+                    let name = path.file_name().unwrap().to_string_lossy();
+                    name.starts_with(".kiwix-publish-")
+                        && !name.starts_with(".kiwix-publish-cleanup-")
+                })
+                .unwrap();
+            let modified = fs::metadata(&temporary).unwrap().modified().unwrap();
+            let mut file = fs::OpenOptions::new().write(true).open(&temporary).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            file.write_all(&substituted).unwrap();
+            file.sync_all().unwrap();
+            drop(file);
+            fs::OpenOptions::new().write(true).open(&temporary).unwrap()
+                .set_modified(modified).unwrap();
+            Ok(())
+        },
+        |_| panic!("a rewritten temporary must never be committed"),
+    );
+    let error = result.unwrap_err();
+    assert!(error.contains("verified identity"), "the digest identity must bind the rename: {error}");
+    assert!(!record.directory.join("archive.zim").exists());
+    assert_eq!(
+        fs::read(record.staging.join("archive.zim")).unwrap(),
+        TEST_ARCHIVE
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn publication_rejects_mutable_parent_before_creating_temporaries() {
     use std::os::unix::fs::PermissionsExt;
     let (profile, manager, id) = publication_fixture();
@@ -1875,6 +1938,27 @@ fn publication_copies_engine_opened_inode_after_valid_source_replacement() {
     assert_eq!(
         fs::read(record.staging.join("archive.zim")).unwrap(),
         foreign
+    );
+}
+
+#[test]
+fn publication_refuses_source_rewritten_after_engine_verification() {
+    let (profile, manager, id) = publication_fixture();
+    let record = manager.record(&id).unwrap();
+    let factory = publication_factory(&record);
+    factory
+        .open_file(Path::new("archive.zim"), TEST_ARCHIVE.len() as u64)
+        .unwrap();
+    let mut substituted = TEST_ARCHIVE.to_vec();
+    substituted[4..8].copy_from_slice(b"EVIL");
+    fs::write(record.staging.join("archive.zim"), &substituted).unwrap();
+    let sources = factory.sources.lock().unwrap().clone();
+    let error = publish_fixture_with_sources(&manager, &id, &sources, false, false).unwrap_err();
+    assert!(error.contains("changed after its pieces were verified"), "{error}");
+    assert!(!profile.0.join("archive.zim").exists());
+    assert_eq!(
+        fs::read(record.staging.join("archive.zim")).unwrap(),
+        substituted
     );
 }
 
@@ -2173,9 +2257,7 @@ fn publication_recovery_rejects_symlink_and_fifo_destinations() {
     std::os::unix::fs::symlink(profile.0.join("original.zim"), &destination).unwrap();
     assert!(publish_fixture(&manager, &id, false, false).is_err());
     fs::remove_file(&destination).unwrap();
-    use std::os::unix::ffi::OsStrExt;
-    let fifo = std::ffi::CString::new(destination.as_os_str().as_bytes()).unwrap();
-    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert!(nix::unistd::mkfifo(&destination, nix::sys::stat::Mode::from_bits_truncate(0o600)).is_ok());
     assert!(publish_fixture(&manager, &id, false, false).is_err());
     assert!(manager.record(&id).unwrap().job.completed_paths.is_empty());
 }
@@ -2680,11 +2762,16 @@ async fn shared_library_archive_downloads_from_magnet_in_second_profile() {
         .unwrap()
         .listen_addr()
         .expect("seeder listener address");
-    // The engine listens on the unspecified address ([::]). Unix connects that
-    // to loopback, but Windows refuses to connect to it (WSAEADDRNOTAVAIL), so
-    // dial the same port on loopback explicitly.
+    // The engine listens on the unspecified address ([::], or 0.0.0.0 on a
+    // host without IPv6). Unix connects that to loopback, but Windows refuses
+    // to connect to it (WSAEADDRNOTAVAIL), so dial the same port on the
+    // loopback address of the same family explicitly.
     if address.ip().is_unspecified() {
-        address.set_ip(std::net::Ipv6Addr::LOCALHOST.into());
+        address.set_ip(if address.is_ipv4() {
+            std::net::Ipv4Addr::LOCALHOST.into()
+        } else {
+            std::net::Ipv6Addr::LOCALHOST.into()
+        });
     }
 
     let downloader_profile = Profile::new();

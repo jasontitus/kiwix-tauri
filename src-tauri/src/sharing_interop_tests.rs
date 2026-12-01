@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 use super::*;
 fn fixture() -> std::path::PathBuf { std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.zim") }
 fn state(store: Arc<Store>) -> LibraryIndex {
     let cancellation = SharingCancellation::new();
     let archives = Arc::new(LibraryArchives::default());
+    let session_hosts = SessionHosts::new(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &SharingBinding::Loopback {});
     LibraryIndex {
-        token: "secret".into(), authorities: authorities(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 8080), port: 8080,
+        token: "secret".into(), authorities: session_hosts.for_port(8080), port: 8080,
         store: store.clone(), cancellation: cancellation.clone(), archives: archives.clone(),
         availability: Arc::new(AvailabilityCache::default()),
         session: Arc::new(SharingSession::new(None, None).unwrap()),
-        hosts: LibraryHosts { token: "secret".into(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), binding: SharingBinding::Loopback {}, hosts: Arc::new(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]), store, cancellation, archives, entries: Arc::new(Mutex::new(HashMap::new())), retired: Arc::new(Mutex::new(Vec::new())) },
+        hosts: LibraryHosts { token: "secret".into(), bind: IpAddr::V4(Ipv4Addr::LOCALHOST), binding: SharingBinding::Loopback {}, hosts: session_hosts, store, cancellation, archives, entries: Arc::new(Mutex::new(HashMap::new())), seq: Arc::new(std::sync::atomic::AtomicU64::new(0)), retired: Arc::new(Mutex::new(Vec::new())) },
     }
 }
 fn headers() -> HeaderMap {
@@ -168,7 +170,7 @@ async fn reader_endpoints_keep_host_origin_token_and_live_scope_authority() {
     let archive = Arc::new(Archive::open(&fixture()).unwrap());
     let selected = Index {
         token: "selected".into(),
-        authorities: authorities(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 8080),
+        authorities: AcceptedAuthorities::new(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &SharingBinding::Loopback {}, 8080),
         entries: Arc::new(vec![IndexBook { id: book.metadata.id.clone(), title: book.metadata.title.clone(), port: 8081, archive: Arc::downgrade(&archive), fulltext: book.metadata.has_fulltext_index }]),
         store: store.clone(), cancellation: SharingCancellation::new(),
         library: state.clone(),
@@ -181,6 +183,61 @@ async fn reader_endpoints_keep_host_origin_token_and_live_scope_authority() {
     assert!(value["suggestions"].as_array().unwrap().iter().all(|row| row["bookId"] == book.metadata.id));
     store.update(|s| { s.books.clear(); Ok(()) }).unwrap();
     assert_eq!(library_request(State(state.clone()), Method::GET, uri, headers(), Body::empty()).await.status(), StatusCode::BAD_REQUEST);
+    drop(state);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn repeated_no_match_suggestions_do_not_flush_the_archive_cache() {
+    let root = std::env::temp_dir().canonicalize().unwrap().join(format!("kiwix-lan-suggest-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let (store, book) = tests::library_store(&fixture(), &root);
+    let mut extra = Vec::new();
+    for name in ["delimiters", "indexed_search", "large_article", "main_path", "media", "no_main_page", "preview", "zimit_warc"] {
+        let fixture = fixture().with_file_name(format!("{name}.zim"));
+        let path = root.join(format!("{name}.zim"));
+        std::fs::copy(fixture, &path).unwrap();
+        let mut other = book.clone();
+        other.metadata = Archive::open(&path).unwrap().metadata().unwrap();
+        other.path = path.to_string_lossy().into_owned();
+        other.installation_id = crate::store::new_installation_id();
+        extra.push(other);
+    }
+    let count = 1 + extra.len();
+    store.update(|state| {
+        state.books.extend(extra);
+        Ok(())
+    }).unwrap();
+    // Under the default desktop cache (32), all 9 fixtures stay warm with zero
+    // re-opens on the second suggestion pass.
+    if count <= LIBRARY_ARCHIVE_CACHE {
+        let warmed = state(store.clone());
+        for prefix in ["qzqxnoarticleone", "qzqxnoarticletwo"] {
+            let uri = format!("/secret/suggest?q={prefix}").parse().unwrap();
+            let response = library_request(State(warmed.clone()), Method::GET, uri, headers(), Body::empty()).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let value: Value = serde_json::from_slice(&bytes(response).await).unwrap();
+            assert_eq!(value["suggestions"], json!([]));
+            assert_eq!(value["errors"], json!([]));
+            assert_eq!(warmed.archives.opens(), count);
+        }
+        drop(warmed);
+    }
+    // When a library exceeds cache capacity, search misses still do not flush
+    // the warmed slots.
+    let small_cap = 8usize;
+    assert!(count > small_cap);
+    let mut state = state(store);
+    state.archives = Arc::new(LibraryArchives::with_capacity(small_cap));
+    for (pass, prefix) in ["qzqxnoarticleone", "qzqxnoarticletwo"].into_iter().enumerate() {
+        let uri = format!("/secret/suggest?q={prefix}").parse().unwrap();
+        let response = library_request(State(state.clone()), Method::GET, uri, headers(), Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let value: Value = serde_json::from_slice(&bytes(response).await).unwrap();
+        assert_eq!(value["suggestions"], json!([]));
+        assert_eq!(value["errors"], json!([]));
+        assert_eq!(state.archives.opens(), count + pass * (count - small_cap));
+    }
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -330,6 +387,20 @@ async fn protected_browser_and_native_bootstrap_never_issue_before_pin_authentic
     assert_eq!(value["name"], "Protected library");
     let mut form = headers();
     form.insert("content-type", "application/x-www-form-urlencoded".parse().unwrap());
+    let response = library_request(State(state.clone()), Method::POST, uri.clone(), form.clone(), Body::from("pin=000000")).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(response.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert!(!response.headers().contains_key("set-cookie"));
+    assert!(!response.headers().contains_key("location"));
+    let html = String::from_utf8(bytes(response).await).unwrap();
+    assert!(html.contains("The PIN was not accepted. Try again."));
+    assert!(html.contains("type=\"password\""));
+    assert!(html.contains("role=\"alert\""));
+    assert!(html.contains("aria-describedby=\"pin-error\""));
+    assert!(!html.contains(&state.token));
+    assert!(!html.contains("000000"));
+    assert!(!html.contains("493781"));
     let response = library_request(State(state.clone()), Method::POST, uri, form, Body::from("pin=493781")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()["location"], "/secret/");
@@ -443,8 +514,8 @@ async fn selected_browser_activation_is_revoked_with_its_installation() {
     let archive = Arc::new(Archive::open(&fixture()).unwrap());
     let state = SharedBook {
         archive: BookArchive::Selected { archive: Arc::downgrade(&archive), owner: Arc::new(book.clone()), store: store.clone(), stamp: archive_stamp(&book).unwrap() },
-        token: "secret".into(), authorities: authorities(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], 8080),
-        port: 8080, store: store.clone(), cancellation: SharingCancellation::new(),
+        token: "secret".into(), authorities: AcceptedAuthorities::new(&[IpAddr::V4(Ipv4Addr::LOCALHOST)], &SharingBinding::Loopback {}, 8080),
+        port: 8080, store: store.clone(), cancellation: SharingCancellation::new(), activity: None,
     };
     let uri: Uri = "/.kiwix-access/secret".parse().unwrap();
     assert_eq!(shared_request(State(state.clone()), Method::GET, uri.clone(), headers()).await.status(), StatusCode::OK);
@@ -459,14 +530,115 @@ async fn selected_browser_activation_is_revoked_with_its_installation() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// One-click sharing hands the other device a single link. It must name the
+/// network that device is on, not a container bridge, VPN or carrier link
+/// that merely has a private address which sorts first.
+#[test]
+fn one_click_binding_chooses_the_lan_another_device_can_reach() {
+    use crate::localswarm::{host_switch_addresses, lan_addresses, InterfaceCandidate};
+    fn chosen_on(windows: bool, interfaces: &[(&str, &str, bool)], routed: Option<&str>) -> Result<SharingBinding, String> {
+        let candidates = || interfaces.iter().map(|&(name, address, point_to_point)| InterfaceCandidate {
+            name, address: address.parse().unwrap(), point_to_point, loopback: name == "lo",
+        });
+        auto_lan_binding(&lan_addresses(candidates()), routed.map(|address| address.parse().unwrap()),
+            &host_switch_addresses(candidates()), windows)
+    }
+    fn chosen(interfaces: &[(&str, &str, bool)], routed: Option<&str>) -> Result<SharingBinding, String> {
+        chosen_on(false, interfaces, routed)
+    }
+    let wifi = |address: &str| Ok(SharingBinding::Interface { address: address.into() });
+    for (interfaces, expected) in [
+        (vec![("lo", "127.0.0.1", false), ("docker0", "172.17.0.1", false), ("wlan0", "192.168.1.50", false)], "192.168.1.50"),
+        (vec![("vEthernet (WSL)", "172.29.0.1", false), ("Wi-Fi", "192.168.1.50", false)], "192.168.1.50"),
+        (vec![("rmnet_data0", "10.12.3.4", false), ("wlan0", "192.168.1.7", false)], "192.168.1.7"),
+        (vec![("tun0", "10.8.0.2", true), ("wg0", "10.66.0.2", true), ("eth0", "192.168.1.9", false)], "192.168.1.9"),
+        // A tunnel is recognised by its flag even under a name no list knows.
+        (vec![("corp-vpn", "10.1.2.3", true), ("enp3s0", "192.168.1.9", false)], "192.168.1.9"),
+        (vec![("br-9f8e", "172.18.0.1", false), ("virbr0", "192.168.122.1", false), ("vmnet8", "172.16.5.1", false),
+            ("wwan0", "10.20.30.40", false), ("wlp2s0", "192.168.178.20", false)], "192.168.178.20"),
+    ] {
+        // Whichever address the system routes from, the answer is the LAN.
+        for routed in [None, Some(interfaces[0].1), Some(expected), Some("203.0.113.9")] {
+            assert_eq!(chosen(&interfaces, routed), wifi(expected), "{interfaces:?} routed {routed:?}");
+        }
+    }
+    // Two real networks: the one actually carrying traffic wins over the one
+    // that sorts first, and sorting only decides when nothing is routed.
+    let two = [("eth0", "10.0.0.5", false), ("wlan0", "192.168.1.50", false)];
+    assert_eq!(chosen(&two, Some("192.168.1.50")), wifi("192.168.1.50"));
+    assert_eq!(chosen(&two, Some("10.0.0.5")), wifi("10.0.0.5"));
+    assert_eq!(chosen(&two, None), wifi("10.0.0.5"));
+    // A VPN that owns the default route is not a LAN: fall back to the LAN.
+    assert_eq!(chosen(&[("tun0", "10.8.0.2", true), ("wlan0", "192.168.1.50", false)], Some("10.8.0.2")), wifi("192.168.1.50"));
+    // Only virtual adapters: refuse, so the person is told to connect.
+    assert!(chosen(&[("docker0", "172.17.0.1", false), ("rmnet0", "10.1.1.1", false)], Some("172.17.0.1")).is_err());
+    // Windows cannot tell a full-tunnel VPN adapter from a LAN adapter: it is
+    // not flagged and is named like one. It owns the default route, so the
+    // routed address is not preferred there and the plain order decides.
+    let vpn = [("Ethernet 3", "10.8.0.6", false), ("Wi-Fi", "10.0.0.5", false)];
+    assert_eq!(chosen_on(true, &vpn, Some("10.8.0.6")), wifi("10.0.0.5"));
+    assert_eq!(chosen_on(true, &vpn, None), wifi("10.0.0.5"));
+    assert_eq!(chosen_on(true, &two, Some("192.168.1.50")), wifi("10.0.0.5"));
+    // Elsewhere such a tunnel is flagged or named, so the preference stays.
+    assert_eq!(chosen_on(false, &vpn, Some("10.8.0.6")), wifi("10.8.0.6"));
+    assert_eq!(chosen_on(false, &two, Some("192.168.1.50")), wifi("192.168.1.50"));
+    // The name and flag exclusions are the same on Windows.
+    for windows in [true, false] {
+        assert_eq!(chosen_on(windows, &[("vEthernet (WSL)", "172.29.0.1", false), ("Wi-Fi", "192.168.1.50", false)], Some("172.29.0.1")), wifi("192.168.1.50"));
+        assert_eq!(chosen_on(windows, &[("NordLynx", "10.5.0.2", false), ("Wi-Fi", "192.168.1.50", false)], Some("10.5.0.2")), wifi("192.168.1.50"));
+    }
+    // A Hyper-V external switch holds the machine's only LAN address and its
+    // default route; the physical adapter has none. That is the working LAN.
+    let hyper_v = [("vEthernet (Default Switch)", "172.28.112.1", false), ("vEthernet (WSL)", "172.29.0.1", false),
+        ("vEthernet (External Switch)", "192.168.1.20", false)];
+    assert_eq!(chosen(&hyper_v, Some("192.168.1.20")), wifi("192.168.1.20"));
+    assert_eq!(chosen_on(true, &hyper_v, Some("192.168.1.20")), wifi("192.168.1.20"));
+    assert!(chosen_on(true, &hyper_v, None).is_err());
+    // Without a route nothing says which switch is external: refuse.
+    assert!(chosen(&hyper_v, None).is_err());
+    assert!(chosen(&hyper_v, Some("203.0.113.9")).is_err());
+    // A real LAN adapter always wins over a switch, routed or not.
+    let with_wifi = [("vEthernet (Default Switch)", "172.28.112.1", false), ("Wi-Fi", "192.168.1.50", false)];
+    assert_eq!(chosen(&with_wifi, Some("172.28.112.1")), wifi("192.168.1.50"));
+    // A VirtualBox host-only network and name-only VPNs are not a LAN, even
+    // when no default route exists to prefer the real one.
+    let hosted = [("VirtualBox Host-Only Network", "192.168.56.1", false), ("ZeroTier One [8056c2e21c000001]", "10.147.17.5", false),
+        ("NordLynx", "10.5.0.2", false), ("vboxnet0", "192.168.56.2", false), ("Wi-Fi", "192.168.178.20", false)];
+    for routed in [None, Some("10.5.0.2"), Some("192.168.56.1")] {
+        assert_eq!(chosen(&hosted, routed), wifi("192.168.178.20"), "{routed:?}");
+    }
+    assert!(chosen(&hosted[..4], Some("10.5.0.2")).is_err());
+    // Only this one kind of switch is trusted to hold the LAN: a VPN, bridge
+    // or container network that owns the route with no LAN present is refused.
+    for name in ["NordLynx", "wg0", "tailscale0", "docker0", "bridge100", "ZeroTier One [1]"] {
+        assert!(chosen(&[(name, "10.5.0.2", false)], Some("10.5.0.2")).is_err(), "{name}");
+    }
+    assert!(chosen(&[("vEthernet (VPN)", "10.5.0.2", true)], Some("10.5.0.2")).is_err());
+    // The hotspot this phone hosts stays a network peers are on.
+    for name in ["ap0", "swlan0", "wlan1", "softap0"] {
+        assert_eq!(chosen(&[(name, "192.168.43.1", false)], None), wifi("192.168.43.1"), "{name}");
+    }
+}
+
 #[test]
 fn session_defaults_and_pin_validation_do_not_widen_network_authority() {
     assert_eq!(SharingScope::default(), SharingScope::Library);
     assert_eq!(query_value("id with +/percent%"), "id%20with%20%2B%2Fpercent%25");
     let addresses = ["127.0.0.1", "169.254.1.2", "0.0.0.0", "8.8.8.8", "::1", "fe80::1", "192.168.7.9"];
     let addresses: Vec<IpAddr> = addresses.iter().map(|address| address.parse().unwrap()).collect();
-    assert_eq!(auto_lan_binding(&addresses).unwrap(), SharingBinding::Interface { address: "192.168.7.9".into() });
-    assert!(auto_lan_binding(&addresses[..6]).is_err());
+    assert_eq!(auto_lan_binding(&addresses, None, &[], false).unwrap(), SharingBinding::Interface { address: "192.168.7.9".into() });
+    assert!(auto_lan_binding(&addresses[..6], None, &[], false).is_err());
+    // The routed address grants nothing by itself: public, loopback and
+    // unlisted addresses cannot become the binding.
+    for routed in ["8.8.8.8", "127.0.0.1", "10.9.9.9"] {
+        assert!(auto_lan_binding(&addresses[..6], Some(routed.parse().unwrap()), &[], false).is_err(), "{routed}");
+        assert_eq!(auto_lan_binding(&addresses, Some(routed.parse().unwrap()), &[], false).unwrap(),
+            SharingBinding::Interface { address: "192.168.7.9".into() }, "{routed}");
+        // Being on a host switch does not make a public or loopback address
+        // eligible; only a private one that is also the routed address is.
+        let on_switch = auto_lan_binding(&addresses[..6], Some(routed.parse().unwrap()), &[routed.parse().unwrap()], true);
+        assert_eq!(on_switch.is_ok(), routed == "10.9.9.9", "{routed}");
+    }
     for pin in ["123", "12345", "1234567890123", "12ab", "１２３４", "1234\n"] {
         assert!(SharingSession::new(Some(pin), None).is_err());
     }

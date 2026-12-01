@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { RefreshCw } from "lucide-react";
 import {
@@ -49,8 +49,12 @@ export default function UpdatesSettings({ currentVersion, onError }: Props) {
   const [unavailable, setUnavailable] = useState(false);
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const [progress, setProgress] = useState<UpdateProgress | null>(null);
+  // Whether the running download was stopped by this user's Cancel, as the
+  // updater itself confirmed. Only then is the rejected install not a failure.
+  const cancelRequest = useRef<Promise<boolean> | null>(null);
 
   const refresh = useCallback(async () => {
     try {
@@ -70,12 +74,22 @@ export default function UpdatesSettings({ currentVersion, onError }: Props) {
     if (!isDesktop) return;
     let disposed = false;
     const unlisteners: (() => void)[] = [];
+    // `listen` resolves after a round trip; cleanup may already have run.
+    const keep = (unlisten: () => void) => {
+      if (disposed) unlisten();
+      else unlisteners.push(unlisten);
+    };
     void listen<UpdateProgress | null>("kiwix-update-progress", (event) => {
-      if (!disposed) setProgress(event.payload);
-    }).then((unlisten) => unlisteners.push(unlisten));
+      if (!disposed) {
+        setProgress(event.payload);
+        if (!event.payload || event.payload.phase !== "downloading") {
+          setCancelling(false);
+        }
+      }
+    }).then(keep);
     void listen("kiwix-update-available", () => {
       if (!disposed) void refresh();
-    }).then((unlisten) => unlisteners.push(unlisten));
+    }).then(keep);
     return () => {
       disposed = true;
       for (const unlisten of unlisteners) unlisten();
@@ -132,17 +146,38 @@ export default function UpdatesSettings({ currentVersion, onError }: Props) {
     const context = capturePrivacyContext();
     if (!context) return;
     setInstalling(true);
+    setCancelling(false);
     setConfirming(false);
+    cancelRequest.current = null;
     try {
       await api("update_install", {
         version: status.available.version,
         confirmed: true,
         privacyGeneration: context.generation,
       });
+      // Installed. Kiwix restarts through its ordinary Quit, which can be
+      // cancelled; the button must not stay disabled if the app keeps running.
+      setInstalling(false);
+    } catch (error) {
+      // Stopping the download is the user's own choice, not a failed update.
+      if (!(await cancelRequest.current)) onError(error);
+      setInstalling(false);
+      setCancelling(false);
+      void refresh();
+    }
+  }
+
+  async function cancelDownload() {
+    if (cancelling) return;
+    setCancelling(true);
+    const request = api<boolean>("update_cancel");
+    cancelRequest.current = request.catch(() => false);
+    try {
+      const cancelled = await request;
+      if (!cancelled) setCancelling(false);
     } catch (error) {
       onError(error);
-      setInstalling(false);
-      void refresh();
+      setCancelling(false);
     }
   }
 
@@ -225,6 +260,15 @@ export default function UpdatesSettings({ currentVersion, onError }: Props) {
                 max={progress.total ?? undefined}
               />
               <span className="muted">{progressLabel(progress)}</span>
+              {progress.phase === "downloading" && (
+                <button
+                  disabled={cancelling}
+                  onClick={() => void cancelDownload()}
+                  type="button"
+                >
+                  {t("Cancel")}
+                </button>
+              )}
             </div>
           )}
           {status.available ? (

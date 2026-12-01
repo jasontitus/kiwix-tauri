@@ -153,6 +153,13 @@ pub(super) fn publish_archives(
         let retained = sources
             .get(path)
             .ok_or("Missing engine-verified torrent publication source")?;
+        // The engine's verdict covers the inode it hashed, not bytes a
+        // same-user rewrite can substitute afterwards. Every copied byte must
+        // still match the piece hashes that verdict was based on.
+        let receipt = retained
+            .receipt
+            .as_deref()
+            .ok_or("Missing engine-verified torrent piece receipt")?;
         let verified_source = crate::publication::VerifiedFile::new(
             retained.file.try_clone().map_err(display)?,
             retained.size,
@@ -162,17 +169,39 @@ pub(super) fn publish_archives(
                 "Torrent publication source is no longer the exact singly linked regular file: {e}"
             )
         })?;
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut source = verified_source.file().try_clone().map_err(display)?;
-        use std::io::{Seek, SeekFrom};
-        source.seek(SeekFrom::Start(0)).map_err(display)?;
         crate::storage::check_file_size(&record.directory, retained.size)
             .map_err(|e| format!("Cannot publish {}: {e}", path.display()))?;
         let mut magic = [0u8; 4];
-        source.read_exact(&mut magic).map_err(display)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let mut offset = 0usize;
+            while offset < magic.len() {
+                let count = source.seek_read(&mut magic[offset..], offset as u64).map_err(display)?;
+                if count == 0 {
+                    return Err(format!("{} is not a ZIM archive", path.display()));
+                }
+                offset += count;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            use std::io::{Seek, SeekFrom};
+            source.seek(SeekFrom::Start(0)).map_err(display)?;
+            source.read_exact(&mut magic).map_err(display)?;
+            source.seek(SeekFrom::Start(0)).map_err(display)?;
+        }
         if magic != [b'Z', b'I', b'M', 4] {
             return Err(format!("{} is not a ZIM archive", path.display()));
         }
-        source.seek(SeekFrom::Start(0)).map_err(display)?;
+        if !verified_source.matches_file(&source).map_err(display)? {
+            return Err(format!(
+                "Torrent publication source changed before copying: {}",
+                path.display()
+            ));
+        }
         let temp = format!(".kiwix-publish-{}", Uuid::new_v4());
         let (temporary, mut output) =
             create_publication_temporary(&record.directory, &destination, temp)?;
@@ -190,19 +219,71 @@ pub(super) fn publish_archives(
         }
         let result = (|| -> Result<(), String> {
             publication_directory_unchanged(&record.directory, &destination, &temporary.directory)?;
-            let sha256 = publication_digest(&mut source, &mut output, retained.size, stop)?;
-            // The digest records copied-output identity for crash recovery. It
-            // is not a substitute for the engine's torrent piece verification.
-            crate::publication::VerifiedFile::new(
-                source.try_clone().map_err(display)?,
-                retained.size,
-            )
-            .map_err(|e| format!("Torrent publication source changed while copying: {e}"))?;
-            output.sync_all().map_err(display)?;
+            // On Windows, `try_clone()` shares the kernel FILE_OBJECT cursor
+            // with concurrent peer `seek_read` calls; read via explicit offsets
+            // so concurrent seeding cannot shift `ReceiptReader`'s position.
+            #[cfg(windows)]
+            let mut positional = {
+                struct PositionalReader<'a> {
+                    file: &'a fs::File,
+                    offset: u64,
+                }
+                impl std::io::Read for PositionalReader<'_> {
+                    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                        use std::os::windows::fs::FileExt;
+                        let count = self.file.seek_read(buf, self.offset)?;
+                        self.offset = self.offset.saturating_add(count as u64);
+                        Ok(count)
+                    }
+                }
+                PositionalReader { file: &source, offset: 0 }
+            };
+            #[cfg(windows)]
+            let mut checked = ReceiptReader::new(&mut positional, receipt);
+            #[cfg(not(windows))]
+            let mut checked = ReceiptReader::new(&mut source, receipt);
+            let sha256 = publication_digest(&mut checked, &mut output, retained.size, stop)?;
+            checked.finish()?;
+            drop(checked);
+            // The digest records copied-output identity for crash recovery.
+            // The receipt above already bound these bytes to the engine's piece
+            // verdict; re-bind the source handle too, so a same-inode rewrite
+            // during the read cannot publish foreign bytes on platforms whose
+            // change clock is weaker than the receipt.
+            if !verified_source.matches_file(&source).map_err(display)? {
+                return Err(format!(
+                    "Torrent publication source changed while copying: {}",
+                    path.display()
+                ));
+            }
+            // Capture the copied output's identity before persisting its intent.
+            // On Unix the change stamp is taken before the sync so a same-inode
+            // rewrite during a long flush is detected; on Windows the sync runs
+            // first because flushing can touch the last-write timestamp there.
             let copied = output.metadata().map_err(display)?;
-            let verified_output =
+            #[cfg(unix)]
+            let verified_output = {
+                let verified =
+                    crate::publication::VerifiedFile::new(output.into_std(), retained.size)
+                        .map_err(display)?;
+                verified.file().sync_all().map_err(display)?;
+                verified
+            };
+            #[cfg(not(unix))]
+            let verified_output = {
+                output.sync_all().map_err(display)?;
                 crate::publication::VerifiedFile::new(output.into_std(), retained.size)
-                    .map_err(display)?;
+                    .map_err(display)?
+            };
+            // Hash the copied bytes too. A writer can modify the temporary
+            // after the source digest pass; the output identity alone would
+            // bind those foreign bytes.
+            if output_digest(verified_output.file(), retained.size)? != sha256 {
+                return Err(format!(
+                    "Torrent publication output changed while copying: {}",
+                    path.display()
+                ));
+            }
             // Sync the temporary directory entry as well as its contents before
             // recording the inode that recovery may later recognize.
             sync_publication_directory(&destination)?;
@@ -219,7 +300,7 @@ pub(super) fn publish_archives(
             }
             publication_directory_unchanged(&record.directory, &destination, &temporary.directory)?;
             store.with_acquisition_destination(&record.directory.join(name), || {
-                crate::publication::publish_verified_noreplace_in(
+                crate::publication::publish_verified_noreplace_bound_in(
                     &destination,
                     Path::new(&temporary.name),
                     Path::new(name),
@@ -633,6 +714,25 @@ pub(super) fn publication_digest(
     }
     if remaining != 0 {
         return Err("Torrent publication file was truncated".into());
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn output_digest(file: &File, size: u64) -> Result<[u8; 32], String> {
+    let mut file = file.try_clone().map_err(display)?;
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(0)).map_err(display)?;
+    let mut remaining = size;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 128 * 1024];
+    while remaining != 0 {
+        let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
+        let n = file.read(&mut buffer[..limit]).map_err(display)?;
+        if n == 0 || n as u64 > remaining {
+            return Err("Torrent publication output changed while copying".into());
+        }
+        remaining -= n as u64;
+        hasher.update(&buffer[..n]);
     }
     Ok(hasher.finalize().into())
 }

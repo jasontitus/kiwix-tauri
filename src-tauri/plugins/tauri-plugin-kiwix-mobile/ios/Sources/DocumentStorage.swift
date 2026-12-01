@@ -100,9 +100,8 @@ final class IncomingOriginalAuthority {
 // Presentation hint only. selectIncoming still revalidates the captured UIKit
 // handoff when the user acts; this does not mint or extend reading authority.
 @_cdecl("kiwix_mobile_incoming_can_open_in_place")
-public func kiwixMobileIncomingCanOpenInPlace(_ bytes: UnsafePointer<UInt8>?, _ count: Int) -> Int32 {
-  guard let bytes, count > 0, count <= 65536 else { return 0 }
-  let uri = String(decoding: UnsafeBufferPointer(start: bytes, count: count), as: UTF8.self)
+public func kiwixMobileIncomingCanOpenInPlace(_ path: UnsafePointer<CChar>?) -> Int32 {
+  guard let path, let uri = String(validatingUTF8: path), uri.utf8.count <= 65536 else { return 0 }
   return IncomingOriginalAuthority.canOpenInPlace(uri) ? 1 : 0
 }
 
@@ -572,21 +571,27 @@ func prepareExport(path: String, suggestedName: String, cancellation: WorkCancel
   }
 }
 
-func persistFolderBookmark(_ source: URL, destination: URL) throws {
-  let scoped = source.startAccessingSecurityScopedResource()
-  defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-  let bookmark = try source.bookmarkData(options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
-  let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-  let directory = support.appendingPathComponent("kiwix-provider-bookmarks", isDirectory: true)
-  try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-  let target = directory.appendingPathComponent(destination.lastPathComponent + ".bookmark")
-  let (parent, leaf) = try openOwnedParent(target.path, staging: false)
-  defer { close(parent) }
-  let output = openat(parent, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR)
-  guard output >= 0 else { throw posixFailure("create_bookmark") }
-  defer { close(output) }
-  try bookmark.withUnsafeBytes { try writeAll(output, $0, count: $0.count) }
-  guard fsync(output) == 0, fsync(parent) == 0 else { throw posixFailure("sync_failed") }
+/// Earlier builds saved a bookmark of the source folder here after every
+/// "import a folder copy". Nothing ever read one, so each was a leftover grant
+/// to a folder the person only meant to copy from. Remove exactly what that
+/// code created: `*.bookmark` entries directly inside its own directory. The
+/// directory itself goes only once it is empty, so anything unexpected stays.
+func removeUnreadFolderBookmarks(
+  in support: URL? = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+) {
+  guard let support = support else { return }
+  let url = support.appendingPathComponent("kiwix-provider-bookmarks", isDirectory: true)
+  let directory = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+  guard directory >= 0 else { return }
+  defer { close(directory) }
+  guard let children = try? FileManager.default.contentsOfDirectory(at: url,
+    includingPropertiesForKeys: nil, options: []) else { return }
+  for child in children where child.lastPathComponent.hasSuffix(".bookmark") {
+    // Without AT_REMOVEDIR this never removes a directory, and it removes a
+    // symbolic link itself rather than whatever the link names.
+    unlinkat(directory, child.lastPathComponent, 0)
+  }
+  rmdir(url.path)
 }
 
 // Authority is created only by UIDocumentPicker or the native Open-In queue.
@@ -617,6 +622,12 @@ final class ExternalDocuments {
     let device: UInt64?
     let inode: UInt64?
     let modified: Int64?
+    /// `resource` is only comparable within one boot. The UUID of a volume
+    /// built into the device, with `inode` and `modified`, names the same file
+    /// across a restart. It is absent for a removable, network or unidentified
+    /// volume, and in earlier records; a record without it never uses that
+    /// proof.
+    let volume: String?
   }
   private struct Record: Codable {
     let bookmark: Data
@@ -645,13 +656,16 @@ final class ExternalDocuments {
       if scoped { url.stopAccessingSecurityScopedResource() }
     }
   }
-  // All methods are serialized by the plugin's document worker.
+  // Protected by `lock` so long intake hashing on `hashWorker` can run
+  // concurrently with interactive acquire/release/forget on `providerWorker`.
+  private let lock = NSLock()
   private var transient: [String: Record] = [:]
   private var selectedURLs: [String: URL] = [:]
   private var leases: [String: Lease] = [:]
   private let defaults: UserDefaults
   private let newLeaseID: () -> UUID
   private let resolveBookmark: (Data) throws -> (URL, Bool)
+  private let volumeIdentity: (URL) -> (String?, Bool?)
   private let key = "kiwix.external-document-references.v1"
   init(defaults: UserDefaults = .standard,
        newLeaseID: @escaping () -> UUID = UUID.init,
@@ -660,23 +674,33 @@ final class ExternalDocuments {
          let url = try URL(resolvingBookmarkData: data, options: [.withoutUI],
                            relativeTo: nil, bookmarkDataIsStale: &stale)
          return (url, stale)
+       },
+       volumeIdentity: @escaping (URL) -> (String?, Bool?) = { url in
+         let values = try? url.resourceValues(forKeys: [.volumeUUIDStringKey, .volumeIsInternalKey])
+         return (values?.volumeUUIDString, values?.volumeIsInternal)
        }) {
     self.defaults = defaults
     self.newLeaseID = newLeaseID
     self.resolveBookmark = resolveBookmark
+    self.volumeIdentity = volumeIdentity
   }
 
+  private func locked<T>(_ body: () throws -> T) rethrows -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    return try body()
+  }
 
   private func valid(_ reference: String) throws {
     guard UUID(uuidString: reference) != nil else { throw MobileFailure("invalid_provider_reference") }
   }
-  private func persisted() -> [String: Data] {
+  private func persistedLocked() -> [String: Data] {
     defaults.dictionary(forKey: key) as? [String: Data] ?? [:]
   }
-  private func record(_ reference: String) throws -> Record {
+  private func recordLocked(_ reference: String) throws -> Record {
     try valid(reference)
     if let record = transient[reference] { return record }
-    guard let data = persisted()[reference] else { throw MobileFailure("provider_reference_revoked") }
+    guard let data = persistedLocked()[reference] else { throw MobileFailure("provider_reference_revoked") }
     return try JSONDecoder().decode(Record.self, from: data)
   }
   private func names(_ url: URL, folder: Bool) throws -> [String] {
@@ -718,9 +742,9 @@ final class ExternalDocuments {
 
   /// `expected` is the identity admitted for this part on an earlier
   /// resolution. The second element reports whether the recorded content digest
-  /// requirement is satisfied: a stale bookmark only re-hashes when the part is
-  /// no longer proven to be the same file, because a full-content read of every
-  /// part is the dominant cost of re-resolving a large archive.
+  /// requirement is satisfied. A stale resolution re-reads the whole part when
+  /// a digest was recorded, and that digest then decides; otherwise the
+  /// descriptor's identity stands in for it.
   private func identity(_ fd: Int32, source: URL, expected: PartIdentity?, stale: Bool,
                         cancellation: WorkCancellation) throws -> (identity: PartIdentity, digestSatisfied: Bool) {
     var info = stat()
@@ -729,6 +753,13 @@ final class ExternalDocuments {
     let resource = identifier.flatMap {
       try? NSKeyedArchiver.archivedData(withRootObject: $0, requiringSecureCoding: false)
     }
+    // Only a volume built into the device gets the restart-proof identity. A
+    // removable or network volume can be changed elsewhere while it is away,
+    // and its file numbers need not name one file for good, so it keeps
+    // requiring reselection once its identifier changes. A volume that does
+    // not say which it is, or reports no UUID, is treated the same way.
+    let (volumeUUID, volumeIsInternal) = volumeIdentity(source)
+    let volume = volumeIsInternal == true ? volumeUUID : nil
     let size = Int64(info.st_size)
     let device = UInt64(info.st_dev), inode = UInt64(info.st_ino)
     let modified = Int64(info.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(info.st_mtimespec.tv_nsec)
@@ -761,8 +792,10 @@ final class ExternalDocuments {
       digest = Data(hasher.finalize())
     }
     return (PartIdentity(size: size, resource: resource, digest: digest,
-                         device: device, inode: inode, modified: modified),
-            expected?.digest == nil || sameFile || digest == expected?.digest)
+                         device: device, inode: inode, modified: modified, volume: volume),
+            // A digest recomputed here is the content proof: when it differs,
+            // matching device, inode and modification time do not excuse it.
+            expected?.digest == nil || digest == expected?.digest || (digest == nil && sameFile))
   }
 
   func select(_ url: URL, folder: Bool, persistent: Bool, cancellation: WorkCancellation) throws -> ExternalSelection {
@@ -779,12 +812,16 @@ final class ExternalDocuments {
   }
   private func publish(_ url: URL, record: Record, admitted: AdmittedParts?, persistent: Bool,
                        cancellation: WorkCancellation) throws -> ExternalSelection {
-    // One reference-map read and write per selection, or per whole batch when
-    // the caller owns `stored`.
-    var stored = persistent ? persisted() : [:]
+    var added: [String: Data] = [:]
     let selection = try publish(url, record: record, admitted: admitted, persistent: persistent,
-                                stored: &stored, cancellation: cancellation)
-    if persistent { defaults.set(stored, forKey: key) }
+                                stored: &added, cancellation: cancellation)
+    if persistent, !added.isEmpty {
+      locked {
+        var stored = persistedLocked()
+        for (reference, data) in added { stored[reference] = data }
+        defaults.set(stored, forKey: key)
+      }
+    }
     return selection
   }
   /// Admits one reference. `admitted` carries part identities that were already
@@ -794,22 +831,32 @@ final class ExternalDocuments {
   private func publish(_ url: URL, record: Record, admitted: AdmittedParts?, persistent: Bool,
                        stored: inout [String: Data], cancellation: WorkCancellation) throws -> ExternalSelection {
     let reference = UUID().uuidString
-    transient[reference] = record
-    selectedURLs[reference] = url
+    locked {
+      transient[reference] = record
+      selectedURLs[reference] = url
+    }
     do {
       if let admitted = admitted {
-        transient[reference] = Record(bookmark: record.bookmark, names: record.names,
-          folder: record.folder, directory: record.directory,
-          identities: admitted.identities, archiveUUID: admitted.archiveUUID)
+        locked {
+          transient[reference] = Record(bookmark: record.bookmark, names: record.names,
+            folder: record.folder, directory: record.directory,
+            identities: admitted.identities, archiveUUID: admitted.archiveUUID)
+        }
       } else {
         // Reject nonseekable/nonregular providers before publishing a reference.
         let acquired = try acquire(reference, cancellation: cancellation)
         release(acquired.lease)
       }
-      if persistent { stored[reference] = try JSONEncoder().encode(try self.record(reference)) }
+      if persistent {
+        let finalRecord = try locked { try self.recordLocked(reference) }
+        stored[reference] = try JSONEncoder().encode(finalRecord)
+      }
       return ExternalSelection(reference: reference, displayName: record.names[0], persistent: persistent)
     } catch {
-      transient.removeValue(forKey: reference); selectedURLs.removeValue(forKey: reference)
+      locked {
+        transient.removeValue(forKey: reference)
+        selectedURLs.removeValue(forKey: reference)
+      }
       throw error
     }
   }
@@ -935,9 +982,11 @@ final class ExternalDocuments {
         }
       }
       if persistent, !added.isEmpty {
-        var stored = persisted()
-        for (reference, data) in added { stored[reference] = data }
-        defaults.set(stored, forKey: key)
+        locked {
+          var stored = persistedLocked()
+          for (reference, data) in added { stored[reference] = data }
+          defaults.set(stored, forKey: key)
+        }
       }
       return result
     } catch {
@@ -954,10 +1003,12 @@ final class ExternalDocuments {
     }
   }
   func acquire(_ reference: String, cancellation: WorkCancellation) throws -> ExternalAcquisition {
-    let record = try record(reference)
+    let (record, selected) = try locked {
+      (try recordLocked(reference), selectedURLs[reference])
+    }
     var stale = false
     let url: URL
-    if let selected = selectedURLs[reference] { url = selected }
+    if let selected { url = selected }
     else {
       (url, stale) = try resolveBookmark(record.bookmark)
     }
@@ -971,6 +1022,7 @@ final class ExternalDocuments {
     var files: [ExternalDescriptor] = []
     var identities: [PartIdentity] = []
     var uuid: Data?
+    var rebound = false
     do {
       try coordinatedRead(url, cancellation: cancellation) { readable in
         var directoryFD: Int32 = -1
@@ -1011,13 +1063,39 @@ final class ExternalDocuments {
           let checked = try self.identity(fd, source: source, expected: expected, stale: stale,
             cancellation: cancellation)
           if let expected {
-            guard expected.size == checked.identity.size,
-                  expected.resource == nil || expected.resource == checked.identity.resource,
+            let observed = checked.identity
+            // The provider's resource identifier is not stable across a
+            // restart, so the same untouched file can return a different one.
+            // That alone is not a changed part when the file is still the one
+            // admitted on built-in storage: same volume UUID, and the same
+            // inode and modification time on the descriptor opened here. A
+            // different file at this location cannot carry all three. A record
+            // without them (earlier builds, removable or network volumes) has
+            // no such proof, and neither has a provider that no longer exposes
+            // an identifier at all.
+            let sameResource = expected.resource == nil || expected.resource == observed.resource
+            let durable = expected.volume != nil && expected.inode != nil && expected.modified != nil
+            let sameNode = durable && observed.resource != nil && expected.volume == observed.volume
+              && expected.inode == observed.inode && expected.modified == observed.modified
+            guard expected.size == observed.size, sameResource || sameNode,
                   !stale || checked.digestSatisfied else {
               throw MobileFailure("provider_archive_parts_changed")
             }
+            // Rebind a part that just proved itself to this boot's identifier,
+            // and complete an earlier record, only while the provider still
+            // exposes an identifier. The recorded digest and the modification
+            // time admitted earlier are never replaced.
+            var recorded = expected
+            if expected.resource != nil, observed.resource != nil, !sameResource || !durable {
+              recorded = PartIdentity(size: observed.size, resource: observed.resource,
+                digest: expected.digest, device: observed.device, inode: observed.inode,
+                modified: expected.modified ?? observed.modified, volume: observed.volume)
+            }
+            if recorded != expected { rebound = true }
+            identities.append(recorded)
+          } else {
+            identities.append(checked.identity)
           }
-          identities.append(expected ?? checked.identity)
           if index == 0 { uuid = try self.archiveUUID(fd) }
         }
       }
@@ -1026,20 +1104,27 @@ final class ExternalDocuments {
         throw MobileFailure("provider_archive_parts_changed")
       }
       let lease = newLeaseID().uuidString
-      guard leases[lease] == nil else { throw MobileFailure("provider_lease_conflict") }
       // Only replace the persisted capability after every admitted part and the
       // archive UUID have been validated while its security scope is retained.
       let bookmark = stale ? try url.bookmarkData(options: .minimalBookmark,
         includingResourceValuesForKeys: nil, relativeTo: nil) : record.bookmark
       let refreshed = Record(bookmark: bookmark, names: record.names, folder: record.folder,
                              directory: record.directory, identities: identities, archiveUUID: uuid)
-      if (stale || record.identities == nil || record.archiveUUID == nil), persisted()[reference] != nil {
-        var stored = persisted()
-        stored[reference] = try JSONEncoder().encode(refreshed)
-        defaults.set(stored, forKey: key)
+      let encoded = (stale || rebound || record.identities == nil || record.archiveUUID == nil)
+        ? try JSONEncoder().encode(refreshed) : nil
+      try locked {
+        guard leases[lease] == nil else { throw MobileFailure("provider_lease_conflict") }
+        var stored = persistedLocked()
+        guard transient[reference] != nil || stored[reference] != nil else {
+          throw MobileFailure("provider_reference_revoked")
+        }
+        if let encoded, stored[reference] != nil {
+          stored[reference] = encoded
+          defaults.set(stored, forKey: key)
+        }
+        transient[reference] = refreshed
+        leases[lease] = Lease(reference: reference, url: url, scoped: scoped, files: files)
       }
-      transient[reference] = refreshed
-      leases[lease] = Lease(reference: reference, url: url, scoped: scoped, files: files)
       return ExternalAcquisition(lease: lease, files: files)
     } catch {
       files.forEach { close($0.fd) }
@@ -1047,12 +1132,17 @@ final class ExternalDocuments {
       throw error
     }
   }
-  func release(_ lease: String) { leases.removeValue(forKey: lease) }
+  func release(_ lease: String) {
+    let released = locked { leases.removeValue(forKey: lease) }
+    _ = released
+  }
   func forget(_ reference: String) throws {
     try valid(reference)
-    transient.removeValue(forKey: reference); selectedURLs.removeValue(forKey: reference)
-    var stored = persisted()
-    if stored.removeValue(forKey: reference) != nil { defaults.set(stored, forKey: key) }
+    locked {
+      transient.removeValue(forKey: reference); selectedURLs.removeValue(forKey: reference)
+      var stored = persistedLocked()
+      if stored.removeValue(forKey: reference) != nil { defaults.set(stored, forKey: key) }
+    }
     // Existing leases own their scope independently until the last archive drops.
   }
 }

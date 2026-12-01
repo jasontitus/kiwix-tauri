@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -472,6 +473,312 @@ final class ExternalDocumentsTests: XCTestCase {
       valid.release(first.lease)
       let recovered = try stale.acquire(selected.reference, cancellation: WorkCancellation())
       stale.release(recovered.lease)
+    }
+  }
+
+  private func storedIdentity(_ defaults: UserDefaults, _ reference: String) throws -> [String: Any] {
+    let stored = try XCTUnwrap((defaults.dictionary(forKey: key) as? [String: Data])?[reference])
+    let record = try XCTUnwrap(JSONSerialization.jsonObject(with: stored) as? [String: Any])
+    return try XCTUnwrap((record["identities"] as? [[String: Any]])?.first)
+  }
+
+  /// Rewrites the saved identity of the first part, as a later launch finds it.
+  private func rewriteStoredIdentity(_ defaults: UserDefaults, _ reference: String,
+                                     _ change: (inout [String: Any]) -> Void) throws {
+    var stored = try XCTUnwrap(defaults.dictionary(forKey: key) as? [String: Data])
+    let original = try XCTUnwrap(stored[reference])
+    var record = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+    var identities = try XCTUnwrap(record["identities"] as? [[String: Any]])
+    change(&identities[0])
+    record["identities"] = identities
+    stored[reference] = try JSONSerialization.data(withJSONObject: record)
+    defaults.set(stored, forKey: key)
+  }
+
+  /// A provider resource identifier is not stable across a device restart or a
+  /// reconnected drive. Saving a different one stands in for that restart.
+  private let anotherBoot = Data("identifier from another boot".utf8).base64EncodedString()
+
+  func testLinkedOriginalReopensAfterItsResourceIdentifierChangesAcrossRestart() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      try archive(file)
+      var before = stat()
+      XCTAssertEqual(stat(file.path, &before), 0)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      let admitted = try storedIdentity(defaults, selected.reference)
+      let resource = try XCTUnwrap(admitted["resource"] as? String, "This volume exposes no resource identifier")
+      XCTAssertNotNil(admitted["volume"], "The test volume is not built in or reports no UUID")
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = anotherBoot }
+
+      let restarted = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      let acquired = try restarted.acquire(selected.reference, cancellation: WorkCancellation())
+      var opened = stat()
+      XCTAssertEqual(fstat(try XCTUnwrap(acquired.files.first).fd, &opened), 0)
+      XCTAssertEqual(opened.st_ino, before.st_ino)
+      restarted.release(acquired.lease)
+      // The record is rebound to the identifier this boot reports, so the
+      // ordinary same-boot check applies again.
+      XCTAssertEqual(try storedIdentity(defaults, selected.reference)["resource"] as? String, resource)
+      let again = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      again.release(try again.acquire(selected.reference, cancellation: WorkCancellation()).lease)
+    }
+  }
+
+  func testChangedResourceIdentifierCannotAdmitReplacementWithSameSizeAndArchiveUUID() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      let retained = root.appendingPathComponent("retained-original")
+      // A whole-second time can be given to the replacement exactly.
+      let admittedTime = Date(timeIntervalSince1970: 1_700_000_000)
+      try archive(file)
+      try FileManager.default.setAttributes([.modificationDate: admittedTime], ofItemAtPath: file.path)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = anotherBoot }
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+      // Same name, size, archive UUID and modification time, but another file:
+      // the original is kept so its inode cannot be reused.
+      try FileManager.default.moveItem(at: file, to: retained)
+      try archive(file)
+      try FileManager.default.setAttributes([.modificationDate: admittedTime], ofItemAtPath: file.path)
+      var kept = stat()
+      var replacement = stat()
+      XCTAssertEqual(stat(retained.path, &kept), 0)
+      XCTAssertEqual(stat(file.path, &replacement), 0)
+      XCTAssertEqual(kept.st_mtimespec.tv_sec, replacement.st_mtimespec.tv_sec)
+      XCTAssertEqual(kept.st_mtimespec.tv_nsec, replacement.st_mtimespec.tv_nsec)
+      XCTAssertNotEqual(kept.st_ino, replacement.st_ino)
+      let restarted = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      XCTAssertThrowsError(try restarted.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+        XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+      }
+      XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+    }
+  }
+
+  func testChangedResourceIdentifierCannotAdmitSameSizeFileWithDifferentArchiveUUID() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      try archive(file)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = anotherBoot }
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+      try archive(file, uuid: 2)
+      let restarted = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      XCTAssertThrowsError(try restarted.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+        XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+      }
+      XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+    }
+  }
+
+  func testChangedResourceIdentifierCannotAdmitFileRewrittenInPlace() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      try archive(file)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = anotherBoot }
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+      // Same inode, size and archive UUID, but written again since admission.
+      try archive(file)
+      try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -3600)],
+        ofItemAtPath: file.path)
+      let restarted = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      XCTAssertThrowsError(try restarted.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+        XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+      }
+      XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+    }
+  }
+
+  func testChangedResourceIdentifierCannotAdmitSameFileNumberOnAnotherVolume() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      try archive(file)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      // Everything still matches except the volume the part was admitted on.
+      try rewriteStoredIdentity(defaults, selected.reference) {
+        $0["resource"] = anotherBoot; $0["volume"] = "00000000-0000-4000-8000-000000000000"
+      }
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+      let restarted = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      XCTAssertThrowsError(try restarted.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+        XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+      }
+      XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+    }
+  }
+
+  func testChangedResourceIdentifierIsRefusedOnARemovableOrUnidentifiedVolume() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      try archive(file)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      let volume = try XCTUnwrap(storedIdentity(defaults, selected.reference)["volume"] as? String,
+        "The test volume is not built in or reports no UUID")
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = anotherBoot }
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+      // The same volume UUID, inode and modification time, but the volume is
+      // not known to be built in: a drive can be changed while it is away.
+      for builtIn in [false, nil] as [Bool?] {
+        let removable = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) },
+          volumeIdentity: { _ in (volume, builtIn) })
+        XCTAssertThrowsError(try removable.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+          XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+        }
+        XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+      }
+      let internalVolume = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) },
+        volumeIdentity: { _ in (volume, true) })
+      internalVolume.release(try internalVolume.acquire(selected.reference, cancellation: WorkCancellation()).lease)
+    }
+  }
+
+  func testArchiveLinkedOnARemovableVolumeKeepsRequiringReselectionAfterItsIdentifierChanges() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      try archive(file)
+      let removable = ExternalDocuments(defaults: defaults,
+        volumeIdentity: { _ in ("11111111-2222-4333-8444-555555555555", false) })
+      let selected = try removable.select(file, folder: false, persistent: true, cancellation: WorkCancellation())
+      XCTAssertNil(try storedIdentity(defaults, selected.reference)["volume"])
+      // Within one boot the identifier still admits it, without rewriting.
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+      let sameBoot = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) },
+        volumeIdentity: { _ in ("11111111-2222-4333-8444-555555555555", false) })
+      sameBoot.release(try sameBoot.acquire(selected.reference, cancellation: WorkCancellation()).lease)
+      XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = anotherBoot }
+      let changed = defaults.dictionary(forKey: key) as? [String: Data]
+      // Even a volume that now reads as built in cannot supply the proof the
+      // record never had.
+      let stillRemovable = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) },
+        volumeIdentity: { _ in ("11111111-2222-4333-8444-555555555555", false) })
+      let nowBuiltIn = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      for reopened in [stillRemovable, nowBuiltIn] {
+        XCTAssertThrowsError(try reopened.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+          XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+        }
+        XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], changed)
+      }
+    }
+  }
+
+  func testStaleResolutionRefusesRewrittenContentEvenWithItsModificationTimeRestored() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      // A whole-second time can be restored exactly after the rewrite.
+      let admittedTime = Date(timeIntervalSince1970: 1_700_000_000)
+      try archive(file)
+      try FileManager.default.setAttributes([.modificationDate: admittedTime], ofItemAtPath: file.path)
+      var admitted = stat()
+      XCTAssertEqual(stat(file.path, &admitted), 0)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      // A provider that exposes no resource identifier binds the content of
+      // each part instead; give the record that shape.
+      let content = try Data(contentsOf: file)
+      var hasher = SHA256()
+      content.withUnsafeBytes { hasher.update(bufferPointer: $0) }
+      let digest = Data(hasher.finalize()).base64EncodedString()
+      try rewriteStoredIdentity(defaults, selected.reference) {
+        $0.removeValue(forKey: "resource"); $0["digest"] = digest
+      }
+      let unchanged = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, true) })
+      unchanged.release(try unchanged.acquire(selected.reference, cancellation: WorkCancellation()).lease)
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+
+      // Same inode, size, archive UUID and modification time; other bytes.
+      var bytes = [UInt8](repeating: 9, count: content.count)
+      bytes.replaceSubrange(0..<4, with: [0x5a, 0x49, 0x4d, 0x04])
+      bytes.replaceSubrange(8..<24, with: repeatElement(1, count: 16))
+      try Data(bytes).write(to: file)
+      try FileManager.default.setAttributes([.modificationDate: admittedTime], ofItemAtPath: file.path)
+      var rewritten = stat()
+      XCTAssertEqual(stat(file.path, &rewritten), 0)
+      XCTAssertEqual(rewritten.st_ino, admitted.st_ino)
+      XCTAssertEqual(rewritten.st_mtimespec.tv_sec, admitted.st_mtimespec.tv_sec)
+      XCTAssertEqual(rewritten.st_mtimespec.tv_nsec, admitted.st_mtimespec.tv_nsec)
+      let stale = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, true) })
+      XCTAssertThrowsError(try stale.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+        XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+      }
+      XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+    }
+  }
+
+  func testRecordWithoutRestartProofIdentityRequiresReselectionUntilItIsCompleted() throws {
+    try fixture { root, defaults in
+      let file = root.appendingPathComponent("book.zim")
+      try archive(file)
+      let selected = try ExternalDocuments(defaults: defaults).select(file, folder: false,
+        persistent: true, cancellation: WorkCancellation())
+      let resource = try XCTUnwrap(storedIdentity(defaults, selected.reference)["resource"] as? String)
+      // A record from an earlier build has only the resource identifier.
+      try rewriteStoredIdentity(defaults, selected.reference) {
+        $0.removeValue(forKey: "volume"); $0.removeValue(forKey: "inode"); $0.removeValue(forKey: "modified")
+        $0["resource"] = anotherBoot
+      }
+      let before = defaults.dictionary(forKey: key) as? [String: Data]
+      let documents = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      XCTAssertThrowsError(try documents.acquire(selected.reference, cancellation: WorkCancellation())) { error in
+        XCTAssertEqual((error as? MobileFailure)?.code, "provider_archive_parts_changed")
+      }
+      XCTAssertEqual(defaults.dictionary(forKey: key) as? [String: Data], before)
+
+      // While its identifier still matches, one ordinary reopen completes the
+      // record, and only then does it survive a changed identifier.
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = resource }
+      documents.release(try documents.acquire(selected.reference, cancellation: WorkCancellation()).lease)
+      let completed = try storedIdentity(defaults, selected.reference)
+      XCTAssertNotNil(completed["volume"])
+      XCTAssertNotNil(completed["inode"])
+      XCTAssertNotNil(completed["modified"])
+      try rewriteStoredIdentity(defaults, selected.reference) { $0["resource"] = anotherBoot }
+      let restarted = ExternalDocuments(defaults: defaults, resolveBookmark: { _ in (file, false) })
+      restarted.release(try restarted.acquire(selected.reference, cancellation: WorkCancellation()).lease)
+    }
+  }
+
+  func testUnreadFolderBookmarkCleanupRemovesOnlyItsOwnFiles() throws {
+    try fixture { root, _ in
+      let outside = root.appendingPathComponent("outside", isDirectory: true)
+      try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+      let unrelated = outside.appendingPathComponent("other.bookmark")
+      try Data("keep".utf8).write(to: unrelated)
+
+      let directory = root.appendingPathComponent("kiwix-provider-bookmarks", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+      try Data("bookmark".utf8).write(to: directory.appendingPathComponent("import.bookmark"))
+      try FileManager.default.createSymbolicLink(at: directory.appendingPathComponent("link.bookmark"),
+        withDestinationURL: unrelated)
+      let kept = directory.appendingPathComponent("notes.txt")
+      try Data("keep".utf8).write(to: kept)
+      let nested = directory.appendingPathComponent("folder.bookmark", isDirectory: true)
+      try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+
+      removeUnreadFolderBookmarks(in: root)
+      XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted(),
+        ["folder.bookmark", "notes.txt"])
+      XCTAssertEqual(try Data(contentsOf: unrelated), Data("keep".utf8))
+
+      try FileManager.default.removeItem(at: kept)
+      try FileManager.default.removeItem(at: nested)
+      removeUnreadFolderBookmarks(in: root)
+      XCTAssertFalse(FileManager.default.fileExists(atPath: directory.path))
+      removeUnreadFolderBookmarks(in: root)
+
+      // A link in place of the directory is never followed.
+      try FileManager.default.createSymbolicLink(at: directory, withDestinationURL: outside)
+      removeUnreadFolderBookmarks(in: root)
+      XCTAssertEqual(try Data(contentsOf: unrelated), Data("keep".utf8))
     }
   }
 }

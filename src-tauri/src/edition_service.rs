@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 use super::*;
 use crate::edition_updates::EditionSelection;
 
@@ -142,7 +143,7 @@ impl Service {
                     .ok_or("The edition decision is no longer available")?;
                 if let Some(id) = &intent.download_id {
                     if let Some(job) = manager.list()?.into_iter().find(|job| &job.id == id) { return value(job); }
-                    return Err("The edition transfer record is unavailable; retained files have not been changed".into());
+                    return Err("The edition transfer is no longer available; retained files have not been changed".into());
                 }
                 // Recheck the native selection at start; IPC never supplies the acquisition URL.
                 let entry = self.catalog_index.lookup(&intent.selection.source_id,&intent.selection.entry_id,intent.selection.catalog_generation)?;
@@ -263,6 +264,37 @@ impl Service {
                     retirement?;
                 }
                 value(result?)
+            }
+            "edition_discard_original" => {
+                let transaction_id = text(args,"transactionId")?.to_owned();
+                let original = self.store.read()?.edition_transactions.into_iter()
+                    .find(|transaction| transaction.id==transaction_id).ok_or("Unknown edition transaction")?.original;
+                let _sources = self.localswarm_source_mutation(Some(&original.metadata.id)).await?;
+                let sharing = self.sharing.lock().await;
+                if Self::selected_share_serves(&sharing,&original.metadata.id) || self.active_torrent_share(&original.metadata.id)?.is_some() {
+                    return Err("Stop sharing this archive before deleting its original edition".into());
+                }
+                // Held across the deletion and its record, as rollback holds it across its commit.
+                let readers = self.readers.lock().await;
+                self.ensure_window_active(label)?;
+                self.ensure_generation(args)?;
+                let trash = self.store.settings()?.trash_deleted_files;
+                let service = self.clone();
+                let result = blocking(move || service.editions.discard_original(&service.store,&transaction_id,trash)).await;
+                #[cfg(windows)]
+                let result = result.map_err(crate::storage::explain_in_use);
+                let (transaction, file) = result?;
+                drop(readers);
+                drop(sharing);
+                self.notify_library_changed();
+                // A provider original that nothing retains any more gives its grant back.
+                #[cfg(mobile)]
+                if let Some(reference) = transaction.original.source_reference.clone() {
+                    if !self.store.retains_provider_reference(&reference.reference)? {
+                        blocking(move || crate::provider_reference::forget_registered(&reference)).await?;
+                    }
+                }
+                Ok(json!({"transaction":transaction,"originalFile":file}))
             }
             _ => Err("Unknown edition operation".into()),
         }

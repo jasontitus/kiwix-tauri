@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The shell command table: `Service::dispatch_inner` routes every frontend
 //! command to its handler after window, generation and policy checks.
+#![forbid(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
 
 impl Service {
-    pub(super) async fn dispatch_inner(self: Arc<Self>, command: &str, args: Value, _update_installation: Option<tokio::sync::OwnedRwLockWriteGuard<()>>) -> Result<Value, String> {
+    pub(super) async fn dispatch_inner(self: Arc<Self>, command: &str, args: Value) -> Result<Value, String> {
         let label = args
             .get("__windowLabel")
             .and_then(Value::as_str)
@@ -35,7 +36,6 @@ impl Service {
                 | "share_torrent"
                 | "torrent_job"
                 | "torrent_metadata"
-                | "torrent_limits"
                 | "map_start"
                 | "map_cancel"
                 | "map_clear_cache"
@@ -49,9 +49,9 @@ impl Service {
                 | "localswarm_download"
                 | "localswarm_seed"
                 | "localswarm_share_all"
-                | "localswarm_hotspot_start"
                 | "edition_prepare" | "edition_download" | "edition_status"
                 | "edition_commit" | "edition_cancel" | "edition_rollback"
+                | "edition_discard_original"
         ) {
             self.normal_writable()?;
         }
@@ -79,7 +79,7 @@ impl Service {
                 if command != "update_status" {
                     self.ensure_generation(&args)?;
                 }
-                crate::update::command(self.clone(), command, &args, _update_installation).await
+                crate::update::command(self.clone(), command, &args).await
             }
             #[cfg(target_os = "android")]
             "library_files_relocate" => self.mobile_library_files_relocate(&args).await,
@@ -225,8 +225,12 @@ impl Service {
                     .unwrap_or(false);
                 #[cfg(not(desktop))]
                 let session_restored = false;
+                // The store's skipped-records notice as it stands now: leaving
+                // read-only mode can have kept the copy it asked for.
+                let mut startup_warnings = self.startup_warnings.lock().map_err(|_| "Startup warning state unavailable")?.clone();
+                startup_warnings.extend(self.store.current_load_notice()?);
                 Ok(
-                    json!({"books":books,"bookmarks":state.bookmarks,"history":state.history,"recentSearches":state.recent_searches,"tabs":state.tabs,"activeTab":state.active_tab,"activeSurface":active_surface,"sessionRestored":session_restored,"settings":state.settings,"sharing":sharing,"launchLocations":launch,"launchSearch":launch_search,"notifications":notifications,"privacyGeneration":generation,"privacyPolicyGeneration":self.privacy_policy_generation.load(Ordering::SeqCst),"referenceRevision":state.reference_revision,"referenceTransitions":state.reference_transitions,"startupWarnings":self.startup_warnings.lock().map_err(|_| "Startup warning state unavailable")?.clone()}),
+                    json!({"books":books,"bookmarks":state.bookmarks,"history":state.history,"recentSearches":state.recent_searches,"tabs":state.tabs,"activeTab":state.active_tab,"activeSurface":active_surface,"sessionRestored":session_restored,"settings":state.settings,"sharing":sharing,"launchLocations":launch,"launchSearch":launch_search,"notifications":notifications,"privacyGeneration":generation,"privacyPolicyGeneration":self.privacy_policy_generation.load(Ordering::SeqCst),"referenceRevision":state.reference_revision,"referenceTransitions":state.reference_transitions,"startupWarnings":startup_warnings}),
                 )
             }
             #[cfg(any(desktop, test))]
@@ -556,50 +560,7 @@ impl Service {
                 if book.metadata.id != id {
                     return Err("Selected file is a different archive; import it separately".into());
                 }
-                let _source_guards = self.localswarm_source_mutation(Some(&id)).await?;
-                // A selected share pins its archive handles. Hold the slot for
-                // the whole mutation (after the source guard, matching the
-                // removal path's order) so a start cannot slip between this
-                // check and the store update and then serve the old archive.
-                let sharing = self.sharing.lock().await;
-                if Self::selected_share_serves(&sharing, &id) {
-                    return Err("Stop sharing this archive before relinking it".into());
-                }
-                // Reader acquisition, authenticated writes, and principal
-                // retirement share this lock: no stale listener can commit later.
-                let mut readers = self.readers.lock().await;
-                self.ensure_window_active(&label)?;
-                let old = self.store.book(&id)?.ok_or("Unknown archive")?;
-                let mut replacement = book;
-                replacement.installation_id = store::new_installation_id();
-                replacement.added_at = old.added_at;
-                self.store.update(|state| {
-                    let existing = state
-                        .books
-                        .iter_mut()
-                        .find(|existing| {
-                            existing.metadata.id == id
-                                && existing.installation_id == old.installation_id
-                        })
-                        .ok_or("Archive installation changed while relinking")?;
-                    *existing = replacement.clone();
-                    state.reader_storage.remove(&old.installation_id);
-                    Ok(())
-                })?;
-                retire_readers(&mut readers, Some(&old.installation_id)).await?;
-                self.forget_installation(&old.installation_id);
-                self.invalidate(&id);
-                self.notify_library_changed();
-                #[cfg(mobile)]
-                {
-                    drop(readers);
-                    if let Some(reference) = old.source_reference {
-                        if !self.store.retains_provider_reference(&reference.reference)? {
-                            blocking(move || crate::provider_reference::forget_registered(&reference)).await?;
-                        }
-                    }
-                    self.mobile_apply_archive_backup_async().await?;
-                }
+                let replacement = self.relink_installation(&id, book, &label, None).await?;
                 value(replacement)
             }
             "remove_book" => {
@@ -697,10 +658,10 @@ impl Service {
                         return Err("Stop the integrity check before deleting this archive".into());
                     }
                     let spelling = self.spelling.clone();
-                    let spelling_id = id.clone();
+                    let spelling_installation = installation_id.clone();
                     // No job (or an uncancellable cache load) is not an error
                     // here; a handle that stays open is reported below.
-                    let _ = blocking(move || spelling.cancel(&spelling_id)).await;
+                    let _ = blocking(move || spelling.retire_installation(&spelling_installation)).await;
                     retire_readers(&mut readers, Some(&installation_id)).await?;
                     self.invalidate(&id);
                     if let Some(server) = sharing.as_ref() {
@@ -896,20 +857,20 @@ impl Service {
                 if prefix.len() > 512 {
                     return Err("Suggestion prefix is too long".into());
                 }
-                let state = self.store.read()?;
+                let scope: Vec<String> = self.store.books()?.into_iter()
+                    .filter(|book| book.available && requested.contains(&book.metadata.id))
+                    .map(|book| book.metadata.id)
+                    .collect();
                 let service = self.clone();
                 let request_cancel = cancel.clone();
                 let result = blocking(move || {
-                    let mut archives = Vec::new();
-                    for book in state.books.into_iter().filter(|book| {
-                        book.available && requested.contains(&book.metadata.id)
-                    }) {
-                        crate::search::check_cancel(&cancel)?;
-                        let archive = service.archive(&book.metadata.id);
-                        crate::search::check_cancel(&cancel)?;
-                        archives.push((book.metadata.id, archive));
-                    }
-                    crate::search::suggest(archives, &prefix, token.as_deref(), limit, &cancel)
+                    crate::search::suggest(
+                        &scope, &prefix, token.as_deref(), limit, &cancel,
+                        |book, cancel| {
+                            crate::search::check_cancel(cancel)?;
+                            service.archive(&scope[book])
+                        },
+                    )
                 })
                 .await?;
                 crate::search::check_cancel(&request_cancel)?;
@@ -1013,46 +974,62 @@ impl Service {
                     .unwrap_or(0.0)
                     .max(0.0);
                 let _window = self.active_window_guard(&label)?;
-                self.store.update(|state| {
-                    let id = edition_service::current_reading_reference(state, &id);
-                    if !state.settings.history_enabled {
-                        return Ok(());
-                    }
-                    if !create {
+                // A new history entry is user-visible history and writes
+                // through. A position/title refresh for an existing entry is
+                // repeatable browsing telemetry: the write is coalesced and the
+                // full snapshot broadcast is skipped unless the rendered
+                // identity actually changed.
+                let visible = if create {
+                    self.store.update(|state| {
+                        let id = edition_service::current_reading_reference(state, &id);
+                        if !state.settings.history_enabled {
+                            return Ok(false);
+                        }
+                        state.history.retain(|entry| {
+                            entry.book_id != id
+                                || (entry.path != path
+                                    && crate::server::normalize_location(&entry.path)
+                                        .map(|existing| existing != path)
+                                        .unwrap_or(true))
+                        });
+                        state.history.insert(
+                            0,
+                            HistoryEntry {
+                                id: Uuid::new_v4().to_string(),
+                                book_id: id,
+                                path,
+                                title,
+                                visited_at: now(),
+                                scroll,
+                            },
+                        );
+                        state.history.truncate(10000);
+                        Ok(true)
+                    })?
+                } else {
+                    self.store.update_browsing(|state| {
+                        let id = edition_service::current_reading_reference(state, &id);
+                        if !state.settings.history_enabled {
+                            return Ok(false);
+                        }
                         let identity = store::history_resource_identity(&path);
-                        if let Some(entry) = state.history.iter_mut()
+                        let Some(entry) = state.history.iter_mut()
                             .filter(|entry| entry.book_id == id &&
                                 store::history_resource_identity(&entry.path) == identity)
                             .max_by(|left, right| left.visited_at.cmp(&right.visited_at))
-                        {
-                            entry.path = path;
-                            entry.title = title;
-                            entry.scroll = scroll;
-                        }
-                        return Ok(());
-                    }
-                    state.history.retain(|entry| {
-                        entry.book_id != id
-                            || (entry.path != path
-                                && crate::server::normalize_location(&entry.path)
-                                    .map(|existing| existing != path)
-                                    .unwrap_or(true))
-                    });
-                    state.history.insert(
-                        0,
-                        HistoryEntry {
-                            id: Uuid::new_v4().to_string(),
-                            book_id: id,
-                            path,
-                            title,
-                            visited_at: now(),
-                            scroll,
-                        },
-                    );
-                    state.history.truncate(10000);
-                    Ok(())
-                })?;
-                self.notify_library_changed();
+                        else {
+                            return Ok(false);
+                        };
+                        let visible = entry.path != path || entry.title != title;
+                        entry.path = path;
+                        entry.title = title;
+                        entry.scroll = scroll;
+                        Ok(visible)
+                    })?
+                };
+                if visible {
+                    self.notify_library_changed();
+                }
                 Ok(Value::Null)
             }
             "close_window" => {
@@ -1068,9 +1045,7 @@ impl Service {
                 }
                 let mut readers = self.readers.lock().await;
                 let prefix = format!("{label}:");
-                let keys: Vec<_> = readers.keys()
-                    .filter(|key| key.starts_with(&prefix)).cloned().collect();
-                let retired = keys.into_iter().filter_map(|key| readers.remove(&key)).collect();
+                let retired = readers.take_matching(|key, _| key.starts_with(&prefix));
                 shutdown_readers(retired).await?;
                 drop(readers);
                 #[cfg(mobile)]
@@ -1309,7 +1284,7 @@ impl Service {
             "save_settings" => {
                 self.ensure_running()?;
                 self.ensure_window_active(&label)?;
-                let (previous, mut settings) = self.validate_settings_patch(&args)?;
+                let (previous, settings) = self.validate_settings_patch(&args)?;
                 #[cfg(any(target_os = "ios", target_os = "macos"))]
                 let notification_policy_changed = settings.completion_notifications != previous.completion_notifications
                     || settings.private_mode != previous.private_mode || settings.read_only != previous.read_only;
@@ -1403,6 +1378,7 @@ impl Service {
                 let privacy_changed = settings.private_mode != previous.private_mode
                     || settings.read_only != previous.read_only;
                 if privacy_changed {
+                    crate::maps::clear_recipe_cache();
                     self.privacy_generation
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.privacy_policy_generation.fetch_add(1, Ordering::SeqCst);
@@ -1434,10 +1410,13 @@ impl Service {
                     }
                     crash_policy?;
                 }
+                let patch = args.get("settings").and_then(Value::as_object).cloned()
+                    .unwrap_or_default();
                 let saved = self.store.update(|s| {
-                    // Generic settings forms must not replace concurrent language edits.
-                    settings.speech_preferences = s.settings.speech_preferences.clone();
-                    s.settings = settings.clone();
+                    // Merge only the submitted keys. A stale full-form snapshot
+                    // must not revert a concurrent language edit, background
+                    // policy write or another window's setting.
+                    s.settings = super::settings_with_patch(&s.settings, &patch)?;
                     Ok(())
                 });
                 // A durability error may follow a committed state replacement.
@@ -1616,7 +1595,11 @@ impl Service {
                 // configured catalog host.
                 self.ensure_window_active(&label)?;
                 self.ensure_generation(&args)?;
-                value(crate::catalog::fetch_thumbnail(text(&args, "url")?).await?)
+                value(crate::catalog::fetch_thumbnail(text(&args, "url")?, || {
+                    self.ensure_window_active(&label)?;
+                    self.ensure_generation(&args)?;
+                    Ok(())
+                }).await?)
             }
             "retry_import" => {
                 self.normal_writable()?;
@@ -1719,8 +1702,11 @@ impl Service {
                 // and cached handle, and make `archive()` refuse new opens
                 // until the files are moved; they reopen on demand afterwards.
                 // Startup recovery skips this: it runs alongside launch-time
-                // opens, and a pinned book only leaves a journaled warning.
-                // The retirement below still runs.
+                // opens. A book pinned by one fails its rename: on the same
+                // volume that move is cancelled (the warning says it was not
+                // moved and is still in its folder) rather than retried at the
+                // next launch; a destination collision keeps its journal. The
+                // retirement below still runs.
                 #[cfg(windows)]
                 let moving = if recovery {
                     None
@@ -1781,11 +1767,20 @@ impl Service {
                         Ok(result) => {
                             if let Some(errors) = result.get("errors").and_then(Value::as_array) {
                                 warnings.extend(errors.iter().map(|error| {
-                                    error
+                                    let message = error
                                         .get("error")
                                         .and_then(Value::as_str)
                                         .map(str::to_owned)
-                                        .unwrap_or_else(|| error.to_string())
+                                        .unwrap_or_else(|| error.to_string());
+                                    // Name the archive and both folders, so the
+                                    // warning says what to look at and where.
+                                    let field = |name: &str| error.get(name).and_then(Value::as_str);
+                                    match (field("title"), field("from"), field("to")) {
+                                        (Some(title), Some(from), Some(to)) => format!(
+                                            "Moving “{title}” from {from} to {to} did not finish: {message}"
+                                        ),
+                                        _ => message,
+                                    }
                                 }));
                             }
                         }
@@ -1817,6 +1812,9 @@ impl Service {
                 value(prepared)
             }
             "library_maintenance" => {
+                // Not tied to library writes: private-mode exports leave scratch
+                // too. Runs once per process, detached.
+                self.start_pdf_scratch_sweep();
                 if self.store.read_only()? || self.store.private_mode()? {
                     return Ok(Value::Null);
                 }
@@ -1824,7 +1822,10 @@ impl Service {
                 self.reconcile_completed_map().await?;
                 let _sources = self.localswarm_sources.lock().await;
                 let service = self.clone();
-                let result = blocking(move || {
+                let flipped = blocking(move || {
+                    // A security-scoped folder whose volume came back is usable
+                    // again before its books are judged missing.
+                    crate::sandbox::revive();
                     let state = service.store.read()?;
                     let availability: HashMap<_, _> = state
                         .books
@@ -1838,23 +1839,92 @@ impl Service {
                             (book.metadata.id.clone(), available)
                         })
                         .collect();
+                    // A cached handle survives a rename over its path with its
+                    // own size and mtime, so the path stays a file and nothing
+                    // flips. Compare the handle with what the path names now.
+                    // Filesystem books only: a document provider has no path to
+                    // rename over, re-acquiring one is a native call, and its
+                    // descriptors need not keep one identity between opens.
+                    let mut stale: Vec<(String, String, bool)> = service
+                        .cached_archives()
+                        .into_iter()
+                        .filter_map(|(id, installation, path, archive)| {
+                            let book = state.books.iter().find(|book| {
+                                book.metadata.id == id && book.installation_id == installation && book.path == path
+                            })?;
+                            if book.source_reference.is_some() {
+                                return None;
+                            }
+                            if availability.get(&id) != Some(&true) {
+                                return None;
+                            }
+                            let current = crate::library_files::archive_content_identity(book).ok()?;
+                            archive
+                                .content_identity()
+                                .map_or(true, |held| held != current)
+                                .then_some((id, installation, true))
+                        })
+                        .collect();
                     let changed = state
                         .books
                         .iter()
                         .any(|book| availability.get(&book.metadata.id) != Some(&book.available));
-                    if changed {
-                        service.store.update(|state| {
-                            for book in &mut state.books {
-                                if let Some(available) = availability.get(&book.metadata.id) {
-                                    book.available = *available;
-                                }
-                            }
-                            Ok(())
-                        })?;
-                        service.notify_library_changed();
+                    if !changed {
+                        return Ok(stale);
                     }
-                    let known: HashSet<_> =
-                        state.books.iter().map(|book| book.path.clone()).collect();
+                    let flipped = service.store.update(|state| {
+                        let mut flipped = Vec::new();
+                        for book in &mut state.books {
+                            if let Some(available) = availability.get(&book.metadata.id) {
+                                if book.available != *available {
+                                    flipped.push((book.metadata.id.clone(), book.installation_id.clone(), !*available));
+                                }
+                                book.available = *available;
+                            }
+                        }
+                        Ok(flipped)
+                    })?;
+                    service.notify_library_changed();
+                    stale.extend(flipped);
+                    Ok(stale)
+                }).await;
+                // A cached handle is dropped whenever its book's file went away,
+                // came back or was replaced: the next open reopens through the
+                // identity check. A listener is retired when its file went away
+                // (a removed volume's descriptors can only fail, and a deleted
+                // file's space is released only when its last descriptor
+                // closes) or was replaced, never just because it came back: a
+                // listener opened while the file was present serves it fine.
+                let mut released = Ok(());
+                if let Some(flipped) = flipped.as_ref().ok().filter(|flipped| !flipped.is_empty()) {
+                    let mut readers = self.readers.lock().await;
+                    for (id, installation, retire) in flipped {
+                        if *retire {
+                            if let Err(error) = retire_readers(&mut readers, Some(installation)).await {
+                                released = released.and(Err(error));
+                            }
+                        }
+                        self.invalidate(id);
+                    }
+                }
+                let proceed = flipped.and(released);
+                let service = self.clone();
+                let result = blocking(move || {
+                    proceed?;
+                    let state = service.store.read()?;
+                    service.sweep_spelling_cache(&state);
+                    if state.settings.monitor_directories.is_empty() {
+                        return Ok(Value::Null);
+                    }
+                    let known: HashSet<_> = state
+                        .books
+                        .iter()
+                        .map(|book| {
+                            std::fs::canonicalize(&book.path)
+                                .map(|path| path.to_string_lossy().into_owned())
+                                .unwrap_or_else(|_| book.path.clone())
+                        })
+                        .collect();
                     let mut paths = Vec::new();
                     for directory in &state.settings.monitor_directories {
                         service.store.validate_portable_directory(Path::new(directory))?;
@@ -1883,20 +1953,37 @@ impl Service {
                             {
                                 continue;
                             }
-                            let path = path
+                            let canonical = path
                                 .canonicalize()
-                                .map_err(|error| error.to_string())?
-                                .to_string_lossy()
-                                .into_owned();
-                            if !known.contains(&path) {
-                                paths.push(path);
+                                .map_err(|error| error.to_string())?;
+                            let path = canonical.to_string_lossy().into_owned();
+                            if known.contains(&path) {
+                                continue;
                             }
+                            // Skip unchanged corrupt archives recorded by live watch or a
+                            // previous maintenance scan; do not apply watch::is_settled here
+                            // so fallback scans still pick up future-mtime clock-skewed files
+                            // and immediate maintenance commands.
+                            #[cfg(desktop)]
+                            {
+                                let failures = service
+                                    .watch_failures
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner());
+                                if failures.should_skip(&canonical) {
+                                    continue;
+                                }
+                            }
+                            paths.push(path);
                         }
                     }
                     if paths.is_empty() {
                         Ok(Value::Null)
                     } else {
-                        service.import_monitored_paths(paths)
+                        let imported = service.import_monitored_paths(paths)?;
+                        #[cfg(desktop)]
+                        service.record_watch_result(&imported)?;
+                        Ok(imported)
                     }
                 })
                 .await;
@@ -1907,6 +1994,7 @@ impl Service {
             }
             "about_info" => Ok(json!({
                 "appVersion": env!("CARGO_PKG_VERSION"),
+                "buildNumber": env!("KIWIX_BUILD_COMMIT"),
                 "tauriVersion": tauri::VERSION,
                 "zimruVersion": env!("KIWIX_ZIMRU"),
                 "glassVersion": env!("KIWIX_GLASS"),
@@ -2027,24 +2115,6 @@ impl Service {
                 }
                 Ok(status)
             }
-            "localswarm_hotspot_start" => {
-                #[cfg(target_os = "android")]
-                {
-                    self.mobile_root(&label)?;
-                    self.mobile_hotspot_start().await
-                }
-                #[cfg(not(target_os = "android"))]
-                Err("Creating a Wi-Fi hotspot is only available on Android".into())
-            }
-            "localswarm_hotspot_stop" => {
-                #[cfg(target_os = "android")]
-                {
-                    self.mobile_root(&label)?;
-                    self.mobile_hotspot_stop().await.map(|_| Value::Null)
-                }
-                #[cfg(not(target_os = "android"))]
-                Ok(Value::Null)
-            }
             "localswarm_discovery" => {
                 let enabled = args.get("enabled").and_then(Value::as_bool).ok_or("Missing discovery enabled flag")?;
                 self.ensure_window_active(&label)?;
@@ -2052,7 +2122,8 @@ impl Service {
                 let mut errors = Vec::new();
                 if let Err(error) = self.localswarm_manager(None).await?.discovery(enabled).await { errors.push(error); }
                 #[cfg(mobile)]
-                if let Err(error) = self.clone().nearby_command("nearby_discover", args.clone()).await { errors.push(error); }
+                // This arm already holds the privacy read lease from `operation`.
+                if let Err(error) = self.clone().nearby_discover_leased(args.clone()).await { errors.push(error); }
                 #[cfg(target_os = "android")]
                 if let Err(error) = self.mobile_discovery_update().await { errors.push(error); }
                 if errors.is_empty() { self.localswarm_status().await } else { Err(errors.join("; ")) }
@@ -2178,7 +2249,10 @@ impl Service {
                             return Err("NEARBY_LAN_REQUIRED".into());
                         }
                     }
-                    let status = match self.nearby_library_socket(&label).await? {
+                    let socket = self.nearby_library_socket(&label).await?;
+                    #[cfg(target_os = "android")]
+                    let hosted = socket.is_some();
+                    let status = match socket {
                         Some((socket, addresses, cancel)) => manager.share_library_on_socket(name, socket, addresses, cancel).await?,
                         None => manager.share_library(name).await?,
                     };
@@ -2186,7 +2260,22 @@ impl Service {
                     self.ensure_window_active(&label)?;
                     self.ensure_generation(&args)?;
                     let descriptor = manager.library_descriptor().await.ok_or("Nearby sharing ended before it was ready")?;
+                    #[cfg(target_os = "android")]
+                    let ended = descriptor.cancel.clone();
                     self.nearby_publish_library(&label, descriptor).await?;
+                    // A share on the temporary Wi-Fi can end without Stop (an
+                    // archive changed, the listener or route ended). Its network
+                    // must not stay up, and a later plain Share all must not
+                    // find and reuse it. The release keeps a hotspot that Web
+                    // sharing, a receive or a newer share is still using.
+                    #[cfg(target_os = "android")]
+                    if hosted {
+                        let service = self.clone();
+                        tauri::async_runtime::spawn(async move {
+                            ended.cancelled().await;
+                            let _ = service.nearby_release_hotspot_if_unused().await;
+                        });
+                    }
                     value(status)
                 }.await;
                 if started.is_err() {
@@ -2279,9 +2368,10 @@ impl Service {
                         let official = self.official_catalog.lock()
                             .map_err(|_| "Official catalog state unavailable")?.lookup(&url);
                         if let Some(entry) = official {
-                            let stem = entry.name.strip_suffix(".zim").unwrap_or(&entry.name);
-                            let name = if stem.is_empty() { None } else { Some(format!("{stem}.zim")) };
-                            manager.start_official_catalog(entry.url, directory, name,
+                            // No name: as on every other platform the file is
+                            // named after the archive URL, which carries the
+                            // flavour and edition that the catalog name lacks.
+                            manager.start_official_catalog(entry.url, directory, None,
                                 Some(entry.size).filter(|size| *size > 0), acknowledgement).await?
                         } else {
                             manager.start(url, directory, file_name, expected_size, acknowledgement).await?
@@ -2397,7 +2487,7 @@ impl Service {
                 Ok(Value::Null)
             }
             "torrent_seeding" => {
-                self.writable()?;
+                self.normal_writable()?;
                 let manager = self.torrent_manager()?;
                 #[cfg(target_os = "ios")]
                 if args.get("enabled") == Some(&Value::Bool(true)) { manager.resume_admission().await?; }
@@ -2431,27 +2521,6 @@ impl Service {
                 Ok(json!(STANDARD.encode(
                     manager.torrent_metadata(text(&args, "id")?).await?
                 )))
-            }
-            "torrent_limits" => {
-                self.writable()?;
-                let download = args
-                    .get("download")
-                    .and_then(Value::as_u64)
-                    .ok_or("Missing download limit")?;
-                let upload = args
-                    .get("upload")
-                    .and_then(Value::as_u64)
-                    .ok_or("Missing upload limit")?;
-                self.torrent_manager()?.limits(download, upload).await?;
-                if let Some(manager) = self.localswarm.get() {
-                    manager.limits(download, upload);
-                }
-                self.store.update(|s| {
-                    s.settings.download_limit = download;
-                    s.settings.upload_limit = upload;
-                    Ok(())
-                })?;
-                Ok(Value::Null)
             }
             "map_catalog" => {
                 self.ensure_window_active(&label)?;
@@ -3173,7 +3242,7 @@ impl Service {
             }
             "find_updates" => self.find_edition_updates(&args, &label).await,
             "edition_prepare" | "edition_download" | "edition_status" | "edition_commit"
-                | "edition_cancel" | "edition_rollback" => self.edition_command(command, &args, &label).await,
+                | "edition_cancel" | "edition_rollback" | "edition_discard_original" => self.edition_command(command, &args, &label).await,
             _ => Err(format!("Unknown application command: {command}")),
         }
     }

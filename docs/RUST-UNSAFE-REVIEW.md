@@ -386,3 +386,109 @@ earlier 201/238 figure used a six-line lookback on the pre-change tree. Largest 
 **Verification exercised:** `cargo check --lib`, `cargo clippy --lib -- -D warnings`, `notifications::`
 (2 tests), `native_pdf` (22) and `share` (28) on macOS. Comment-only change; the callback paths themselves
 were not exercised against a live share sheet, print panel or notification center.
+
+## Final first-party pass — 2026-11-20
+
+The merged branch plus this pass leaves **129 `unsafe` matches in 27 files** (136/30 before this pass).
+This pass removed blocks that had a safe alternative available on this host:
+
+- `sandbox::real_downloads_dir` uses `nix::unistd::User::from_uid` instead of a raw `getpwuid_r` record and
+  buffer.
+- The torrent publication regression creates its FIFO with `nix::unistd::mkfifo` instead of `libc::mkfifo`.
+- `kiwix_pdf_cancel`, `kiwix_pdf_print_cancel` and `kiwix_share_cancel` are declared `safe fn` in their
+  `unsafe extern` blocks: each native implementation only looks up an opaque integer ID and is a no-op once
+  the request has finished. The calls no longer need an `unsafe` block; the ABI and native code are unchanged.
+- `kiwix_mobile_bind_local_socket` is declared `safe fn`: it takes an integer descriptor, rejects invalid
+  descriptors through checked socket calls, binds under its own lock and retains nothing. Pointer-taking
+  bridges stay `unsafe` because a safe caller could pass a dangling or unterminated pointer.
+- The iOS PDF scratch exclusion and three archive-policy imports now take a private `ffi::CPath` that borrows
+  a live `CStr`. The native bodies read the path synchronously and retain no pointer, so the imports are
+  `safe fn`; this removes four call-site blocks. Independent review confirmed the transparent ABI and lifetimes.
+- The Apple PDF start paths, the iOS incoming URI check and the Android logcat tag/message also take `CPath`.
+  Their native bodies copy or read the strings synchronously; independent review confirmed the ABI and lifetimes.
+- `kiwix_swarm_read` is `safe fn`: it takes a static callback and lends dispatch data only for the call, and the
+  Rust callback copies the bytes before returning. `start`, `write` and `listen` stay `unsafe` because their
+  blocks can capture non-`Send` data and native invokes them on another queue.
+- `WindowRef` retains and main-thread-checks the AppKit window; the share and print bridges borrow it and
+  native takes its own reference. `webkit_backdrop` builds the appearance-name strings instead of reading
+  AppKit's unsafe static pointers. `winapi-util::file::information` replaces the Windows file-identity call.
+- The Windows lib now type-checks with mingw after removing the parent `forbid` that covered native print
+  children and fixing the deletion path's spelling cancellation. It is a cross-check, not a Windows run.
+- Shared `win-security` now owns the Windows token/SID, descriptor, ACL and pipe-peer checks for the app and
+  MCP relay (44 → 16 blocks). Windows print/COM consolidation is 23 → 13; storage/JNI consolidation is 13 → 8;
+  Apple bridge consolidation is 30 → 16. The PDF installer and QUIC start/write/listen remain `unsafe`: a safe
+  caller could otherwise register a callback or block that the native side invokes with unmet preconditions.
+- Windows audit fixes: ACE header/type/size/SID bounds before the typed borrow, explicit owner alongside the DACL,
+  NUL-bounded printer names, dmSize-prefixed DEVMODEW reads, deferred print dialog after the WebView2 callback,
+  UI-thread cancellation, documented NT rename length, COM-init failure propagation and absolute volume paths.
+  GTK backend initialization inside `gtk_enumerate_printers` remains synchronous on the main thread; discovery completion/timeout is raced outside it and fails closed. The Windows capacity/filesystem queries now use the destination handle.
+
+| Metric | Before | After |
+|---|---:|---:|
+| `unsafe { … }` matches (app + relay + shared) | 136 | **73** |
+| Files containing them | 30 | **18** |
+| `unsafe impl` items | 2 | **2** |
+| Code blocks without a `SAFETY:` comment (eight-line lookback) | 97 | **0** |
+
+Every one of the 73 remaining code blocks now names its pointer, handle, lifetime or exactly-once
+invariant. The audit was completed file by file against the native counterparts; the Windows lib now
+cross-checks with mingw, while Linux comments remain source-reviewed but not compiled on this host.
+
+The remaining matches are concentrated in the Windows, Linux and Apple native ABI boundaries, with a
+small Android-only set and one prose `unsafe {}` in `lib.rs`. `storage.rs` spans the Windows and Apple
+gates; `provider_reference.rs` has one block under the shared mobile gate. All are native ABI boundaries.
+`acquisition::file_identity` now uses the already-locked `winapi-util::file::information`, and the Windows lib
+type-checks with mingw. Windows runtime behavior, Linux compilation/runtime and physical devices remain
+unverified.
+
+`lib.rs` gained one real block on 2026-11-28, next to that prose mention: the Windows-only
+`show_native_message` calls `MessageBoxW` to show a fatal startup error (or `--help`/`--version` output when
+the process has no console) before any Tauri runtime exists. It passes two owned, NUL-terminated UTF-16
+strings that outlive the call and no owner window. It type-checks for `x86_64-pc-windows-gnu` and has not
+been run on Windows.
+
+`npm run check:unsafe` (also run by the Checks workflow) enforces this census: it fails on an undocumented
+`unsafe` block or `unsafe impl`, or any per-file count above `scripts/unsafe-census-baseline.json`
+(75 blocks in 20 code files plus 2 impls). The baseline is a ceiling: reductions pass and leave headroom, so
+update it in the same change when reducing to keep the ceiling tight.
+
+`#![forbid(unsafe_code)]` is now on 140 safe modules, including archive source and search, map
+composition/manager/recipe, LocalSwarm protocol/network/library/import, acquisition HTTP metadata, updates,
+reading data, catalog indexing, connector sockets, command dispatch and timestamps. New safe modules should
+add the attribute; the census gate covers the remaining native-boundary modules.
+
+The current build's paired reader comparison at the app's 32 MiB cache is recorded in
+[the 2026-11-20 OSM runs](benchmarks/2026-11-20-osm-reader-current.md): open plus first article and the
+24-article random batch were faster than libzim on all three archives, with sub-millisecond differences in
+the two tiny-read phases. That is three macOS archives, not the full corpus or mobile targets.
+
+Cross-target check: `cargo check --lib --target aarch64-apple-ios` passes under Rust 1.99.1 with
+`DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer`. This compiles the iOS-only DNS-SD discovery,
+Apple transport, provider-descriptor and mobile-backup modules. The host `xcode-select` points at
+CommandLineTools, so the developer directory is required. This is a type check, not a device run.
+
+### Thread-safety assertion sign-off
+
+Only one type still carries a handwritten thread-safety assertion, `win_security::SecurityDescriptor` (`Send` and
+`Sync`, two items). The native object is a `SECURITY_DESCRIPTOR` allocated once by
+`ConvertStringSecurityDescriptorToSecurityDescriptorW`; the field is private to the shared Windows security crate,
+no method mutates it after construction, `CreateNamedPipeW` reads it synchronously and copies what it needs,
+and `Drop` releases it with `LocalFree`, which is safe from whichever thread drops the last owner. The
+assertions therefore add no concurrent-mutation permission: there is no `&mut` path to the descriptor.
+They are exercised by the Windows connector tests only, which were not run here.
+
+The other six assertions recorded in the 2026-11-12 inventory (`archive::Handle`,
+`localswarm::apple_transport::{RawConnection, RawListener}` and `power_activity::Token`) are gone: a
+repository search finds no `unsafe impl` outside `win-security`.
+
+## Ongoing safeguards
+
+- `check:unsafe` is a required CI gate. New files or higher per-file counts fail until the block is
+  documented and the baseline is reviewed.
+- Windows, Linux and Android type-check jobs compile the cfg-gated platform code; the Windows job
+  also checks the shared `win-security` crate and test targets.
+- Host tests exercise the safe reader, storage, torrent and sharing paths. Platform runtime checks
+  remain required for named pipes, print dialogs, DNS-SD/QUIC and document providers.
+- Keep unsafe adapters narrow and ownership-explicit. A pointer-taking bridge is not declared
+  `safe fn`; use a proof-carrying type such as `CPath` or keep the caller's `unsafe` block.
+- Re-run the reader benchmark after changes that touch archive, search or decoder paths.

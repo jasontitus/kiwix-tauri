@@ -840,13 +840,13 @@ The npm build command produces a Debian staging package and assembles the AppIma
 
 CI inspects the final image layout, content and application bundle marker before upload. Release staging audits the final AppImage before signing it. Manifest assembly authenticates downloaded bytes before auditing them. Use the npm wrapper for the supported image. An explicit raw upstream Tauri CLI AppImage uses a different layout and fails the release audit. The workflow does not publish a Flatpak.
 
-The Linux runtime/GeoClue application identifier is `org.kiwix.workbench`. Tauri's [desktop generator](https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-bundler/src/bundle/linux/freedesktop/mod.rs) names the desktop file after `productName`, not the bundle identifier or the desktop template. Therefore `src-tauri/tauri.linux.conf.json` sets the Linux-only packaging product name to `org.kiwix.workbench`, while `linux/main.desktop` keeps the displayed name `Kiwix`, sets the matching startup class, accepts associated local archive paths and `kiwix://` links through `%U`, and declares `x-scheme-handler/kiwix`. AppImage generation uses the Debian desktop template, so both Debian/AppImage and RPM template settings are supplied. macOS/Windows keep their `Kiwix` product name. The resulting Linux artifact filename starts with `org.kiwix.workbench`, and its installed desktop entry is `org.kiwix.workbench.desktop`. The workflow checks the packaged AppImage's `usr/share/applications/org.kiwix.workbench.desktop` before upload and fails on disagreement. A matching filename is necessary, not sufficient: GeoClue availability, desktop integration, and the user's location permission still need runtime validation.
+The Linux runtime application identifier is `org.kiwix.workbench`; the unreleased GeoClue location provider (`src-tauri/src/location_linux.rs`) presents the same identifier. Tauri's [desktop generator](https://github.com/tauri-apps/tauri/blob/dev/crates/tauri-bundler/src/bundle/linux/freedesktop/mod.rs) names the desktop file after `productName`, not the bundle identifier or the desktop template. Therefore `src-tauri/tauri.linux.conf.json` sets the Linux-only packaging product name to `org.kiwix.workbench`, while `linux/main.desktop` keeps the displayed name `Kiwix`, sets the matching startup class, accepts associated local archive paths and `kiwix://` links through `%U`, and declares `x-scheme-handler/kiwix`. AppImage generation uses the Debian desktop template, so both Debian/AppImage and RPM template settings are supplied. macOS/Windows keep their `Kiwix` product name. The resulting Linux artifact filename starts with `org.kiwix.workbench`, and its installed desktop entry is `org.kiwix.workbench.desktop`. The workflow checks the packaged AppImage's `usr/share/applications/org.kiwix.workbench.desktop` before upload and fails on disagreement. A matching filename is necessary, not sufficient: desktop integration still needs runtime validation. Release builds compile no Linux location provider (`src-tauri/build.rs` enables it only when a developer opts in with `KIWIX_EXPERIMENTAL_LOCATION=1` and the `experimental-location` feature, as the CI type-check does), so there is no GeoClue location fix to validate yet.
 
 ## Guarded Windows prerequisite and build
 
 The workflow's Windows job requires manual dispatch with `build_windows=true` on `main`, an approved `native-windows` environment, and a self-hosted runner labeled `Windows`, `X64`, and `kiwix-libzim-9_8`. Configure environment required reviewers; do not allow arbitrary contributors to execute code on this runner. No untrusted pull request is allowed to use it.
 
-The existing `kiwix-libzim-9_8` label selects the restricted Windows runner. Install stable Rust with `x86_64-pc-windows-msvc`, Node 22, Visual Studio release C++ tools and a matching Windows SDK. The installer resource helper packages the four checksum-pinned speech runtime DLLs and the agent connector executable. Clean-machine acceptance includes WebView2 bootstrap and offline installation behavior.
+The existing `kiwix-libzim-9_8` label selects the restricted Windows runner. The name is historical: the app no longer links libzim, so the Windows build needs no libzim SDK, and no app build step or workflow reads or verifies a `kiwix-sdk.json` manifest. Install stable Rust with `x86_64-pc-windows-msvc`, Node 22, Visual Studio release C++ tools and a matching Windows SDK. The installer resource helper packages the four checksum-pinned speech runtime DLLs and the agent connector executable. Clean-machine acceptance includes WebView2 bootstrap and offline installation behavior.
 
 Run the local build in PowerShell from the repository root.
 
@@ -874,7 +874,7 @@ Windows ARM64 (`aarch64-pc-windows-msvc`) is cross-compiled on an x64 Windows ho
 
 **Prerequisites** (Visual Studio Build Tools 2022 components):
 - `Microsoft.VisualStudio.Component.VC.Tools.ARM64`: the MSVC ARM64 compiler and libraries.
-- `Microsoft.VisualStudio.Component.VC.Llvm.Clang`: `ring` and `aws-lc-sys` compile their ARM64 Windows sources with clang.
+- `Microsoft.VisualStudio.Component.VC.Llvm.Clang`: `ring` compiles its ARM64 Windows sources with clang. AWS-LC was removed from the TLS graph.
 - The Rust target: `rustup target add aarch64-pc-windows-msvc`.
 
 **App and installer** (`build-nsis-arm64.ps1`):
@@ -897,8 +897,10 @@ platform limits and the loopback acceptance procedure are in
 ```sh
 # One long-lived keypair; keep the private key and password in the release secret store.
 npx tauri signer generate -w updater.key
-# Put the base64 contents of updater.key.pub into plugins.updater.pubkey in
-# src-tauri/tauri.conf.json. Change plugins.updater.endpoints to the real HTTPS host.
+# Set KIWIX_UPDATER_PUBLIC_KEY to the contents of updater.key.pub. Release builds take
+# the key and endpoint from the .updater-release.json overlay that
+# `node scripts/stage-update-release.mjs --configure` writes; the checked-in
+# src-tauri/tauri.conf.json keeps an empty pubkey and no endpoints.
 
 # After the notarized .app / signed Windows installer / Linux package is built:
 node scripts/make-update-manifest.mjs \
@@ -911,18 +913,21 @@ node scripts/make-update-manifest.mjs \
   --out dist/update.json
 ```
 
-The script packages a `.app` into `Kiwix.app.tar.gz`, copies or packages every
-other artifact into `--stage-dir`, reads an existing `.sig` or signs with
-`TAURI_SIGNING_PRIVATE_KEY_PATH`, and writes the static manifest atomically.
+The script packages a `.app` into `<target>-<version>-Kiwix.app.tar.gz`, copies
+every other artifact into `--stage-dir` under the same `<target>-<version>-`
+prefix, signs the staged bytes with `TAURI_SIGNING_PRIVATE_KEY_PATH`, and writes
+the static manifest atomically. It never reuses a `.sig` it finds; only
+`--no-sign --public-key <key>` takes the `.sig` next to an already packaged
+artifact, after verifying it against that key and the version.
 Every signature is created with `--app-version`, because
 `requireSignedVersion: true` rejects a manifest whose announced version differs
 from the signed version.
 
 Upload artifacts before replacing `update.json`, and keep the previous
 release's artifacts reachable. Verify the feed from the previous build before
-announcing it. The checked-in public key is a placeholder, so a build that has
-not been configured reports that updates are unavailable instead of trusting
-the wrong key.
+announcing it. The checked-in configuration has an empty public key and no
+endpoint, so a build that has not been configured reports that updates are
+unavailable instead of trusting the wrong key.
 
 macOS distribution requires a Developer ID signature and notarization (above).
 Windows requires Authenticode for the installer. Linux packages follow their
@@ -938,9 +943,9 @@ Before publication, record and perform the following on clean machines/VMs witho
 
 1. Verify the downloaded archive/installer checksum before extraction/install. A checksum detects corruption, not publisher identity; authenticate the release channel separately.
 2. On macOS, inspect each image with `otool -L` and `otool -l` (no external SDK or Cellar references), inspect `LC_BUILD_VERSION`/minimum deployment versions for every slice, and run `codesign --verify --deep --strict --verbose=2 Kiwix.app`. For a real release also run `spctl --assess --type execute --verbose=2 Kiwix.app` and `xcrun stapler validate Kiwix.app`. Test the downloaded, quarantined app on the oldest claimed macOS with no Homebrew installed. Do not turn off Gatekeeper or remove quarantine and call that release validation.
-3. On Linux, copy only the AppImage to a fresh supported Ubuntu machine without the SDK, then launch it with the SDK's `LD_LIBRARY_PATH`/`PKG_CONFIG_PATH` unset. Exercise the documented no-FUSE launch separately from a real FUSE mount. Inspect extracted ELF dependencies for unresolved libraries and check the package for obsolete native libzim/Xapian dependencies. Confirm desktop integration retains `org.kiwix.workbench.desktop`, then exercise location permission with GeoClue available; report unsupported/service-denied states honestly instead of treating a filename check as a successful location fix.
+3. On Linux, copy only the AppImage to a fresh supported Ubuntu machine without the SDK, then launch it with the SDK's `LD_LIBRARY_PATH`/`PKG_CONFIG_PATH` unset. Exercise the documented no-FUSE launch separately from a real FUSE mount. Inspect extracted ELF dependencies for unresolved libraries and check the package for obsolete native libzim/Xapian dependencies. Confirm desktop integration retains `org.kiwix.workbench.desktop`. Linux release builds compile no location provider, so GeoClue location permission cannot be exercised until that provider ships; do not treat a filename check as a successful location fix.
 4. On Windows, install in a fresh standard-user VM without the SDK directories on `PATH`. Check DLL resolution and WebView2 installation behavior, and verify the installer and executable Authenticode signatures for a signed channel. Uninstall/reinstall and verify that the installed archive association opens the application.
 5. On every target: launch from the platform launcher; open a known local ZIM through the dialog and file association; read text/images, navigate links, and run full-text search. Exercise a split ZIM, persistence after restart, library import/removal, download pause/resume, export, window close/reopen, and the actual offline behavior. For StreetZim, fetch the real HTTPS catalog, assemble a known recipe, validate/open the completed archive, restart and reopen the saved map, then demonstrate local-part reuse and offline reopening with networking disabled. Run those map checks on Windows, macOS, and Linux; a successful local fixture on one OS is not evidence for the other two. Record app and locked reader versions, OS/architecture, and results. Packaging success alone does not verify these behaviors.
 6. Publish corresponding source and dependency license notices/source offers as required by GPL and bundled dependency licenses. SDK provenance metadata alone is not a complete license-compliance package.
 
-Stable/beta publication requires an authorized release manager, appropriate repository/channel write credentials, and platform signing/notarization credentials. Upload only accepted artifacts to the intended GitHub release or other authenticated channel. No workflow here creates a release or asserts notarization without Apple's response. The in-app updater is implemented (see [UPDATE.md](UPDATE.md)), but the release manifest, public key, HTTPS endpoint and platform signing credentials must be configured with the actual publication infrastructure before advertising a channel.
+Stable/beta publication requires an authorized release manager, appropriate repository/channel write credentials, and platform signing/notarization credentials. Upload only accepted artifacts to the intended GitHub release or other authenticated channel. The only release a workflow here creates is the **draft** that the `release` job of `build.yml` assembles on a manual run with a release version (see [UPDATE.md](UPDATE.md#protected-release-workflow)); no workflow publishes a release or asserts notarization without Apple's response. The in-app updater is implemented (see [UPDATE.md](UPDATE.md)), but the release manifest, public key, HTTPS endpoint and platform signing credentials must be configured with the actual publication infrastructure before advertising a channel.

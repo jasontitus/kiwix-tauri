@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for `store`, kept beside it rather than inline.
+#![forbid(unsafe_code)]
 use super::*;
 
 #[test]
@@ -1229,6 +1230,245 @@ fn unreadable_book_records_are_skipped_and_reported() {
         >= 2);
 }
 
+/// Files beside `state.json` that hold a preserved original.
+fn preserved_copies(profile: &Profile) -> Vec<PathBuf> {
+    let mut copies: Vec<PathBuf> = fs::read_dir(&profile.0).unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.file_name().unwrap().to_string_lossy().starts_with("state.skipped-"))
+        .collect();
+    copies.sort();
+    copies
+}
+
+/// A writable profile holding one valid book and two records that are skipped.
+fn profile_with_skipped_books(profile: &Profile) -> Vec<u8> {
+    let store = Store::new(profile.0.clone()).unwrap();
+    store.update(|state| { state.books.push(fixture_book()); Ok(()) }).unwrap();
+    drop(store);
+    let mut json: serde_json::Value =
+        serde_json::from_slice(&fs::read(profile.0.join("state.json")).unwrap()).unwrap();
+    let mut broken = json["books"][0].clone();
+    broken["id"] = serde_json::json!("broken-book");
+    broken["installationId"] = serde_json::json!(new_installation_id());
+    broken["path"] = serde_json::json!("");
+    json["books"].as_array_mut().unwrap().push(broken);
+    // As a newer build would write it: an optional field this build does not know.
+    let mut newer = json["books"][0].clone();
+    newer["id"] = serde_json::json!("newer-book");
+    newer["installationId"] = serde_json::json!(new_installation_id());
+    newer["integrity"] = serde_json::json!({"futureField": true});
+    json["books"].as_array_mut().unwrap().push(newer);
+    let bytes = serde_json::to_vec_pretty(&json).unwrap();
+    fs::write(profile.0.join("state.json"), &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn skipped_records_survive_the_next_save_in_a_preserved_copy() {
+    let profile = Profile::new();
+    let original = profile_with_skipped_books(&profile);
+    let store = Store::new(profile.0.clone()).unwrap();
+    assert_eq!(store.read().unwrap().books.len(), 1);
+    // Opening keeps the file as it was and the original bytes beside it.
+    assert_eq!(fs::read(profile.0.join("state.json")).unwrap(), original);
+    let copies = preserved_copies(&profile);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(fs::read(&copies[0]).unwrap(), original);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(fs::metadata(&copies[0]).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let notice = store.load_notice().expect("the shell is told where the copy is");
+    assert!(notice.contains(&crate::storage::display_path(&copies[0])), "{notice}");
+    assert_eq!(store.current_load_notice().unwrap().as_deref(), Some(notice));
+    // An ordinary save (session autosave, window capture) drops the skipped
+    // records from state.json; the copy still has them.
+    store.update(|_| Ok(())).unwrap();
+    drop(store);
+    let saved = String::from_utf8(fs::read(profile.0.join("state.json")).unwrap()).unwrap();
+    assert!(!saved.contains("broken-book") && !saved.contains("newer-book"));
+    let kept = String::from_utf8(fs::read(&copies[0]).unwrap()).unwrap();
+    assert!(kept.contains("broken-book") && kept.contains("newer-book"));
+    // The next launch has nothing to skip: no notice, no further copy.
+    let store = Store::new(profile.0.clone()).unwrap();
+    assert!(store.load_warnings().is_empty());
+    assert_eq!(store.load_notice(), None);
+    assert_eq!(preserved_copies(&profile), copies);
+}
+
+#[test]
+fn relaunching_before_a_save_reuses_the_preserved_copy() {
+    let profile = Profile::new();
+    let original = profile_with_skipped_books(&profile);
+    drop(Store::new(profile.0.clone()).unwrap());
+    let first = preserved_copies(&profile);
+    let store = Store::new(profile.0.clone()).unwrap();
+    assert_eq!(preserved_copies(&profile), first, "one copy per original, not one per launch");
+    assert!(store.load_notice().unwrap().contains(&crate::storage::display_path(&first[0])));
+    drop(store);
+    // A partial copy under that name (an interrupted earlier launch) is never
+    // trusted or overwritten; a complete copy is written beside it.
+    fs::write(&first[0], &original[..10]).unwrap();
+    let store = Store::new(profile.0.clone()).unwrap();
+    let copies = preserved_copies(&profile);
+    assert_eq!(copies.len(), 2);
+    assert_eq!(fs::read(&first[0]).unwrap(), &original[..10]);
+    let complete: Vec<_> = copies.iter().filter(|copy| fs::read(copy).unwrap() == original).collect();
+    assert_eq!(complete.len(), 1);
+    assert!(store.load_notice().unwrap().contains(&crate::storage::display_path(complete[0])));
+}
+
+#[test]
+fn a_profile_without_skipped_records_opens_without_a_copy_or_notice() {
+    let profile = Profile::new();
+    let store = Store::new(profile.0.clone()).unwrap();
+    store.update(|state| { state.books.push(fixture_book()); Ok(()) }).unwrap();
+    drop(store);
+    let before = fs::read(profile.0.join("state.json")).unwrap();
+    let store = Store::new(profile.0.clone()).unwrap();
+    assert!(store.load_warnings().is_empty());
+    assert_eq!(store.load_notice(), None);
+    assert_eq!(fs::read(profile.0.join("state.json")).unwrap(), before);
+    assert!(preserved_copies(&profile).is_empty());
+}
+
+#[test]
+fn a_read_only_profile_with_skipped_records_is_not_written_and_says_so() {
+    let profile = Profile::new();
+    let original = profile_with_skipped_books(&profile);
+    let store = Store::new_with_mode(profile.0.clone(), true).unwrap();
+    assert_eq!(store.read().unwrap().books.len(), 1);
+    assert!(preserved_copies(&profile).is_empty());
+    assert_eq!(fs::read(profile.0.join("state.json")).unwrap(), original);
+    assert!(store.load_notice().unwrap().contains("read-only"));
+}
+
+#[test]
+fn a_copy_that_cannot_be_kept_is_reported_and_never_blocks_opening() {
+    let profile = Profile::new();
+    let original = profile_with_skipped_books(&profile);
+    // The copy fails as it would on a full disk.
+    fail_next_preserved_copy_for_test();
+    let store = Store::new(profile.0.clone()).unwrap();
+    assert_eq!(store.read().unwrap().books.len(), 1);
+    assert!(preserved_copies(&profile).is_empty());
+    assert_eq!(fs::read(profile.0.join("state.json")).unwrap(), original);
+    let notice = store.load_notice().unwrap();
+    assert!(notice.contains("could not keep a copy") && notice.contains("Injected"), "{notice}");
+    assert!(notice.contains("Back up"), "{notice}");
+}
+
+/// A profile whose saved settings are read-only, holding records that are skipped.
+fn read_only_profile_with_skipped_books(profile: &Profile) -> Vec<u8> {
+    let bytes = profile_with_skipped_books(profile);
+    let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    json["settings"]["readOnly"] = serde_json::json!(true);
+    let bytes = serde_json::to_vec_pretty(&json).unwrap();
+    fs::write(profile.0.join("state.json"), &bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn leaving_saved_read_only_mode_keeps_the_skipped_records_first() {
+    let profile = Profile::new();
+    let original = read_only_profile_with_skipped_books(&profile);
+    let store = Store::new(profile.0.clone()).unwrap();
+    assert!(store.read_only().unwrap());
+    assert!(preserved_copies(&profile).is_empty(), "a read-only load writes nothing");
+    assert!(store.current_load_notice().unwrap().unwrap().contains("Back up"));
+    store.update(|state| { state.settings.read_only = false; Ok(()) }).unwrap();
+    let copies = preserved_copies(&profile);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(fs::read(&copies[0]).unwrap(), original);
+    // The notice no longer asks for a backup: it says where the copy is.
+    let notice = store.current_load_notice().unwrap().unwrap();
+    assert!(notice.contains(&crate::storage::display_path(&copies[0])), "{notice}");
+    assert!(!notice.contains("Back up") && !notice.contains("read-only"), "{notice}");
+    // The notice as of opening is unchanged.
+    assert!(store.load_notice().unwrap().contains("Back up"));
+    let saved = String::from_utf8(fs::read(profile.0.join("state.json")).unwrap()).unwrap();
+    assert!(!saved.contains("broken-book"), "the commit itself went through");
+    // Later commits do not copy again.
+    store.update(|state| { state.settings.read_only = true; Ok(()) }).unwrap();
+    store.update(|state| { state.settings.read_only = false; Ok(()) }).unwrap();
+    assert_eq!(preserved_copies(&profile), copies);
+}
+
+#[test]
+fn leaving_read_only_mode_is_refused_while_the_copy_cannot_be_kept() {
+    let profile = Profile::new();
+    let original = read_only_profile_with_skipped_books(&profile);
+    let store = Store::new(profile.0.clone()).unwrap();
+    fail_next_preserved_copy_for_test();
+    let error = store.update(|state| { state.settings.read_only = false; Ok(()) }).unwrap_err();
+    assert!(error.contains("could not keep a copy") && error.contains("try again"), "{error}");
+    assert!(store.read_only().unwrap());
+    assert_eq!(fs::read(profile.0.join("state.json")).unwrap(), original);
+    assert!(store.current_load_notice().unwrap().unwrap().contains("Back up"), "no copy, so still asked for");
+    // Once a copy can be kept, leaving read-only succeeds.
+    store.update(|state| { state.settings.read_only = false; Ok(()) }).unwrap();
+    assert_eq!(fs::read(&preserved_copies(&profile)[0]).unwrap(), original);
+}
+
+#[test]
+fn reset_saved_windows_refuses_a_profile_another_version_saved() {
+    let profile = Profile::new();
+    fs::create_dir_all(&profile.0).unwrap();
+    let path = profile.0.join("state.json");
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "version": STATE_VERSION + 1,
+        "windows": {"main": {"tabs": [{"id": "newer-tab", "futureField": 1}]}},
+        "tabs": [{"id": "newer-tab"}],
+    })).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let error = reset_saved_windows(&profile.0).unwrap_err();
+    assert!(error.contains("different version of Kiwix"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
+#[test]
+fn mobile_loader_keeps_a_copy_before_its_migration_write() {
+    let profile = Profile::new();
+    let (_, legacy) = legacy_profile(&profile, false);
+    // A version 1 profile is rewritten while it loads; a skipped record must
+    // be preserved before that write.
+    let mut json: serde_json::Value = serde_json::from_slice(&legacy).unwrap();
+    json["bookmarks"] = serde_json::json!([{"id": "unknown-shape", "future": true}]);
+    let bytes = serde_json::to_vec(&json).unwrap();
+    let path = profile.0.join("state.json");
+    fs::write(&path, &bytes).unwrap();
+    let (_, warnings, notice) = load_mobile_state(&profile.0, &path, false, None).unwrap();
+    assert!(!warnings.is_empty());
+    let copies = preserved_copies(&profile);
+    assert_eq!(copies.len(), 1);
+    assert_eq!(fs::read(&copies[0]).unwrap(), bytes);
+    assert!(notice.unwrap().contains(&crate::storage::display_path(&copies[0])));
+    assert_ne!(fs::read(&path).unwrap(), bytes, "the migration was still written");
+}
+
+#[test]
+fn mobile_loader_refuses_another_schema_version_without_quarantining_it() {
+    let profile = Profile::new();
+    fs::create_dir_all(&profile.0).unwrap();
+    let path = profile.0.join("state.json");
+    // No sync metadata, so damage of this shape would be quarantined.
+    let value = serde_json::json!({"version": STATE_VERSION + 1, "books": [{"id": "from-a-newer-build"}]});
+    let bytes = serde_json::to_vec(&value).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let error = load_mobile_state(&profile.0, &path, false, None).expect_err("refused");
+    assert!(error.contains("different version of Kiwix"), "{error}");
+    assert!(error.contains("Install the latest version"), "{error}");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(!fs::read_dir(&profile.0).unwrap()
+        .any(|entry| entry.unwrap().file_name().to_string_lossy().starts_with("state.unreadable-")));
+    // Damage is still quarantined so the app can start.
+    fs::write(&path, b"{not json").unwrap();
+    let (state, warnings, _) = load_mobile_state(&profile.0, &path, false, None).unwrap();
+    assert!(state.books.is_empty());
+    assert_eq!(warnings, vec![crate::mobile_rebase::STATE_QUARANTINED.to_owned()]);
+}
+
 #[test]
 fn unknown_saved_window_surface_falls_back_to_library() {
     let profile = Profile::new();
@@ -2095,4 +2335,169 @@ fn history_export_refuses_an_invalid_reading_position_instead_of_writing_null() 
         "id-nan", "book", "A/Nan", "Nan", "2026-01-01T00:00:00+00:00", f64::NAN,
     )], ..State::default() };
     assert!(export_history(&state).is_err());
+}
+
+/// The history the last write actually published, decoded from disk.
+fn durable_history(profile: &Profile) -> Vec<HistoryEntry> {
+    let bytes = fs::read(profile.0.join("state.json")).unwrap();
+    serde_json::from_slice::<State>(&bytes).unwrap().history
+}
+
+#[test]
+fn browsing_refresh_coalesces_and_is_written_by_the_next_transaction() {
+    let profile = Profile::new();
+    let store = Store::new(profile.0.clone()).unwrap();
+    store
+        .update(|state| {
+            state.history = vec![exported_history(
+                "visit", "book", "A/One", "One", "2026-01-01T00:00:00+00:00", 0.0,
+            )];
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(durable_history(&profile)[0].scroll, 0.0);
+    // A position refresh is applied immediately and written at most once per
+    // window, so the file keeps the previous offset while the live state is current.
+    store
+        .update_browsing(|state| {
+            state.history[0].scroll = 120.0;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.read().unwrap().history[0].scroll, 120.0);
+    assert_eq!(durable_history(&profile)[0].scroll, 0.0);
+    store
+        .update_browsing(|state| {
+            state.history[0].scroll = 240.0;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(durable_history(&profile)[0].scroll, 0.0);
+    // Any explicit transaction carries the pending delta with the rest.
+    store
+        .update(|state| {
+            state.settings.zoom = 1.25;
+            Ok(())
+        })
+        .unwrap();
+    let durable = durable_history(&profile);
+    assert_eq!(durable.len(), 1);
+    assert_eq!(durable[0].scroll, 240.0);
+    assert_eq!(durable[0].title, "One");
+}
+
+#[test]
+fn flush_browsing_writes_the_pending_position_once() {
+    let profile = Profile::new();
+    let store = Store::new(profile.0.clone()).unwrap();
+    store
+        .update(|state| {
+            state.history = vec![exported_history(
+                "visit", "book", "A/One", "One", "2026-01-01T00:00:00+00:00", 0.0,
+            )];
+            Ok(())
+        })
+        .unwrap();
+    assert!(!store.flush_browsing().unwrap(), "nothing is outstanding yet");
+    store
+        .update_browsing(|state| {
+            state.history[0].scroll = 99.0;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(durable_history(&profile)[0].scroll, 0.0);
+    assert!(store.flush_browsing().unwrap());
+    assert_eq!(durable_history(&profile)[0].scroll, 99.0);
+    assert!(!store.flush_browsing().unwrap(), "the delta was written");
+}
+
+#[test]
+fn private_mode_flushes_pending_browsing_before_cutover() {
+    let profile = Profile::new();
+    let store = Store::new(profile.0.clone()).unwrap();
+    store
+        .update(|state| {
+            state.history = vec![exported_history(
+                "visit", "book", "A/One", "One", "2026-01-01T00:00:00+00:00", 0.0,
+            )];
+            Ok(())
+        })
+        .unwrap();
+    store
+        .update_browsing(|state| {
+            state.history[0].scroll = 50.0;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(durable_history(&profile)[0].scroll, 0.0);
+    store.set_runtime_mode(true, false).unwrap();
+    // Entering private mode preserves the pre-private browsing delta instead of
+    // erasing an acknowledged scroll position.
+    assert_eq!(durable_history(&profile)[0].scroll, 50.0);
+    assert!(!store.flush_browsing().unwrap());
+    assert_eq!(durable_history(&profile)[0].scroll, 50.0);
+    store.set_runtime_mode(false, false).unwrap();
+    assert_eq!(store.read().unwrap().history[0].scroll, 50.0);
+}
+
+#[cfg(desktop)]
+#[test]
+fn startup_hint_matches_the_policy_and_theme_readers() {
+    let profile = Profile::new();
+    fs::create_dir_all(&profile.0).unwrap();
+    let path = profile.0.join("state.json");
+    for document in [
+        br#"{"settings":{"theme":"dark","readOnly":true}}"#.as_slice(),
+        br#"{"settings":{"theme":"chartreuse"}}"#.as_slice(),
+        br#"{"settings":{"readOnly":"yes"}}"#.as_slice(),
+        b"not json".as_slice(),
+        b"[]".as_slice(),
+    ] {
+        fs::write(&path, document).unwrap();
+        let hint = startup_hint(&profile.0);
+        assert_eq!(hint.theme, saved_theme_hint(&profile.0), "{document:?}");
+        assert_eq!(hint.read_only, saved_desktop_read_only(&profile.0), "{document:?}");
+        assert_eq!(hint.bytes.is_some(), hint.read_only.is_ok(), "{document:?}");
+        assert_eq!(hint.identity.is_some(), hint.bytes.is_some(), "{document:?}");
+    }
+    fs::write(&path, br#"{"settings":{"theme":"dark"}}"#).unwrap();
+    let hint = startup_hint(&profile.0);
+    let identity = hint.identity.clone().unwrap();
+    fs::write(&path, br#"{"settings":{"theme":"light"}}"#).unwrap();
+    assert_ne!(state_identity(&profile.0).as_ref(), Some(&identity));
+    fs::remove_file(&path).unwrap();
+    let hint = startup_hint(&profile.0);
+    assert_eq!(hint.theme, None);
+    assert_eq!(hint.read_only, Ok(false));
+    assert!(hint.bytes.is_none());
+}
+
+#[cfg(desktop)]
+#[test]
+fn the_store_opens_the_profile_from_the_startup_hint_bytes() {
+    let profile = Profile::new();
+    let store = Store::new(profile.0.clone()).unwrap();
+    store
+        .update(|state| {
+            state.settings.zoom = 1.75;
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let bytes = startup_hint(&profile.0).bytes.expect("startup inspected the profile");
+    assert_eq!(
+        Store::new_with_mode_checked(profile.0.clone(), false, Some(bytes))
+            .unwrap()
+            .read()
+            .unwrap()
+            .settings
+            .zoom,
+        1.75
+    );
+    // The handed-over bytes are authoritative: startup never re-reads the file.
+    let error = match Store::new_with_mode_checked(profile.0.clone(), false, Some(b"not json".to_vec())) {
+        Ok(_) => panic!("preloaded bytes must be decoded, not ignored"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("Cannot parse"), "{error}");
 }

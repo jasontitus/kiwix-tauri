@@ -72,7 +72,7 @@ impl Directory {
         };
         let dir = self.dir.open_dir_nofollow(DIRECTORY).map_err(err)?;
         #[cfg(windows)]
-        if created { windows_acl::restrict_directory(&dir)?; }
+        if created { restrict_directory(&dir)?; }
         check_directory(&dir)?;
         let metadata = dir.dir_metadata().map_err(err)?;
         let result = Self { path: self.path.join(DIRECTORY), dir, metadata };
@@ -122,9 +122,41 @@ fn check_file_metadata(metadata: &Metadata) -> Result<(), String> {
     Ok(())
 }
 #[cfg(windows)]
-fn check_profile(dir: &Dir) -> Result<(), String> { windows_acl::check_directory(dir, true) }
+fn directory_handle(dir: &Dir, writable: bool, owner: bool) -> Result<cap_std::fs::File, String> {
+    use cap_std::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No)
+        .access_mode(0x0002_0000 | if writable { 0x0004_0000 } else { 0 }
+            | if owner { 0x0008_0000 } else { 0 })
+        .custom_flags(0x0220_0000).share_mode(1 | 2 | 4);
+    dir.open_with(".", &options).map_err(err)
+}
 #[cfg(windows)]
-fn check_directory(dir: &Dir) -> Result<(), String> { windows_acl::check_directory(dir, false) }
+fn check_profile(dir: &Dir) -> Result<(), String> {
+    let handle = directory_handle(dir, false, false)?;
+    win_security::check_private_handle(&handle, true, true).map_err(err)
+}
+#[cfg(windows)]
+fn check_directory(dir: &Dir) -> Result<(), String> {
+    let handle = directory_handle(dir, false, false)?;
+    win_security::check_private_handle(&handle, false, true).map_err(err)
+}
+#[cfg(windows)]
+fn restrict_directory(dir: &Dir) -> Result<(), String> {
+    let handle = directory_handle(dir, true, false)?;
+    match win_security::restrict_handle(&handle, true) {
+        Ok(()) => Ok(()),
+        Err(first) => {
+            let first = err(first);
+            let owner = directory_handle(dir, true, true)?;
+            win_security::restrict_handle(&owner, true).map_err(|_| first)
+        }
+    }
+}
+#[cfg(windows)]
+fn restrict_file(file: &cap_std::fs::File) -> Result<(), String> {
+    win_security::restrict_file(file).map_err(err)
+}
 #[cfg(not(any(unix, windows)))]
 fn check_profile(_: &Dir) -> Result<(), String> { Err(err("this platform has no supported private-file permission implementation")) }
 #[cfg(not(any(unix, windows)))]
@@ -148,7 +180,7 @@ fn existing(directory: &Directory) -> Result<Option<Identity>, String> {
     check_file_metadata(&opened)?;
     if !same(&before, &opened) { return Err(err("identity changed while opening")); }
     #[cfg(windows)]
-    windows_acl::check_file(&file)?;
+    win_security::check_private_handle(&file, false, false).map_err(err)?;
     let mut identity = Identity { secret: Zeroizing::new(vec![0; KEY_LEN]), public: [0; KEY_LEN] };
     file.read_exact(&mut identity.secret).map_err(err)?;
     file.read_exact(&mut identity.public).map_err(err)?;
@@ -208,7 +240,7 @@ fn load_or_create_before_publish(data_dir: &Path, before_publish: impl FnOnce())
     { use cap_std::fs::OpenOptionsExt; options.access_mode(0xc006_0000).custom_flags(0x0020_0000).share_mode(1 | 4); }
     let mut file = directory.dir.open_with(&pending, &options).map_err(err)?;
     #[cfg(windows)]
-    windows_acl::restrict_file(&file)?;
+    restrict_file(&file)?;
     crate::mobile_backup::exclude_payload(&file, &directory.path.join(&pending))?;
     file.write_all(identity.secret_key()).map_err(err)?;
     file.write_all(identity.public_key()).map_err(err)?;
@@ -243,151 +275,11 @@ fn load_or_create_before_publish(data_dir: &Path, before_publish: impl FnOnce())
 // file owner, LocalSystem and Builtin Administrators may hold allow entries.
 #[cfg(windows)]
 pub(crate) fn check_cache_directory_access(dir: &Dir) -> Result<(), String> {
-    windows_acl::check_directory(dir, true)
+    check_profile(dir)
 }
 #[cfg(windows)]
 pub(crate) fn check_cache_file_access(file: &cap_std::fs::File) -> Result<(), String> {
-    windows_acl::check(file, true, false)
-}
-
-#[cfg(windows)]
-mod windows_acl {
-    use super::{err, Dir, OpenOptions};
-    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-    use cap_std::fs::{File, OpenOptionsExt};
-    use std::{ffi::c_void, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle}};
-    use windows::{
-        core::{BOOL, PCWSTR, PWSTR},
-        Win32::{
-            Foundation::{HANDLE, HLOCAL, LocalFree},
-            Security::{
-                Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-                    GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT},
-                EqualSid, GetAce, GetSecurityDescriptorControl, GetSecurityDescriptorDacl,
-                GetTokenInformation, IsWellKnownSid, ACL, ACCESS_ALLOWED_ACE, PSID,
-                PSECURITY_DESCRIPTOR, TOKEN_USER, TokenUser, TOKEN_QUERY,
-                DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-                PROTECTED_DACL_SECURITY_INFORMATION, SE_DACL_PROTECTED,
-                WinLocalSystemSid, WinBuiltinAdministratorsSid,
-            },
-            System::Threading::{GetCurrentProcess, OpenProcessToken},
-        },
-    };
-
-    struct Allocation(*mut c_void);
-    impl Drop for Allocation {
-        fn drop(&mut self) {
-            if !self.0.is_null() { unsafe { let _ = LocalFree(Some(HLOCAL(self.0))); } }
-        }
-    }
-    struct User { storage: Vec<usize> }
-    impl User {
-        fn current() -> Result<Self, String> {
-            let mut raw = HANDLE::default();
-            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw).map_err(err)?; }
-            let token = unsafe { OwnedHandle::from_raw_handle(raw.0) };
-            let mut required = 0;
-            unsafe { let _ = GetTokenInformation(HANDLE(token.as_raw_handle()), TokenUser, None, 0, &mut required); }
-            if required == 0 || required > 64 * 1024 { return Err(err("could not determine the Windows user SID")); }
-            let mut storage = vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
-            unsafe {
-                GetTokenInformation(HANDLE(token.as_raw_handle()), TokenUser,
-                    Some(storage.as_mut_ptr().cast()), required, &mut required).map_err(err)?;
-            }
-            Ok(Self { storage })
-        }
-        fn sid(&self) -> PSID { unsafe { (*(self.storage.as_ptr().cast::<TOKEN_USER>())).User.Sid } }
-        fn text(&self) -> Result<String, String> {
-            let mut text = PWSTR::null();
-            unsafe { ConvertSidToStringSidW(self.sid(), &mut text).map_err(err)?; }
-            let _allocation = Allocation(text.0.cast());
-            unsafe { text.to_string().map_err(err) }
-        }
-    }
-    fn directory_handle(dir: &Dir, writable: bool) -> Result<File, String> {
-        let mut options = OpenOptions::new();
-        options.read(true).follow(FollowSymlinks::No)
-            .access_mode(0x0002_0000 | if writable { 0x0004_0000 } else { 0 })
-            .custom_flags(0x0220_0000).share_mode(1 | 2 | 4);
-        dir.open_with(".", &options).map_err(err)
-    }
-    fn restrict(file: &File, directory: bool) -> Result<(), String> {
-        let user = User::current()?;
-        let inheritance = if directory { "OICI" } else { "" };
-        let sddl: Vec<u16> = format!("D:P(A;{inheritance};FA;;;{})", user.text()?)
-            .encode_utf16().chain(Some(0)).collect();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(PCWSTR(sddl.as_ptr()), 1, &mut descriptor, None).map_err(err)?;
-        }
-        let _allocation = Allocation(descriptor.0);
-        let mut present = BOOL::default();
-        let mut defaulted = BOOL::default();
-        let mut dacl = std::ptr::null_mut();
-        unsafe {
-            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted).map_err(err)?;
-            if !present.as_bool() || dacl.is_null() { return Err(err("Windows private DACL is unavailable")); }
-            SetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                None, None, Some(dacl), None).ok().map_err(err)?;
-        }
-        check(file, false, directory)
-    }
-    pub(super) fn restrict_directory(dir: &Dir) -> Result<(), String> {
-        restrict(&directory_handle(dir, true)?, true)
-    }
-    pub(super) fn restrict_file(file: &File) -> Result<(), String> { restrict(file, false) }
-    pub(super) fn check_directory(dir: &Dir, profile: bool) -> Result<(), String> {
-        check(&directory_handle(dir, false)?, profile, true)
-    }
-    pub(super) fn check_file(file: &File) -> Result<(), String> { check(file, false, false) }
-
-    pub(super) fn check(file: &File, profile: bool, directory: bool) -> Result<(), String> {
-        let user = User::current()?;
-        let mut owner = PSID::default();
-        let mut dacl: *mut ACL = std::ptr::null_mut();
-        let mut descriptor = PSECURITY_DESCRIPTOR::default();
-        unsafe {
-            GetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                Some(&mut owner), None, Some(&mut dacl), None, Some(&mut descriptor)).ok().map_err(err)?;
-        }
-        let _allocation = Allocation(descriptor.0);
-        unsafe {
-            if owner.0.is_null() || EqualSid(owner, user.sid()).is_err() || dacl.is_null() || (*dacl).AceCount == 0 {
-                return Err(err("Windows identity storage must be owned by this user with a restrictive DACL"));
-            }
-            if !profile {
-                let mut control = 0u16;
-                let mut revision = 0;
-                GetSecurityDescriptorControl(descriptor, &mut control, &mut revision).map_err(err)?;
-                if control & SE_DACL_PROTECTED.0 == 0 || (*dacl).AceCount != 1 {
-                    return Err(err("Windows identity storage must have a protected, single-user DACL"));
-                }
-            }
-            for index in 0..u32::from((*dacl).AceCount) {
-                let mut raw = std::ptr::null_mut();
-                GetAce(dacl, index, &mut raw).map_err(err)?;
-                if raw.is_null() { return Err(err("Windows identity storage has an invalid ACE")); }
-                let ace = &*raw.cast::<ACCESS_ALLOWED_ACE>();
-                // Reject callback/object/deny ACEs rather than interpreting arbitrary ACLs.
-                if ace.Header.AceType != 0 { return Err(err("Windows identity storage has an unexpected ACE type")); }
-                let sid = PSID(std::ptr::addr_of!(ace.SidStart).cast_mut().cast());
-                let own = EqualSid(sid, user.sid()).is_ok();
-                if profile {
-                    // Standard private Windows profiles also grant the two OS administrators.
-                    if !own && !IsWellKnownSid(sid, WinLocalSystemSid).as_bool()
-                        && !IsWellKnownSid(sid, WinBuiltinAdministratorsSid).as_bool() {
-                        return Err(err("Windows profile grants access to another user or group"));
-                    }
-                } else if !own || ace.Mask != 0x001f_01ff
-                    || ace.Header.AceFlags != if directory { 3 } else { 0 } {
-                    return Err(err("Windows identity permissions are not current-user-only full control"));
-                }
-            }
-        }
-        Ok(())
-    }
+    win_security::check_private_handle(file, true, false).map_err(err)
 }
 
 #[cfg(test)]
@@ -621,39 +513,15 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_broad_dacl_is_rejected_without_repair_or_clobber() {
-        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-        use windows::Win32::{
-            Foundation::{HANDLE, HLOCAL, LocalFree},
-            Security::{
-                Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SE_FILE_OBJECT},
-                ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
-                GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
-            },
-        };
+        use std::os::windows::fs::OpenOptionsExt;
         for relative in [PathBuf::new(), PathBuf::from(DIRECTORY), PathBuf::from(DIRECTORY).join(KEY_FILE)] {
             let profile = OwnedProfile::new();
             load_or_create(&profile.profile).unwrap();
             let original = Zeroizing::new(fs::read(profile.key()).unwrap());
             let file = fs::OpenOptions::new().read(true).access_mode(0x0006_0000)
                 .custom_flags(0x0220_0000).open(profile.profile.join(relative)).unwrap();
-            let mut descriptor = PSECURITY_DESCRIPTOR::default();
-            let mut present = windows::core::BOOL::default();
-            let mut defaulted = windows::core::BOOL::default();
-            let mut dacl: *mut ACL = std::ptr::null_mut();
-            unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    windows::core::w!("D:P(A;;FA;;;WD)"), 1, &mut descriptor, None).unwrap();
-                let parsed = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
-                if let Err(error) = parsed {
-                    let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-                    panic!("Reading test security descriptor: {error}");
-                }
-                let changed = SetSecurityInfo(HANDLE(file.as_raw_handle()), SE_FILE_OBJECT,
-                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                    None, None, Some(dacl), None);
-                let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-                changed.ok().unwrap();
-            }
+            let descriptor = win_security::SecurityDescriptor::from_sddl("D:P(A;;FA;;;WD)").unwrap();
+            win_security::set_dacl(&file, &descriptor, None).unwrap();
             drop(file);
             assert!(load_or_create(&profile.profile).is_err());
             assert!(fs::read(profile.key()).unwrap().as_slice() == original.as_slice());

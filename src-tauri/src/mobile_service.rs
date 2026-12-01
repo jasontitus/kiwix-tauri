@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#![forbid(unsafe_code)]
 use super::*;
 use crate::mobile::{self, BackgroundRequest, IncomingRequest};
 #[cfg(target_os = "android")]
@@ -201,20 +202,14 @@ impl Service {
             return Ok(());
         }
         #[cfg(target_os = "android")]
-        if matches!(command, "localswarm_status" | "localswarm_hotspot_stop")
+        if command == "localswarm_status"
             && self.hotspot.lock().is_ok_and(|hotspot| matches!(
                 hotspot.phase(), crate::hotspot::HotspotPhase::Starting | crate::hotspot::HotspotPhase::Active))
         {
             // A user-initiated hotspot start is crossing the Android permission
             // dialog (or Samsung's own hotspot warning Activity). The native
-            // start owns the continuation, so the UI may observe or stop that
-            // hotspot; no other command is reopened by this exception.
-            return Ok(());
-        }
-        #[cfg(target_os = "android")]
-        if command == "localswarm_hotspot_start"
-            && self.hotspot.lock().is_ok_and(|hotspot| hotspot.phase() == crate::hotspot::HotspotPhase::Starting)
-        {
+            // start owns the continuation, so the UI may observe that hotspot;
+            // no other command is reopened by this exception.
             return Ok(());
         }
         if matches!(command, "sensor_location" | "sensor_consent") {
@@ -368,6 +363,10 @@ impl Service {
     pub(crate) fn mobile_audio_event(self: &Arc<Self>, payload: &Value) {
         let Some(event) = payload.get("event").and_then(Value::as_str) else { return; };
         if !matches!(event, "interruption-began" | "route-unavailable" | "session-failed") { return; }
+        if let Some(id) = payload.get("sessionId").and_then(Value::as_str) {
+            let action = if event == "session-failed" { "stop" } else { "pause" };
+            self.mobile_speech_action(json!({"action": action, "sessionId": id}));
+        }
         self.mobile.reader_audible.store(false, Ordering::SeqCst);
         self.mobile.reader_picture_in_picture.store(false, Ordering::SeqCst);
         let service = self.clone();
@@ -382,7 +381,11 @@ impl Service {
         let _serial = self.mobile.serial.lock().await;
         if self.mobile_active() || self.mobile_reader_media_retains() || self.mobile_speech_retained() { return; }
         if !self.mobile.media_retained.swap(false, Ordering::SeqCst) { return; }
+        // A whole-archive verification must not hold the backgrounded app's
+        // retirement writer: it fails as cancelled and is offered again.
+        let import_cutover = super::ImportCutover::begin(self.as_ref());
         let _mode = self.privacy_gate.write().await;
+        drop(import_cutover);
         self.privacy_generation.fetch_add(1, Ordering::SeqCst);
         if let Err(error) = retire_readers(&mut *self.readers.lock().await, None).await {
             mobile::error(&self, "media-reader-retirement", error);
@@ -1086,40 +1089,32 @@ impl Service {
         }
         Ok(true)
     }
-    fn mobile_import_batch(&self,paths:Vec<String>,receipt:Option<&str>)->Result<Value,String> {
+    async fn mobile_import_batch(self: &Arc<Self>,paths:Vec<String>,receipt:Option<String>,label:&str)->Result<Value,String> {
         self.normal_writable()?;
         let paths=crate::library_files::mobile_primary_archives(paths)?;
         if paths.is_empty() {return Err("Incoming batch contains no complete archive".into());}
-        let mut books=Vec::with_capacity(paths.len());
-        let mut errors=Vec::new();
-        for path in paths {
-            match load_book(&path,true,false) {
-                Ok(book)=>books.push(book),
-                Err(error)=>errors.push(json!({"path":path,"error":error})),
-            }
+        let result=self.admit_intake_batch(paths,receipt,label).await?;
+        if result.get("errors").and_then(Value::as_array).is_some_and(|errors|errors.is_empty()) {
+            let service=self.clone();
+            blocking(move || service.mobile_apply_archive_backup()).await?;
         }
-        if !errors.is_empty() {return Ok(json!({"books":[],"errors":errors}));}
-        let identities=books.iter().map(|book|(book.path.clone(),book.metadata.id.clone())).collect::<HashMap<_,_>>();
-        let paths=books.iter().map(|book|book.path.clone()).collect::<Vec<_>>();
-        let (books,duplicates)=match self.admit_incoming_books(books,receipt) {
-            Ok(result)=>result,
-            Err(error)=>return Ok(json!({"books":[],"errors":paths.into_iter().map(|path|json!({"path":path,"error":&error})).collect::<Vec<_>>()})),
-        };
-        for path in duplicates {
-            let Some(uuid)=identities.get(&path) else { continue };
-            if let Err(error)=crate::library_files::remove_duplicate_intake_copy(&path,uuid) {
-                eprintln!("Kiwix mobile intake: removing duplicate copy {path} failed: {error}");
-            }
-        }
-        self.mobile_apply_archive_backup()?;
-        Ok(json!({"books":books.iter().map(Book::shell_value).collect::<Vec<_>>(),"errors":[]}))
+        Ok(result)
     }
     pub(super) async fn mobile_command(self: Arc<Self>, command: &str, args: Value, label: &str) -> Result<Value, String> {
         self.mobile_root(label)?;
         match command {
-            #[cfg(target_os = "ios")]
+            // iOS reports Dynamic Type; Android reports the system font scale in
+            // the same shape, for the shell's large-text layout only.
             "mobile_dynamic_type_state" => {
                 return self.mobile_call("dynamicTypeState", json!({})).await;
+            }
+            #[cfg(target_os = "android")]
+            "mobile_apply_theme" => {
+                // The theme the shell is showing tints the strips behind the
+                // transparent status and navigation bars, nothing else.
+                let theme = text(&args,"theme")?;
+                if !matches!(theme, "system" | "light" | "dark") { return Err("Invalid theme".into()); }
+                return self.mobile_call("applyTheme", json!({"theme":theme})).await;
             }
             #[cfg(target_os = "android")]
             "mobile_apply_locale" => {
@@ -1223,7 +1218,22 @@ impl Service {
                 self.normal_writable()?;
                 let root = self.mobile_staging()?;
                 let directory = command == "mobile_pick_directory_copy";
-                let result = self.mobile_documents(if directory {"pickLibraryDirectoryCopy"} else {"pickArchiveCopies"}, json!({"destinationDirectory":root,"labels":self.mobile_labels(if directory {"Import a folder copy"} else {"Import a managed copy"})?})).await?;
+                let result = match self.mobile_documents(if directory {"pickLibraryDirectoryCopy"} else {"pickArchiveCopies"}, json!({"destinationDirectory":root,"labels":self.mobile_labels(if directory {"Import a folder copy"} else {"Import a managed copy"})?})).await {
+                    Ok(result) => result,
+                    Err(error) => {
+                        // The native side removes what it staged before it
+                        // rejects. Drop this attempt's directory as well:
+                        // remove_dir only ever removes an empty directory, so
+                        // anything native could not delete stays in place.
+                        let _ = std::fs::remove_dir(&root);
+                        // A recreated Activity also destroyed the WebView that
+                        // asked, so the reloaded shell is told instead.
+                        if error.contains("ACTIVITY_RECREATED") {
+                            self.note_startup_warning(crate::user_error::plain(&error));
+                        }
+                        return Err(error);
+                    }
+                };
                 if result.get("cancelled").and_then(Value::as_bool).ok_or("Native picker did not return cancellation state")? { return Ok(if directory {Value::Null} else {json!([])}); }
                 let paths = strings(&result,"paths")?;
                 crate::library_files::mobile_import_paths(&root, paths.iter().map(String::as_str))?;
@@ -1294,12 +1304,21 @@ impl Service {
                     return Ok(json!({"books":[],"errors":[]}));
                 }
                 let root = self.mobile_staging()?;
-                let response = self.mobile_documents("copyIncomingArchives",json!({"uris":uris,"destinationDirectory":root,"labels":self.mobile_labels("Import a managed copy")?})).await?;
+                let response = match self.mobile_documents("copyIncomingArchives",json!({"uris":uris,"destinationDirectory":root,"labels":self.mobile_labels("Import a managed copy")?})).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        // As above: only this attempt's empty directory is removed.
+                        let _ = std::fs::remove_dir(&root);
+                        if error.contains("ACTIVITY_RECREATED") {
+                            self.note_startup_warning(crate::user_error::plain(&error));
+                        }
+                        return Err(error);
+                    }
+                };
                 if response.get("cancelled").and_then(Value::as_bool).ok_or("Native import did not return cancellation state")? { return Ok(json!({"books":[],"errors":[]})); }
                 let paths = strings(&response,"paths")?;
                 crate::library_files::mobile_import_paths(&root,paths.iter().map(String::as_str))?;
-                let service = self.clone();
-                let result = blocking(move || service.mobile_import_batch(paths,receipt.as_deref())).await?;
+                let result = self.mobile_import_batch(paths,receipt,label).await?;
                 if result.get("errors").and_then(Value::as_array).is_none_or(|errors|!errors.is_empty()) {
                     return Ok(result);
                 }
@@ -1309,30 +1328,9 @@ impl Service {
             _ => Err(format!("Unknown mobile command: {command}")),
         }
     }
-    /// Retire live sensor authority on lifecycle changes, not the installation's
-    /// remembered decision. Actual privacy-policy changes clear decisions separately.
-    pub(crate) fn mobile_deactivate_sensors(&self) {
-        // A started read-aloud session owns its reader document across
-        // background suspension on both platforms. Its terminal state retires
-        // the source; sensor revocation must not cut off audio that does not
-        // use that sensor. Privacy/read-only transitions retire speech
-        // separately through mobile_speech_lifecycle.
-        #[cfg(not(target_os = "android"))]
-        if super::mobile_speech::background_retires_speech(self.mobile_speech_retained()) {
-            let _speech = self.mobile_speech_block(super::mobile_speech::Scope::All);
-        }
-        if let Ok(managers) = self.sensors.lock() {
-            for manager in managers.values() { manager.deactivate(); }
-        }
-    }
-    /// Background drops all live sensor authority but retains a dormant exact
-    /// owner. A started speech session keeps its source until its terminal
-    /// state; prepared-only sessions are retired here.
-    fn mobile_suspend_sensors(&self) {
-        #[cfg(not(target_os = "android"))]
-        if super::mobile_speech::background_retires_speech(self.mobile_speech_retained()) {
-            let _speech = self.mobile_speech_block(super::mobile_speech::Scope::All);
-        }
+    /// Revoke live sensor access, retaining only the exact dormant reader.
+    /// Installation/privacy/source retirement clears that owner separately.
+    pub(crate) fn mobile_suspend_sensor_owners(&self) {
         if let Ok(managers) = self.sensors.lock() {
             let generation = self.launch_generation();
             for manager in managers.values() { manager.suspend(generation); }
@@ -1354,7 +1352,6 @@ impl Service {
             } else { false }
         } else { false };
         if matches {
-            self.mobile_deactivate_sensors();
             if let Some(manager) = self.localswarm.get() { manager.interrupt(); }
             let maps = self.maps.lock().ok().and_then(|maps| maps.clone());
             if let Some(manager) = maps {
@@ -1382,13 +1379,13 @@ impl Service {
         match maps { Some(manager) => manager.has_active_work(), None => Ok(false) }
     }
     #[cfg(target_os = "ios")]
-    pub(crate) async fn mobile_local_transfer_update(&self) -> Result<(), String> {
+    pub(crate) async fn mobile_local_transfer_update(&self) -> Result<bool, String> {
         let _update = self.update_admission.admit().await;
         let _transfer = self.mobile.transfer_gate.lock().await;
         self.mobile_local_transfer_update_locked().await
     }
     #[cfg(target_os = "ios")]
-    pub(super) async fn mobile_local_transfer_update_locked(&self) -> Result<(), String> {
+    pub(super) async fn mobile_local_transfer_update_locked(&self) -> Result<bool, String> {
         let foreground = self.mobile.state.lock().map_err(|_| "Mobile lifecycle unavailable")?
             .desired_active;
         let policy = if foreground && self.mobile_active()
@@ -1405,18 +1402,29 @@ impl Service {
             }
         } else { Ok(()) };
         let activity = if foreground { self.mobile_local_transfer_active().await } else { Ok(false) };
-        self.mobile_call("localTransferState", json!({"active": activity.as_ref().copied().unwrap_or(false)})).await?;
-        policy.and(activity.map(|_| ()))
+        let active = activity.as_ref().copied().unwrap_or(false);
+        self.mobile_publish_local_transfer(active).await?;
+        policy.and(activity)
+    }
+    #[cfg(target_os = "ios")]
+    async fn mobile_publish_local_transfer(&self, active: bool) -> Result<(), String> {
+        let mut sent = self.mobile.local_transfer_snapshot.lock().await;
+        if *sent == Some(active) { return Ok(()); }
+        // A rejected/cancelled bridge call may already have reached native.
+        *sent = None;
+        self.mobile_call("localTransferState", json!({"active": active})).await?;
+        *sent = Some(active);
+        Ok(())
     }
     #[cfg(target_os = "ios")]
     pub(super) async fn mobile_release_transfer_lifetime(&self) -> Result<(), String> {
-        let idle = self.mobile_call("localTransferState", json!({"active": false})).await;
+        let idle = self.mobile_publish_local_transfer(false).await;
         let token = self.mobile.state.lock().map_err(|_| "Mobile lifecycle unavailable")?.checkpoint.take();
         let checkpoint = match token {
             Some(token) => self.mobile_call("endCheckpoint", json!({"token": token})).await.map(|_| ()),
             None => Ok(()),
         };
-        idle.map(|_| ()).and(checkpoint)
+        idle.and(checkpoint)
     }
     #[cfg(target_os = "ios")]
     async fn mobile_end_checkpoint(&self, token: Option<u64>) -> Result<(), String> {
@@ -1630,7 +1638,6 @@ impl Service {
             if let Some(manager) = self.localswarm.get() {
                 manager.set_sharing_admission(!settings.private_mode && !settings.read_only).await;
             }
-            #[cfg(target_os = "android")]
             if let Err(error) = self.mobile_restore_retained_reader(generation).await { errors.push(error); }
             let mut state = self.mobile.state.lock().map_err(|_| "Mobile lifecycle unavailable")?;
             if generation != state.generation || !state.desired_active { return Ok(()); }
@@ -1682,14 +1689,18 @@ impl Service {
             }
         };
         let Some((request_id, deadline)) = current else {
-            let errors:Vec<String>=checkpoint_error.into_iter().collect();
             #[cfg(target_os = "ios")]
-            let mut errors = errors;
+            // Native may already have discarded the reservation on resume.
+            // Failure to begin an obsolete checkpoint isn't a user error.
+            let mut errors = Vec::<String>::new();
             #[cfg(target_os="ios")]
             if let Some(token)=checkpoint {
                 if let Err(error)=self.mobile_call("endCheckpoint",json!({"token":token})).await { errors.push(error); }
             }
-            return if errors.is_empty() {Ok(())} else {Err(errors.join("; "))};
+            #[cfg(target_os = "ios")]
+            return if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
+            #[cfg(not(target_os = "ios"))]
+            return Ok(());
         };
         #[cfg(target_os = "ios")]
         let mut grace_deadline = None;
@@ -1759,7 +1770,7 @@ impl Service {
         };
         let mut errors = Vec::new();
         if let Some(request) = request {
-            if let Some(error) = request.error { errors.push(error); }
+            if let Some(error) = request.error.filter(|_| !superseded) { errors.push(error); }
             else if !request.acknowledged && !superseded {
                 errors.push("Reader storage did not acknowledge the finite background checkpoint deadline".into());
             }
@@ -1775,7 +1786,8 @@ impl Service {
             }
             return if errors.is_empty() { Ok(()) } else { Err(errors.join("; ")) };
         }
-        self.mobile_suspend_sensors();
+        #[cfg(not(target_os = "ios"))]
+        self.mobile_suspend_sensor_owners();
         self.retire_private_sync();
         if let Err(error) = self.nearby_retire().await { errors.push(error); }
         #[cfg(target_os = "ios")]
@@ -1830,6 +1842,7 @@ impl Service {
             if !keep_sharing {
                 if let Err(error)=self.mobile_hotspot_stop().await { errors.push(error); }
             }
+            crate::maps::clear_recipe_cache();
             #[cfg(target_os="android")]
             let maps=self.maps.lock().map_err(|_| "Map manager unavailable")?.clone();
             #[cfg(target_os = "android")]
@@ -1865,7 +1878,14 @@ impl Service {
         } else {
             // All already accepted storage/setting writes finish before readers
             // and their source authority are retired. No terminal shutdown here.
+            // A running whole-archive verification (an incoming copy, a manual
+            // import) would hold this writer for its whole checksum: it fails
+            // as cancelled instead. The cancelled attempt's own staged copy is
+            // removed (`discard_cancelled_staged_copy`), and an incoming
+            // request stays pending, so a retry copies again.
+            let import_cutover = super::ImportCutover::begin(self.as_ref());
             let _mode = self.privacy_gate.write().await;
+            drop(import_cutover);
             self.privacy_generation.fetch_add(1,Ordering::SeqCst);
             if let Err(error)=retire_readers(&mut *self.readers.lock().await,None).await {errors.push(error);}
             self.mobile_note_retirement()?;
@@ -1887,6 +1907,7 @@ impl Service {
         { self.mobile.state.lock().map_err(|_| "Mobile lifecycle unavailable")?.checkpoint=None; }
         #[cfg(target_os="android")]
         if let Err(error)=self.mobile_transfer_update_locked().await { errors.push(error); }
+        if let Err(error) = self.store.flush_browsing() { errors.push(error); }
         if errors.is_empty() {Ok(())} else {Err(errors.join("; "))}
     }
     pub(super) fn mobile_transfer_command(&self, command:&str,args:&Value)->bool {
@@ -2077,7 +2098,7 @@ impl Service {
         for job in downloads {if matches!(job.status.as_str(),"queued"|"connecting"|"downloading"|"verifying"|"publishing") {active=true;progress=progress.saturating_add(job.downloaded);total=total.zip(job.total).map(|(a,b)|a.saturating_add(b));}}
         let torrents=self.torrents.lock().map_err(|_| "Torrent manager unavailable")?.clone();
         if let Some(manager)=torrents {
-            for job in manager.list().await {if matches!(job.status.as_str(),"queued"|"resolving"|"initializing"|"metadata"|"checking"|"downloading"|"publishing"|"seeding"|"live") {active=true;progress=progress.saturating_add(job.downloaded);total=total.zip(job.total).map(|(a,b)|a.saturating_add(b));}}
+            for job in manager.list().await {if matches!(job.status.as_str(),"queued"|"resolving"|"initializing"|"metadata"|"checking"|"creating"|"downloading"|"publishing"|"seeding"|"live") {active=true;progress=progress.saturating_add(job.downloaded);total=total.zip(job.total).map(|(a,b)|a.saturating_add(b));}}
         }
         if let Some(manager)=self.localswarm.get() {
             for job in manager.list()? {if matches!(job.status.as_str(),"queued"|"connecting"|"downloading"|"verifying"|"publishing") {active=true;progress=progress.saturating_add(job.downloaded);total=total.zip(job.total).map(|(a,b)|a.saturating_add(b));}}

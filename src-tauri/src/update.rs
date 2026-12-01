@@ -16,6 +16,7 @@
 //! file grants no updater permission. `update_status`, `update_check` and
 //! `update_install` travel through the normal command dispatch, so they inherit
 //! the same privacy lease and window ownership checks as every other command.
+#![forbid(unsafe_code)]
 
 use base64::Engine;
 use crate::service::Service;
@@ -24,19 +25,27 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
+use std::future::Future;
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_updater::{Error as UpdaterError, Update, UpdaterExt};
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 pub(crate) const CHANNEL: &str = "stable";
 const CHECK_INTERVAL_SECONDS: i64 = 24 * 60 * 60;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// How often a running artifact download checks whether the application is
+/// retiring. Quit waits for this command's privacy lease, so an unbounded
+/// download would stall shutdown behind it.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(250);
+const DOWNLOAD_CANCELLED: &str =
+    "The update download stopped because Kiwix is shutting down. Check for updates again after it restarts.";
 const STATE_FILE: &str = "update-state.json";
 const PROGRESS_EVENT: &str = "kiwix-update-progress";
 const AVAILABLE_EVENT: &str = "kiwix-update-available";
@@ -250,19 +259,70 @@ impl Drop for OperationGuard<'_> {
 }
 
 static OPERATION: OperationGate = OperationGate::new();
+static NEXT_DOWNLOAD_CANCEL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static DOWNLOAD_CANCEL: LazyLock<Mutex<Option<(u64, CancellationToken)>>> =
+    LazyLock::new(|| Mutex::new(None));
 
-/// Set by a completed install that must relaunch. The relaunch is performed by
-/// the ordinary Quit path only after every shell flushed and `Service::shutdown`
-/// succeeded. A cancelled prepare clears it so a later plain Quit never restarts.
-/// A retry of the same prepared retirement retains the requested relaunch.
+struct ActiveDownloadCancel {
+    id: u64,
+    token: CancellationToken,
+}
+
+impl ActiveDownloadCancel {
+    fn register() -> Self {
+        let id = NEXT_DOWNLOAD_CANCEL_ID.fetch_add(1, Ordering::Relaxed);
+        let token = CancellationToken::new();
+        *DOWNLOAD_CANCEL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some((id, token.clone()));
+        Self { id, token }
+    }
+    fn token(&self) -> &CancellationToken {
+        &self.token
+    }
+}
+
+impl Drop for ActiveDownloadCancel {
+    fn drop(&mut self) {
+        let mut active = DOWNLOAD_CANCEL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if active.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            *active = None;
+        }
+    }
+}
+
+pub(crate) fn cancel_download() -> bool {
+    let active = DOWNLOAD_CANCEL
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some((_, token)) = active.as_ref() {
+        token.cancel();
+        true
+    } else {
+        false
+    }
+}
+
+/// Set by a completed install that must relaunch (macOS and Linux). Only
+/// `lib.rs` `finish_authorized_quit` consumes it, once Quit is authorized:
+/// after every shell flushed and `Service::shutdown` succeeded, or after the
+/// person chose "Quit Without Saving" in the failed-Quit dialog. While that
+/// dialog is open the relaunch stays armed, and Retry keeps it. It is cleared
+/// only when the person answers Cancel or closes the dialog after a failed
+/// session flush, unless no window is left or another Quit was requested
+/// meanwhile (then it is a Retry, `quit::settle_failed_quit`); after a failed
+/// retirement it stays for the next Quit.
 static RESTART_AFTER_QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Consume the pending relaunch request (Quit retired the service).
+/// Consume the pending relaunch request (Quit was authorized).
 pub(crate) fn take_restart_after_quit() -> bool {
     RESTART_AFTER_QUIT.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Preparation was cancelled and the shells resumed. The next Quit is a plain exit.
+/// The person kept Kiwix open after a failed session flush and the shells
+/// resumed. The next Quit is a plain exit.
 pub(crate) fn clear_restart_after_quit() {
     RESTART_AFTER_QUIT.store(false, std::sync::atomic::Ordering::SeqCst);
 }
@@ -292,15 +352,11 @@ pub(crate) fn save_state_at(path: &Path, state: &StoredState) -> Result<(), Stri
     let bytes = serde_json::to_vec_pretty(state).map_err(|error| error.to_string())?;
     let temporary = path.with_extension("json.tmp");
     std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    match std::fs::rename(&temporary, path) {
-        Ok(()) => Ok(()),
-        // Windows refuses to replace an existing destination.
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            std::fs::remove_file(path).map_err(|error| error.to_string())?;
-            std::fs::rename(&temporary, path).map_err(|error| error.to_string())
-        }
-        Err(error) => Err(error.to_string()),
-    }
+    // The store's replacement never removes the destination first.
+    crate::store::replace_file(&temporary, path).map_err(|error| {
+        let _ = std::fs::remove_file(&temporary);
+        error.to_string()
+    })
 }
 
 fn save_state(store: &crate::store::Store, state: &StoredState) {
@@ -318,14 +374,20 @@ pub(crate) fn check_due(last_checked: Option<&str>, now: time::OffsetDateTime) -
         return true;
     };
     match crate::timestamps::parse(last_checked) {
-        Ok(checked) => (now - checked).whole_seconds()
-            >= CHECK_INTERVAL_SECONDS,
+        // A check recorded in the future was made while the clock was wrong;
+        // waiting for that time would stop automatic checks until then.
+        Ok(checked) => checked > now
+            || (now - checked).whole_seconds() >= CHECK_INTERVAL_SECONDS,
         Err(_) => true,
     }
 }
 
-fn next_check_at(last_checked: Option<&str>) -> Option<String> {
+fn next_check_at(last_checked: Option<&str>, now: time::OffsetDateTime) -> Option<String> {
     let checked = crate::timestamps::parse(last_checked?).ok()?;
+    if checked > now {
+        // Due now, as `check_due` treats it.
+        return Some(crate::timestamps::format(now));
+    }
     checked.checked_add(time::Duration::seconds(CHECK_INTERVAL_SECONDS)).map(crate::timestamps::format)
 }
 
@@ -394,12 +456,40 @@ fn acceptance_override(name: &str) -> Option<String> {
     }
 }
 
-fn updater_for(app: &AppHandle, config: &ChannelConfig) -> Result<tauri_plugin_updater::Updater, String> {
-    app.updater_builder()
+/// `service` is the profile the Windows installer hook flushes. `check` keeps
+/// the `Update` it returns in `PENDING`, and the hook travels with it.
+fn updater_for<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    config: &ChannelConfig,
+    request_timeout: Duration,
+    service: Option<&Arc<Service>>,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    let mut builder = app.updater_builder();
+    if let Some(service) = service {
+        // A weak reference: `PENDING` is static and must not keep the
+        // service alive. The plugin ignores the hook outside Windows.
+        let service = Arc::downgrade(service);
+        // This replaces the plugin's own hook, which only called
+        // `cleanup_before_exit` (on Windows it also hides every window), so
+        // that still runs, after the flush.
+        let app = app.clone();
+        builder = builder.on_before_exit(move || {
+            run_before_installer_exit(&service);
+            app.cleanup_before_exit();
+        });
+    }
+    builder
         .endpoints(vec![config.endpoint.clone()])
         .map_err(|error| plain_update_error(&error))?
         .pubkey(config.pubkey.clone())
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(request_timeout)
+        // The plugin applies its builder timeout to metadata checks only.
+        // Artifacts also need a bound on stalled reads, not total elapsed time.
+        .configure_client(move |client| {
+            client
+                .connect_timeout(Duration::from_secs(20))
+                .read_timeout(request_timeout)
+        })
         .build()
         .map_err(|error| plain_update_error(&error))
 }
@@ -557,6 +647,7 @@ pub(crate) async fn status(service: &Arc<Service>) -> Result<UpdateStatus, Strin
     } else {
         None
     };
+    let last_available_version = still_available(stored.last_available_version, &current_version);
     Ok(UpdateStatus {
         platform: capability.platform,
         supported: capability.self_update,
@@ -569,9 +660,9 @@ pub(crate) async fn status(service: &Arc<Service>) -> Result<UpdateStatus, Strin
         configuration_note,
         blocked_reason: mode_blocker(&settings),
         automatic_checks: !crate::sandbox::is_sandboxed(),
-        next_check_at: next_check_at(stored.last_checked.as_deref()),
+        next_check_at: next_check_at(stored.last_checked.as_deref(), time::OffsetDateTime::now_utc()),
         last_checked: stored.last_checked,
-        last_available_version: stored.last_available_version,
+        last_available_version,
         last_error: stored.last_error,
         busy: OPERATION.is_busy(),
         available,
@@ -609,7 +700,7 @@ pub(crate) async fn check(
         }
     }
     let _operation = OPERATION.try_begin().ok_or_else(|| BUSY.to_string())?;
-    let updater = updater_for(&app, &config)?;
+    let updater = updater_for(&app, &config, REQUEST_TIMEOUT, Some(service))?;
     let result = updater.check().await;
     let now = time::OffsetDateTime::now_utc();
     let path = service.store.data_dir().join(STATE_FILE);
@@ -691,11 +782,76 @@ pub(crate) fn start_daily_check(service: Arc<Service>) {
 // Install
 // ---------------------------------------------------------------------------
 
+/// Run `work` to completion, or drop it as soon as `cancelled` reports true.
+/// Dropping the updater's download future also releases the response stream
+/// and its in-memory buffer; the caller reports the cancellation as an error.
+#[cfg(test)]
+async fn until_cancelled<T, F>(
+    work: F,
+    cancelled: impl FnMut() -> bool,
+    poll: Duration,
+) -> Result<T, String>
+where
+    F: Future<Output = T>,
+{
+    let token = CancellationToken::new();
+    until_cancelled_or_token(work, cancelled, &token, poll).await
+}
+
+const USER_DOWNLOAD_CANCELLED: &str = "The update download was cancelled.";
+
+async fn until_cancelled_or_token<T, F>(
+    work: F,
+    mut cancelled: impl FnMut() -> bool,
+    token: &CancellationToken,
+    poll: Duration,
+) -> Result<T, String>
+where
+    F: Future<Output = T>,
+{
+    let mut work = std::pin::pin!(work);
+    loop {
+        tokio::select! {
+            result = &mut work => return Ok(result),
+            _ = token.cancelled() => return Err(USER_DOWNLOAD_CANCELLED.into()),
+            _ = tokio::time::sleep(poll) => {
+                if cancelled() {
+                    return Err(DOWNLOAD_CANCELLED.into());
+                }
+            }
+        }
+    }
+}
+
+/// Last gate before the installer takes over. Both checks await, so the
+/// process check is repeated after the blocker's yield point: a Quit that
+/// begins while transfers are being inspected must still refuse the install.
+/// Exclusive admission already refuses new transfer commands, but a background
+/// worker can still publish work, so the blocker is checked here as well.
+async fn final_install_gate(
+    running: impl Fn() -> Result<(), String>,
+    blocker: impl Future<Output = Result<Option<String>, String>>,
+) -> Result<(), String> {
+    running()?;
+    if let Some(reason) = blocker.await? {
+        return Err(reason);
+    }
+    running()
+}
+
 pub(crate) async fn install(
     service: &Arc<Service>,
     expected_version: Option<&str>,
-    _installation: tokio::sync::OwnedRwLockWriteGuard<()>,
+    generation: Option<u64>,
 ) -> Result<(), String> {
+    // Hold only the privacy read lease while downloading. Installation
+    // admission is deliberately not held yet: a policy cutover still cannot
+    // begin mid-download, but ordinary commands (including `save_settings`'
+    // admission read) may proceed. We drop this lease before waiting for the
+    // install writer in `update_install_handoff`; see the ordering proof there.
+    let download_lease = service.update_download_lease().await;
+    service.ensure_running()?;
+    service.ensure_update_generation(generation)?;
     let settings = service.store.settings()?;
     if let Some(reason) = mode_blocker(&settings) {
         return Err(reason);
@@ -707,8 +863,9 @@ pub(crate) async fn install(
     let app = app_handle(service)?;
     let _config = channel_config(&app)?;
     let _operation = OPERATION.try_begin().ok_or_else(|| BUSY.to_string())?;
-    // Dispatch acquired the exclusive lease before privacy/transfer locks.
-    // Keep it alive across both the snapshot and awaited artifact download.
+    // Keep the download lease alive across the snapshot and the awaited
+    // artifact download. The blocker is checked once before downloading to
+    // refuse early, and again after the handoff under the install writer.
     service.ensure_running()?;
     if let Some(reason) = service.update_install_blocker().await? {
         return Err(reason);
@@ -729,6 +886,9 @@ pub(crate) async fn install(
     let mut downloaded = 0u64;
     let mut total: Option<u64> = None;
     let mut last_emit = Instant::now();
+    // Register cancellation before emitting `"downloading"` progress so a
+    // user clicking Cancel immediately never observes an unregistered slot.
+    let active_cancel = ActiveDownloadCancel::register();
     set_progress(
         &app,
         Some(Progress {
@@ -738,8 +898,13 @@ pub(crate) async fn install(
         }),
     );
     let progress_app = app.clone();
-    let bytes = update
-        .download(
+    // The plugin returns the verified artifact as one buffer and `install`
+    // takes those bytes, so streaming to disk could not lower the peak here;
+    // a disk-backed install needs an upstream plugin API. What this boundary
+    // does own is cancellation: Quit waits for this command's privacy lease,
+    // so the download is dropped as soon as the service starts retiring.
+    let download = until_cancelled_or_token(
+        update.download(
             move |chunk, content_length| {
                 downloaded = downloaded.saturating_add(chunk as u64);
                 if content_length.is_some() {
@@ -758,12 +923,29 @@ pub(crate) async fn install(
                 }
             },
             || {},
-        )
-        .await
-        .map_err(|error| {
+        ),
+        || service.ensure_running().is_err(),
+        active_cancel.token(),
+        SHUTDOWN_POLL,
+    )
+    .await;
+    let user_cancelled = active_cancel.token().is_cancelled();
+    drop(active_cancel);
+    let bytes = match download {
+        Ok(Ok(bytes)) if !user_cancelled => bytes,
+        Ok(Ok(_)) => {
             set_progress(&app, None);
-            plain_update_error(&error)
-        })?;
+            return Err(USER_DOWNLOAD_CANCELLED.into());
+        }
+        Ok(Err(error)) => {
+            set_progress(&app, None);
+            return Err(plain_update_error(&error));
+        }
+        Err(cancelled) => {
+            set_progress(&app, None);
+            return Err(cancelled);
+        }
+    };
 
     set_progress(
         &app,
@@ -773,12 +955,38 @@ pub(crate) async fn install(
             phase: "verifying".into(),
         }),
     );
+    // The download privacy lease is released here, before waiting for the
+    // install writer. Everything read before the download may now have
+    // changed (privacy/read-only policy, generation, the pending artifact, or
+    // an active transfer), so recheck all of it under the install writer and
+    // a fresh privacy read lease. `_installation` stays alive through the
+    // installer call; dropping it on any early return releases admission.
+    let (_installation, _privacy) = service.update_install_handoff(download_lease).await;
+    let update = match recheck_before_install(service, expected_version, generation, update).await {
+        Ok(update) => update,
+        Err(error) => {
+            set_progress(&app, None);
+            return Err(error);
+        }
+    };
     // `download` already verified these bytes; verify again at the install
     // boundary so an unsigned payload can never reach the installer.
-    update.verify(&bytes).map_err(|error| {
+    if let Err(error) = update.verify(&bytes) {
         set_progress(&app, None);
-        plain_update_error(&error)
-    })?;
+        return Err(plain_update_error(&error));
+    }
+    // Quit may have begun while the artifact verified. Installing then would
+    // replace the bundle of a retiring process, so this is the last gate
+    // before the installer takes over (and, on Windows, exits).
+    if let Err(error) = final_install_gate(
+        || service.ensure_running(),
+        service.update_install_blocker(),
+    )
+    .await
+    {
+        set_progress(&app, None);
+        return Err(error);
+    }
     set_progress(
         &app,
         Some(Progress {
@@ -801,15 +1009,17 @@ pub(crate) async fn install(
     stored.last_error = None;
     save_state(&service.store, &stored);
 
-    // Windows starts its installer and exits inside `install`. macOS and
-    // Linux replace the bundle in place, so relaunch explicitly.
+    // Windows starts its installer and exits inside `install`, after the
+    // plugin ran `run_before_installer_exit`, so nothing below runs there;
+    // `status` hides the recorded version once it is installed.
+    // macOS and Linux replace the bundle in place, so relaunch explicitly.
     //
     // Never `restart()`/`request_restart()` here: Tauri raises ExitRequested
     // with RESTART_EXIT_CODE, for which `prevent_exit` is ignored, so the
     // process would exit (and relaunch) while the Quit flush and
     // `Service::shutdown` were still running: unsaved sessions and unretired
     // transfers. Request an ordinary, preventable exit instead; the Quit path
-    // relaunches only after it retired the service. Returning first also drops
+    // relaunches only once it authorized the exit (`RESTART_AFTER_QUIT`). Returning first also drops
     // this command's privacy and admission leases, which that shutdown needs.
     #[cfg(not(target_os = "windows"))]
     {
@@ -817,6 +1027,142 @@ pub(crate) async fn install(
         app.exit(0);
     }
     Ok(())
+}
+
+/// How long the Windows pre-installer flush may delay the installer. The
+/// plugin calls its hook synchronously and then exits the process, so a stuck
+/// window query or file write must never keep the update from installing.
+const INSTALLER_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The updater plugin's `on_before_exit` hook. On Windows it runs inside
+/// `Update::install`, on the task executing `install`, after the installer was
+/// extracted and right before the plugin starts it and calls
+/// `std::process::exit(0)`: the ordinary Quit path (shell flush, geometry,
+/// session snapshot, `Service::shutdown`) never runs. The flush runs on its own
+/// thread, bounded by `INSTALLER_FLUSH_TIMEOUT`; a timeout installs anyway.
+/// The caller then runs `cleanup_before_exit`, as the plugin's own hook did.
+fn run_before_installer_exit(service: &std::sync::Weak<Service>) {
+    let Some(service) = service.upgrade() else {
+        return;
+    };
+    let (finished, done) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("kiwix-update-exit".into())
+        .spawn(move || {
+            before_installer_exit(&service);
+            let _ = finished.send(());
+        });
+    match spawned {
+        Ok(_) => match done.recv_timeout(INSTALLER_FLUSH_TIMEOUT) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                eprintln!("KIWIX_UPDATE_EXIT the profile was not saved in time; installing anyway");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                eprintln!("KIWIX_UPDATE_EXIT saving the profile failed unexpectedly; installing anyway");
+            }
+        },
+        Err(error) => eprintln!("KIWIX_UPDATE_EXIT cannot save the profile before installing: {error}"),
+    }
+}
+
+/// What can be saved before the installer replaces this process, without
+/// any privacy lease: `install` still holds its privacy read lease and the
+/// install writer while the plugin calls the hook, so `Service::shutdown`
+/// (which waits for the privacy write lease) would wait for itself.
+///
+/// The shells' in-memory sessions are not asked to flush: `quit::prepare`
+/// leaves every shell frozen for Quit, and nothing could release them if the
+/// installer then failed to start. Shells autosave 600 ms after a change, and
+/// the update had to download and verify before this runs.
+fn before_installer_exit(service: &Arc<Service>) {
+    if let Ok(app) = app_handle(service) {
+        if let Err(error) = crate::windows::capture(&app, &service.store) {
+            eprintln!("KIWIX_UPDATE_EXIT saving window positions: {error}");
+        }
+        let open: std::collections::HashSet<String> = tauri::Manager::webview_windows(&app)
+            .into_keys()
+            .filter(|label| crate::quit::shell_label(label))
+            .collect();
+        if let Err(error) = service.store.save_session_snapshot(&open) {
+            eprintln!("KIWIX_UPDATE_EXIT saving the restorable session: {error}");
+        }
+    }
+    // The last reading-position refresh may still be coalesced in memory.
+    if let Err(error) = service.store.flush_browsing() {
+        eprintln!("KIWIX_UPDATE_EXIT saving reading positions: {error}");
+    }
+    // `update-state.json` is left alone: whether the installer succeeds is
+    // not known yet. `status` hides the recorded version once it is installed.
+}
+
+/// The version the last check found, unless this build is already that
+/// version or newer (the update was installed, here or by hand). A version
+/// either side cannot parse, or two pre-releases of the same version, keep
+/// the recorded value.
+fn still_available(recorded: Option<String>, current: &str) -> Option<String> {
+    let recorded = recorded?;
+    let installed = match (version_core(&recorded), version_core(current)) {
+        (Some((available, available_pre)), Some((running, running_pre))) => {
+            available < running
+                || (available == running
+                    && (recorded.split('+').next() == current.split('+').next()
+                        || (available_pre && !running_pre)))
+        }
+        _ => false,
+    };
+    (!installed).then_some(recorded)
+}
+
+/// `MAJOR.MINOR.PATCH` of a semantic version, and whether it is a
+/// pre-release. Build metadata is ignored, as semantic versioning orders it.
+fn version_core(version: &str) -> Option<([u64; 3], bool)> {
+    let version = version.split('+').next()?;
+    let (core, pre_release) = match version.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, true),
+        Some(_) => return None,
+        None => (version, false),
+    };
+    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
+    let core = [parts.next()??, parts.next()??, parts.next()??];
+    parts.next().is_none().then_some((core, pre_release))
+}
+
+/// Re-read everything the download phase observed, now that the install
+/// writer excludes new transfer/import publication and the fresh privacy read
+/// lease excludes policy cutovers. A setting or generation change during the
+/// download must fail the install rather than install under stale authority.
+async fn recheck_before_install(
+    service: &Arc<Service>,
+    expected_version: Option<&str>,
+    generation: Option<u64>,
+    update: Update,
+) -> Result<Update, String> {
+    service.ensure_running()?;
+    service.ensure_update_generation(generation)?;
+    let settings = service.store.settings()?;
+    if let Some(reason) = mode_blocker(&settings) {
+        return Err(reason);
+    }
+    let update = {
+        let pending = PENDING
+            .lock()
+            .map_err(|_| "Update state unavailable")?;
+        let current = pending.as_ref().ok_or_else(|| CHECK_AGAIN.to_string())?;
+        if let Some(expected) = expected_version {
+            if expected != current.version {
+                return Err("The available update changed. Check for updates again.".into());
+            }
+        }
+        if current.version != update.version {
+            return Err("The available update changed. Check for updates again.".into());
+        }
+        current.clone()
+    };
+    if let Some(reason) = service.update_install_blocker().await? {
+        return Err(reason);
+    }
+    Ok(update)
 }
 
 // ---------------------------------------------------------------------------
@@ -827,7 +1173,6 @@ pub(crate) async fn command(
     service: Arc<Service>,
     command: &str,
     args: &Value,
-    installation: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
 ) -> Result<Value, String> {
     match command {
         "update_status" => value(status(&service).await?),
@@ -840,10 +1185,11 @@ pub(crate) async fn command(
                 return Err("Installing an update requires confirmation.".into());
             }
             let expected = args.get("version").and_then(Value::as_str);
-            let installation = installation.ok_or("Update installation admission is unavailable")?;
-            install(&service, expected, installation).await?;
+            let generation = args.get("privacyGeneration").and_then(Value::as_u64);
+            install(&service, expected, generation).await?;
             Ok(Value::Null)
         }
+        "update_cancel" => Ok(Value::Bool(cancel_download())),
         _ => Err("Unknown update action".into()),
     }
 }
@@ -942,6 +1288,262 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_retiring_application_drops_the_artifact_download() {
+        struct Abort(Arc<AtomicBool>);
+        impl Drop for Abort {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let probe = dropped.clone();
+        let work = async move {
+            let _abort = Abort(probe);
+            std::future::pending::<Result<Vec<u8>, UpdaterError>>().await
+        };
+        let error = until_cancelled(work, || true, Duration::from_millis(20))
+            .await
+            .expect_err("a retiring application must not keep downloading");
+        assert_eq!(error, DOWNLOAD_CANCELLED);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the in-flight download future and its buffer must be dropped"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_completed_download_is_not_turned_into_a_cancellation() {
+        let bytes = until_cancelled(
+            async { Ok::<_, UpdaterError>(b"artifact".to_vec()) },
+            || true,
+            Duration::from_secs(60),
+        )
+        .await
+        .expect("a ready download wins over the cancellation tick")
+        .expect("the plugin result passes through unchanged");
+        assert_eq!(bytes.as_slice(), b"artifact".as_slice());
+    }
+
+    #[tokio::test]
+    async fn cancellation_is_polled_while_a_download_is_still_running() {
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe = checks.clone();
+        let value = until_cancelled(
+            async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                7
+            },
+            move || {
+                probe.fetch_add(1, Ordering::SeqCst);
+                false
+            },
+            Duration::from_millis(10),
+        )
+        .await
+        .expect("a running download completes when nothing cancels it");
+        assert_eq!(value, 7);
+        assert!(
+            checks.load(Ordering::SeqCst) >= 2,
+            "the retirement check must keep running during the download"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_install_gate_rechecks_shutdown_after_the_blocker_check() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let running = {
+            let stopped = stopped.clone();
+            move || {
+                if stopped.load(Ordering::SeqCst) {
+                    Err("The application is shutting down".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        };
+        let flip = stopped.clone();
+        let blocker = async move {
+            // A Quit starts while transfers are being inspected.
+            flip.store(true, Ordering::SeqCst);
+            Ok(None)
+        };
+        let error = final_install_gate(running, blocker)
+            .await
+            .expect_err("a retiring process must refuse the install");
+        assert!(error.contains("shutting down"));
+    }
+
+    #[tokio::test]
+    async fn the_install_gate_reports_a_transfer_that_is_still_writing() {
+        let error = final_install_gate(
+            || Ok(()),
+            async { Ok(Some("A download is still in progress.".to_string())) },
+        )
+        .await
+        .expect_err("a writing transfer must refuse the install");
+        assert_eq!(error, "A download is still in progress.");
+    }
+
+    #[tokio::test]
+    async fn the_install_gate_admits_a_quiet_profile() {
+        final_install_gate(|| Ok(()), async { Ok(None) })
+            .await
+            .expect("nothing is retiring or writing");
+    }
+
+    #[cfg(desktop)]
+    fn update_test_service() -> (Arc<Service>, PathBuf) {
+        let directory = std::env::temp_dir().join(format!(
+            "kiwix-update-install-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let service = Service::new(directory.clone(), false, false).unwrap();
+        (service, directory)
+    }
+
+    /// Admission ordering proof: the download privacy lease must be gone
+    /// before the install writer is awaited. Otherwise a `save_settings` that
+    /// already holds an admission read would wait for the privacy writer while
+    /// the updater waits for the install writer — a cycle.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn install_handoff_releases_the_download_lease_before_waiting_for_admission() {
+        let (service, directory) = update_test_service();
+        let privacy = service.update_privacy_gate();
+        let download = service.update_download_lease().await;
+        let admitted = service.update_admission.admit().await;
+        let handoff = service.update_install_handoff(download);
+        tokio::pin!(handoff);
+        assert!(
+            matches!(futures_util::poll!(&mut handoff), std::task::Poll::Pending),
+            "an in-flight admitted operation delays installation"
+        );
+        // The download lease was released before the writer wait, so a
+        // privacy writer can proceed while admission is still occupied.
+        assert!(
+            privacy.try_write().is_ok(),
+            "the download privacy lease must not outlive the handoff wait"
+        );
+        drop(admitted);
+        let (installation, install_privacy) = handoff.await;
+        assert!(
+            privacy.try_write().is_err(),
+            "the install holds a fresh privacy read lease"
+        );
+        let later = service.update_admission.install();
+        tokio::pin!(later);
+        assert!(
+            matches!(futures_util::poll!(&mut later), std::task::Poll::Pending),
+            "the install writer excludes later updater admission"
+        );
+        drop(installation);
+        drop(install_privacy);
+        let later = later.await;
+        drop(later);
+        service.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// A policy cutover that starts during the download is observed by the
+    /// post-handoff recheck and fails the install closed.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn a_policy_change_during_download_fails_the_post_download_recheck() {
+        let (service, directory) = update_test_service();
+        let generation = service.launch_generation();
+        let download = service.update_download_lease().await;
+        let save = service
+            .clone()
+            .dispatch("save_settings", json!({"settings": {"privateMode": true}}));
+        tokio::pin!(save);
+        assert!(
+            matches!(futures_util::poll!(&mut save), std::task::Poll::Pending),
+            "the settings writer waits for the download privacy lease"
+        );
+        // Let the spawned save reach the privacy writer while holding its
+        // admission read; otherwise the handoff could win the install writer
+        // first and deadlock outside the production ordering under test.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !service.settings_save_in_flight() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the settings save reaches the privacy writer");
+        // Dropping the download lease lets the settings save proceed; the
+        // install writer is only granted after that save releases admission.
+        let (_installation, _privacy) = service.update_install_handoff(download).await;
+        save.await.unwrap();
+        assert!(service.store.settings().unwrap().private_mode);
+        assert!(mode_blocker(&service.store.settings().unwrap()).is_some());
+        assert!(
+            service.ensure_update_generation(Some(generation)).is_err(),
+            "the privacy generation advanced during the download"
+        );
+        drop(_installation);
+        drop(_privacy);
+        service.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// Retirement during the download closes the post-handoff gate even though
+    /// the install writer itself is free.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn retirement_during_download_is_refused_after_the_handoff() {
+        let (service, directory) = update_test_service();
+        let download = service.update_download_lease().await;
+        let retiring = tokio::spawn({
+            let service = service.clone();
+            async move { service.shutdown().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while service.ensure_running().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("shutdown marks the service as retiring");
+        let (_installation, _privacy) = service.update_install_handoff(download).await;
+        assert!(
+            service.ensure_running().is_err(),
+            "a retiring install phase must refuse"
+        );
+        drop(_installation);
+        drop(_privacy);
+        tokio::time::timeout(Duration::from_secs(5), retiring)
+            .await
+            .expect("shutdown is not blocked by the handoff")
+            .unwrap()
+            .unwrap();
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    /// The uncontended path: a quiet profile passes every post-download check
+    /// under the install writer and nothing changes while the artifact is
+    /// fetched.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn a_quiet_profile_passes_the_post_download_checks_under_the_handoff_guards() {
+        let (service, directory) = update_test_service();
+        let generation = service.launch_generation();
+        let download = service.update_download_lease().await;
+        let (_installation, _privacy) = service.update_install_handoff(download).await;
+        service.ensure_running().expect("nothing is retiring");
+        service
+            .ensure_update_generation(Some(generation))
+            .expect("the generation did not change");
+        assert_eq!(mode_blocker(&service.store.settings().unwrap()), None);
+        assert_eq!(service.update_install_blocker().await.unwrap(), None);
+        drop(_installation);
+        drop(_privacy);
+        service.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).ok();
+    }
+
     #[test]
     fn last_checked_persists_and_a_new_day_is_due() {
         let directory = std::env::temp_dir().join(format!(
@@ -968,6 +1570,125 @@ mod tests {
         ));
         assert!(check_due(None, checked));
         std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn a_check_recorded_in_the_future_is_due_now() {
+        // A check made while the clock ran ahead, read after it was corrected.
+        let now = time::OffsetDateTime::now_utc();
+        let future = crate::timestamps::format(now + time::Duration::hours(2));
+        assert!(check_due(Some(&future), now));
+        assert_eq!(next_check_at(Some(&future), now), Some(crate::timestamps::format(now)));
+        let past = crate::timestamps::format(now - time::Duration::hours(2));
+        assert!(!check_due(Some(&past), now));
+        assert_eq!(
+            next_check_at(Some(&past), now),
+            Some(crate::timestamps::format(
+                crate::timestamps::parse(&past).unwrap() + time::Duration::seconds(CHECK_INTERVAL_SECONDS)
+            ))
+        );
+    }
+
+    #[test]
+    fn a_recorded_update_is_hidden_once_this_version_has_it() {
+        let recorded = |version: &str| Some(version.to_owned());
+        // Relaunched after a successful install, or updated by hand.
+        assert_eq!(still_available(recorded("0.2.0"), "0.2.0"), None);
+        assert_eq!(still_available(recorded("0.2.0"), "0.3.1"), None);
+        assert_eq!(still_available(recorded("0.2.0-beta.1"), "0.2.0"), None);
+        assert_eq!(still_available(recorded("0.2.0+build.7"), "0.2.0"), None);
+        // Relaunched after the installer failed: still the older version.
+        assert_eq!(still_available(recorded("0.2.0"), "0.1.9"), recorded("0.2.0"));
+        assert_eq!(still_available(recorded("0.2.0"), "0.2.0-beta.1"), recorded("0.2.0"));
+        assert_eq!(still_available(recorded("1.0.0"), "0.10.0"), recorded("1.0.0"));
+        // Nothing to compare: shown as recorded.
+        assert_eq!(still_available(recorded("0.2.0-rc.2"), "0.2.0-rc.1"), recorded("0.2.0-rc.2"));
+        assert_eq!(still_available(recorded("next"), "0.2.0"), recorded("next"));
+        assert_eq!(still_available(None, "0.2.0"), None);
+    }
+
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn status_reports_an_update_only_while_it_is_not_installed() {
+        let (service, directory) = update_test_service();
+        let path = service.store.data_dir().join(STATE_FILE);
+        let current = env!("CARGO_PKG_VERSION");
+        let major: u64 = current.split('.').next().unwrap().parse().unwrap();
+        let newer = format!("{}.0.0", major + 1);
+        // After a successful Windows install the new build finds its own version recorded.
+        save_state_at(&path, &StoredState { last_available_version: Some(current.into()), ..StoredState::default() }).unwrap();
+        assert_eq!(status(&service).await.unwrap().last_available_version, None);
+        // After a failed one the old build still sees the newer version.
+        save_state_at(&path, &StoredState { last_available_version: Some(newer.clone()), ..StoredState::default() }).unwrap();
+        assert_eq!(status(&service).await.unwrap().last_available_version, Some(newer));
+        service.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).ok();
+    }
+
+    #[test]
+    fn saving_update_state_replaces_the_previous_file_and_leaves_no_temporary() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join(STATE_FILE);
+        for version in ["0.1.1", "0.1.2"] {
+            let state = StoredState { last_available_version: Some(version.into()), ..StoredState::default() };
+            save_state_at(&path, &state).unwrap();
+            assert_eq!(load_state_at(&path).last_available_version.as_deref(), Some(version));
+        }
+        let names: Vec<_> = std::fs::read_dir(directory.path()).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec![STATE_FILE.to_owned()]);
+    }
+
+    /// Windows exits inside the plugin's `install` right after this hook, so
+    /// nothing after it in `install`, and no Quit path, runs.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn the_windows_installer_hook_saves_what_quit_would_before_the_installer_runs() {
+        let (service, directory) = update_test_service();
+        service.store.update(|state| {
+            state.history.push(crate::store::HistoryEntry {
+                id: "visit".into(), book_id: "book".into(), path: "A/One".into(), title: "One".into(),
+                visited_at: "2026-01-01T00:00:00+00:00".into(), scroll: 0.0,
+            });
+            Ok(())
+        }).unwrap();
+        // A reading-position refresh inside the coalescing window is only in memory.
+        service.store.update_browsing(|state| { state.history[0].scroll = 640.0; Ok(()) }).unwrap();
+        let durable_scroll = || {
+            let bytes = std::fs::read(service.store.data_dir().join("state.json")).unwrap();
+            serde_json::from_slice::<crate::store::State>(&bytes).unwrap().history[0].scroll
+        };
+        assert_eq!(durable_scroll(), 0.0);
+        let path = service.store.data_dir().join(STATE_FILE);
+        save_state_at(&path, &StoredState {
+            last_checked: Some(crate::timestamps::format(time::OffsetDateTime::now_utc())),
+            last_available_version: Some("9.9.9".into()),
+            last_error: Some("earlier failure".into()),
+        }).unwrap();
+        // `install` holds a privacy read lease while the plugin calls the hook,
+        // and a settings change may be queued behind it: the hook must not
+        // need either.
+        let privacy = service.update_privacy_gate();
+        let install_lease = privacy.clone().read_owned().await;
+        let writer = tokio::spawn({
+            let privacy = privacy.clone();
+            async move { drop(privacy.write_owned().await) }
+        });
+        tokio::task::yield_now().await;
+        let started = Instant::now();
+        run_before_installer_exit(&Arc::downgrade(&service));
+        assert!(started.elapsed() < INSTALLER_FLUSH_TIMEOUT, "the hook finished instead of timing out");
+        assert_eq!(durable_scroll(), 640.0);
+        // The installer may still fail: the recorded update is left for
+        // `status` to judge against the version that next starts.
+        let stored = load_state_at(&path);
+        assert_eq!(stored.last_available_version.as_deref(), Some("9.9.9"));
+        assert_eq!(stored.last_error.as_deref(), Some("earlier failure"));
+        drop(install_lease);
+        writer.await.unwrap();
+        service.shutdown().await.unwrap();
+        std::fs::remove_dir_all(directory).ok();
     }
 
     #[test]
@@ -1057,6 +1778,47 @@ mod tests {
             let _ = stream.write_all(response.as_bytes());
         });
         format!("http://{address}/update.json")
+    }
+
+    #[tokio::test]
+    async fn updater_allows_progressing_bodies_but_times_out_a_stall() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let idle = Duration::from_millis(750);
+        for stall in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let artifact = format!("http://{}/artifact", listener.local_addr().unwrap());
+            let signature = base64::engine::general_purpose::STANDARD.encode(TEST_SIGNATURE);
+            let endpoint = serve_manifest(test_manifest("0.1.1", &signature, &artifact));
+            let app = mock_loopback_app(&[&endpoint]);
+            let config = ChannelConfig {
+                endpoint: Url::parse(&endpoint).unwrap(),
+                pubkey: base64::engine::general_purpose::STANDARD.encode(TEST_PUBLIC_KEY),
+            };
+            let updater = updater_for(app.handle(), &config, idle, None).unwrap();
+            let update = updater.check().await.unwrap().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 4096]).await.unwrap();
+                socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nt").await.unwrap();
+                if stall {
+                    std::future::pending::<()>().await;
+                }
+                for byte in b"est" {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    socket.write_all(&[*byte]).await.unwrap();
+                }
+            });
+            let result = tokio::time::timeout(Duration::from_secs(5), update.download(|_, _| {}, || {}))
+                .await.expect("updater must enforce its own idle bound");
+            if stall {
+                assert!(matches!(result, Err(UpdaterError::Reqwest(error)) if error.is_timeout()));
+                server.abort();
+            } else {
+                assert_eq!(result.unwrap().as_slice(), b"test");
+                server.await.unwrap();
+            }
+        }
     }
 
     #[test]
@@ -1193,5 +1955,65 @@ mod tests {
         let loaded = load_state_at(&state_path);
         assert!(loaded.last_checked.is_some());
         assert!(!check_due(loaded.last_checked.as_deref(), now));
+    }
+
+    static DOWNLOAD_CANCEL_TEST_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+        LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+    #[tokio::test]
+    async fn user_cancel_aborts_active_update_download_immediately() {
+        let _serial = DOWNLOAD_CANCEL_TEST_LOCK.lock().await;
+        assert!(!cancel_download());
+        let active = ActiveDownloadCancel::register();
+        let token = active.token().clone();
+        let cancel_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(cancel_download());
+        });
+        let started = Instant::now();
+        let result = until_cancelled_or_token(
+            std::future::pending::<()>(),
+            || false,
+            &token,
+            Duration::from_secs(30),
+        )
+        .await;
+        cancel_task.await.unwrap();
+        assert_eq!(result.unwrap_err(), USER_DOWNLOAD_CANCELLED);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(active);
+        assert!(!cancel_download());
+    }
+
+    #[tokio::test]
+    async fn update_cancel_dispatch_does_not_deadlock_behind_a_pending_privacy_writer() {
+        let _serial = DOWNLOAD_CANCEL_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let service =
+            Service::new(dir.path().to_path_buf(), false, false).expect("create test service");
+        // Simulate an active update download holding the read lease while a
+        // privacy cutover queues a writer on Tokio's write-fair `privacy_gate`.
+        let download_lease = service.update_download_lease().await;
+        let active = ActiveDownloadCancel::register();
+        let writer_service = service.clone();
+        let writer = tokio::spawn(async move {
+            let gate = writer_service.update_privacy_gate();
+            let _write = gate.write().await;
+        });
+        // Yield so the writer registers on the write-fair RwLock queue.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let cancelled = tokio::time::timeout(
+            Duration::from_secs(2),
+            service.clone().dispatch("update_cancel", json!({})),
+        )
+        .await
+        .expect("update_cancel must not queue behind pending privacy writer")
+        .expect("update_cancel succeeds");
+        assert_eq!(cancelled, Value::Bool(true));
+        assert!(active.token().is_cancelled());
+        drop(active);
+        drop(download_lease);
+        writer.await.unwrap();
     }
 }

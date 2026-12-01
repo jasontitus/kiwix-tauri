@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Digest verification, durable publication and the recovery sweep for completed downloads.
+#![forbid(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
 
@@ -11,6 +12,40 @@ pub(super) enum FinalizeMode {
     Startup,
     /// A recovery-sweep finalize whose row is already claimed as verifying.
     Sweep,
+}
+
+pub(super) const ZIM_ENDED_EARLY: &str = "The download ended before the whole archive arrived. Retry to fetch the rest; if it stops early again, cancel it and start a new download";
+pub(super) const ZIM_LENGTH_MISMATCH: &str = "The downloaded file is not a complete ZIM archive: its size does not match the size its own header gives. Cancel it and start a new download";
+
+/// How a file's length compares with the length its ZIM header declares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ZimLength {
+    /// The header declares this length, or is an early header that declares none.
+    Whole,
+    /// The header declares more bytes than the file holds.
+    EndsEarly,
+    /// The header declares fewer bytes, or a length that cannot exist.
+    Mismatch,
+}
+
+/// Measure a download against its own ZIM header. A ZIM file ends with a
+/// 16-byte MD5 whose offset is the header's `checksum_pos` (bytes 72..80), so
+/// the file is exactly `checksum_pos + 16` bytes long. Only an early header,
+/// whose MIME list starts at byte 72 (`mime_list_pos`, bytes 56..64), has no
+/// such field. This is the rule `archive::validate_layout` applies when a book
+/// is opened. Applying it before publication means a transfer that ended early,
+/// with no advertised size or digest to measure it against, is never published
+/// as a complete archive.
+pub(super) fn zim_length(header: &[u8; 80], length: u64) -> ZimLength {
+    let field = |at: usize| u64::from_le_bytes(std::array::from_fn(|index| header[at + index]));
+    if field(56) == 72 {
+        return ZimLength::Whole;
+    }
+    match field(72).checked_add(16) {
+        Some(declared) if declared == length => ZimLength::Whole,
+        Some(declared) if declared > length => ZimLength::EndsEarly,
+        _ => ZimLength::Mismatch,
+    }
 }
 
 /// Expected digest and length are checked against the row, never the part.
@@ -46,15 +81,13 @@ pub(super) fn record_verification_success(
     identity: Option<PartIdentity>,
     digest: &str,
 ) -> Result<(), String> {
-    let Some(receipt) = verification_receipt(
+    let receipt = verification_receipt(
         identity,
         digest,
         VerificationOutcome::Passed,
         None,
-    ) else {
-        return Ok(());
-    };
-    inner.update(id, |stored| stored.verification = Some(receipt))
+    );
+    inner.update(id, |stored| stored.verification = receipt)
 }
 
 /// Persist a failed pass so a restart reuses the verdict instead of hashing the
@@ -66,15 +99,13 @@ pub(super) fn record_verification_failure(
     digest: &str,
     error: &str,
 ) {
-    let Some(receipt) = verification_receipt(
+    let receipt = verification_receipt(
         identity,
         digest,
         VerificationOutcome::Failed,
         Some(error.to_owned()),
-    ) else {
-        return;
-    };
-    let _ = inner.update(id, |stored| stored.verification = Some(receipt));
+    );
+    let _ = inner.update(id, |stored| stored.verification = receipt);
 }
 
 /// A live worker may ignore an interrupt (foreground/background churn) but
@@ -115,6 +146,7 @@ pub(super) fn publish_verified_download(
     file: std::fs::File,
     downloaded: u64,
     digest: &str,
+    hashed_identity: Option<PartIdentity>,
     mode: FinalizeMode,
 ) -> Result<Outcome, String> {
     let snapshot = inner.snapshot(id)?;
@@ -124,6 +156,9 @@ pub(super) fn publish_verified_download(
         .map_err(|e| format!("Retaining verified download: {e}"))?;
     let identity = file_identity(verified.file())
         .map_err(|e| format!("Inspecting verified download: {e}"))?;
+    if hashed_identity != identity {
+        return Err("Download changed identity after its checksum pass; verify it again".into());
+    }
     // Publication and stop commands share this lock, giving them a clear ordering.
     let mut state = inner.state()?;
     match mode {
@@ -182,6 +217,10 @@ pub(super) fn publish_verified_download(
     );
     stored.published_ownership = stored.part_ownership.as_ref()
         .map(|entry| entry.renamed(&stored.job.file_name).with_publication(downloaded, Some(published_digest)));
+    // Keep the pre-attempt advertised digest and ownership for a rejected
+    // commit. Only the publication intent is withdrawn on that path.
+    let previous_sha = previous.job.sha256.clone();
+    let previous_ownership = previous.published_ownership.clone();
     // Persist proof before the move: a crash after this point can recover a
     // missing part only by matching its exact verified bytes, never just its name.
     if let Err(error) = inner.save(&state) {
@@ -191,7 +230,7 @@ pub(super) fn publish_verified_download(
     let mut backup_result = Ok(());
     let publication_url = state.jobs.get(id).ok_or("Unknown download ID")?.job.url.as_str();
     if let Err(error) = inner.store.with_http_acquisition_destinations(&[&destination], publication_url, || {
-        crate::publication::publish_verified_noreplace(&part, &destination, &verified)
+        crate::publication::publish_verified_noreplace_bound(&part, &destination, &verified)
             .map_err(|error| error.to_string())?;
         backup_result = crate::mobile_backup::archive_policy(verified.file(), &destination);
         Ok(())
@@ -199,13 +238,10 @@ pub(super) fn publish_verified_download(
         // Withdraw this attempt's recovery proof after a rejected live commit.
         // Even byte-identical foreign entries must not turn a known identity
         // rejection into a successful adoption when the failed job is resumed.
-        state
-            .jobs
-            .get_mut(id)
-            .ok_or("Unknown download ID")?
-            .publication = None;
         let rejected = state.jobs.get_mut(id).ok_or("Unknown download ID")?;
-        rejected.job.sha256 = None;
+        rejected.publication = None;
+        rejected.job.sha256 = previous_sha;
+        rejected.published_ownership = previous_ownership;
         return Err(format!(
             "Publishing verified archive without overwrite: {error}"
         ));
@@ -309,12 +345,17 @@ pub(super) fn finalize_durable_download(
     // Read directly from the retained file. Buffered read-ahead would bypass
     // the checksum pass's limit on how many bytes it reads from disk.
     let mut reader = &file;
-    let mut magic = [0u8; 4];
+    let mut header = [0u8; 80];
     reader
-        .read_exact(&mut magic)
+        .read_exact(&mut header)
         .map_err(|e| format!("Reading ZIM signature: {e}"))?;
-    if magic != *b"ZIM\x04" {
+    if header[..4] != *b"ZIM\x04" {
         return Err("Downloaded resource is not a ZIM archive (invalid magic)".into());
+    }
+    // Every range of this row is already on disk, so nothing is left to fetch
+    // whichever way the lengths disagree.
+    if zim_length(&header, total) != ZimLength::Whole {
+        return Err(ZIM_LENGTH_MISMATCH.into());
     }
     reader
         .seek(std::io::SeekFrom::Start(0))
@@ -336,7 +377,7 @@ pub(super) fn finalize_durable_download(
                 if let Some(action) = local_stop_action(inner, id)? {
                     return Ok(signal_outcome(action));
                 }
-                return publish_verified_download(inner, id, file, total, &digest, mode);
+                return publish_verified_download(inner, id, file, total, &digest, identity, mode);
             }
         }
     }
@@ -392,11 +433,11 @@ pub(super) fn finalize_durable_download(
         record_verification_failure(inner, id, after, &digest, &error);
         return Err(error);
     }
-    record_verification_success(inner, id, after, &digest)?;
+    record_verification_success(inner, id, after.clone(), &digest)?;
     if let Some(action) = local_stop_action(inner, id)? {
         return Ok(signal_outcome(action));
     }
-    publish_verified_download(inner, id, file, total, &digest, mode)
+    publish_verified_download(inner, id, file, total, &digest, after, mode)
 }
 
 /// Re-check a live manager for rows whose bytes are durable but whose worker

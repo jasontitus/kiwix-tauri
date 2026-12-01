@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The single-stream HTTP transfer worker and its stop/resume outcomes.
+#![forbid(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
+
+const BODY_RETRIES: usize = 3;
 
 pub(super) fn settle_worker_result(result: Result<Outcome, String>, action: Signal) -> Result<Outcome, String> {
     // Publication is already committed at Complete. Every earlier outcome,
@@ -63,19 +66,51 @@ pub(super) async fn execute_transfer(
     let part_length = file.metadata().await.map_err(|e| e.to_string())?.len();
     let mut downloaded = resume_offset(&snapshot, part_length);
     let source = download_url(inner, id, &snapshot.job.url)?;
-    if snapshot.transfer_url.is_none() {
+    let metalink = source.scheme() != "kiwix-library"
+        && (source.path().ends_with(".meta4") || source.path().ends_with(".metalink"));
+    // A Metalink names several mirrors. While nothing durable is kept from the
+    // one chosen earlier, each start resolves it again and moves on to the next
+    // mirror, so a retry can get past a dead or blocked one. As soon as bytes
+    // are kept the mirror stays pinned: they are only ever continued under the
+    // validator that mirror issued for them.
+    let previous = snapshot.transfer_url.clone().filter(|_| metalink && downloaded == 0);
+    if snapshot.transfer_url.is_none() || previous.is_some() {
         let mut resolution_signal = signal.clone();
         let resolution = async {
-            if source.scheme() != "kiwix-library" && (source.path().ends_with(".meta4") || source.path().ends_with(".metalink")) {
-                let resolved = resolve_metalink(inner, &source, &mut resolution_signal).await?;
-                inner.update(id, |stored| {
-                    stored.transfer_url = Some(resolved.url);
-                    stored.expected_size = Some(resolved.size);
-                    stored.job.total = Some(resolved.size);
-                    stored.job.sha256 = resolved.sha256;
-                })
+            if metalink {
+                match resolve_metalink(inner, &source, &mut resolution_signal, previous.as_deref()).await {
+                    Ok(resolved) => inner.update(id, |stored| {
+                        if previous.is_some() {
+                            // Nothing was kept, so no validator or layout from
+                            // the earlier mirror may reach the new one.
+                            // `segmented` stays: a preallocated part must still
+                            // never be read as progress.
+                            stored.etag = None;
+                            stored.last_modified = None;
+                            stored.segments = None;
+                            stored.verification = None;
+                            stored.job.downloaded = 0;
+                        }
+                        stored.transfer_url = Some(resolved.url);
+                        stored.expected_size = Some(resolved.size);
+                        stored.job.total = Some(resolved.size);
+                        stored.job.sha256 = resolved.sha256;
+                    }),
+                    // The mirror chosen earlier is still usable when the
+                    // Metalink itself cannot be fetched again.
+                    Err(error) if previous.is_some() && error != "MOBILE_NETWORK_BLOCKED" => Ok(()),
+                    Err(error) => Err(error),
+                }
             } else {
-                inner.update(id, |stored| stored.transfer_url = Some(source.to_string()))
+                inner.update(id, |stored| {
+                    stored.transfer_url = Some(source.to_string());
+                    // Without an exact size the total recorded at admission is
+                    // a catalog's display size, which may be rounded. From here
+                    // on `total` holds only what a response established.
+                    if stored.expected_size.is_none() {
+                        stored.job.total = None;
+                    }
+                })
             }
         };
         tokio::select! {
@@ -119,8 +154,30 @@ pub(super) async fn execute_transfer(
         directory, known_remaining, outstanding, &http_space_identity(&snapshot.job),
         snapshot.space_acknowledgement.as_deref(),
     )?;
+    // Every byte of a single-stream part is already on disk: such a part only
+    // grows as responses are written to it, and its total was recorded from the
+    // response (or the Metalink) those bytes belong to. Asking the server again
+    // could add nothing, and real mirrors answer the empty remaining range with
+    // a 416 that carries no validator. Go straight to the local signature, size
+    // and checksum verification that every download must pass before it is
+    // published.
+    //
+    // That holds only for a part that is itself a whole ZIM. Anything else,
+    // such as an error page a mirror served in place of the archive, already
+    // failed that verification once and can only be put right by the server,
+    // so it takes the ordinary request path below.
+    let complete_part = !snapshot.segmented
+        && downloaded >= 80
+        && known_total == Some(downloaded)
+        && {
+            let mut header = [0u8; 80];
+            file.seek(std::io::SeekFrom::Start(0)).await.map_err(|e| e.to_string())?;
+            file.read_exact(&mut header).await.is_ok()
+                && header[..4] == *b"ZIM\x04"
+                && zim_length(&header, downloaded) == ZimLength::Whole
+        };
     // A byte count is not proof of object identity. Never append without If-Range.
-    if downloaded > 0 && validator(&snapshot).is_none() {
+    if !complete_part && downloaded > 0 && validator(&snapshot).is_none() {
         // Request a full response, but retain the old bytes until its declared
         // size passes preflight. The full-response path truncates before writing.
         downloaded = 0;
@@ -146,7 +203,12 @@ pub(super) async fn execute_transfer(
     // A 206 may legally end before the object, but an unbounded continuation
     // loop lets a short-range server issue request after request forever.
     let mut short_body_continues = 0u32;
+    let mut body_retries = 0;
+    let mut retry_delay = None;
     'transfer: {
+    if complete_part {
+        break 'transfer;
+    }
     // A durable layout resumes each segment at its own synced offset without a
     // probe request. Every segment still sends If-Range, so a changed object
     // restarts the transfer instead of mixing representations.
@@ -220,6 +282,17 @@ pub(super) async fn execute_transfer(
             let action = *signal.borrow();
             return stop_file(inner, id, &mut file, downloaded, action).await;
         }
+        if let Some(delay) = retry_delay.take() {
+            tokio::select! {
+                biased;
+                _ = &mut network_denied => return stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await,
+                _ = signal.changed() => {
+                    let action = *signal.borrow();
+                    return stop_file(inner, id, &mut file, downloaded, action).await;
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+        }
         snapshot = inner.snapshot(id)?;
         let transfer = download_url(inner, id, snapshot.transfer_url.as_deref().ok_or("Download has no transfer URL")?)?;
         let mut headers = http::HeaderMap::new();
@@ -238,8 +311,29 @@ pub(super) async fn execute_transfer(
                 let action = *signal.borrow();
                 return stop_file(inner, id, &mut file, downloaded, action).await;
             }
-            result = download_request(inner, id, transfer.clone(), headers) => result?,
+            result = download_request(inner, id, transfer.clone(), headers) => match result {
+                Ok(response) => response,
+                Err(error)
+                    if error.starts_with("Requesting download:")
+                        && !error.contains("Unsafe HTTP redirect")
+                        && !error.contains("Too many HTTP redirects")
+                        && body_retries < BODY_RETRIES =>
+                {
+                    body_retries += 1;
+                    retry_delay = Some(segment_delay(body_retries, 0, None));
+                    continue;
+                }
+                Err(error) => return Err(error),
+            },
         };
+        let status = response.status();
+        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && body_retries < BODY_RETRIES
+        {
+            body_retries += 1;
+            retry_delay = Some(segment_delay(body_retries, 0, Some(response.headers())));
+            continue;
+        }
         if response
             .headers()
             .get(CONTENT_ENCODING)
@@ -247,7 +341,6 @@ pub(super) async fn execute_transfer(
         {
             return Err("Encoded HTTP download cannot be resumed safely".into());
         }
-        let status = response.status();
         if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
             let total = response
                 .headers()
@@ -448,6 +541,8 @@ pub(super) async fn execute_transfer(
                 }
             }
         }
+        let retryable_body = matches!(&response, TransferResponse::Http(_))
+            && (etag.is_some() || modified.is_some());
         // Validators are durable before the first byte associated with them is written.
         file.flush().await.map_err(|e| e.to_string())?;
         file.sync_data().await.map_err(|e| e.to_string())?;
@@ -475,24 +570,34 @@ pub(super) async fn execute_transfer(
         let mut buffer = vec![0u8; READ_BUDGET];
         let mut writer = tokio::io::BufWriter::with_capacity(WRITE_BUDGET, file);
         let mut speed_tick = Instant::now();
-        loop {
+        let body_error = loop {
             let Some(permit) = bandwidth_permit(inner, signal).await? else {
                 let action = *signal.borrow();
                 return stop_buffered(inner, id, &mut writer, downloaded, action).await;
             };
-            let count = tokio::select! {
+            let result = tokio::select! {
                 biased;
                 _ = &mut network_denied => return stop_buffered(inner, id, &mut writer, downloaded, Signal::Interrupt).await,
                 _ = signal.changed() => {
                     let action = *signal.borrow();
                     return stop_buffered(inner, id, &mut writer, downloaded, action).await;
                 }
-                result = reader.read(&mut buffer[..permit.bytes]) => result.map_err(|e| format!("Receiving download: {e}"))?,
+                result = reader.read(&mut buffer[..permit.bytes]) => result,
+            };
+            let count = match result {
+                Ok(count) => count,
+                Err(error) => {
+                    refund_bandwidth(inner, &permit, 0)?;
+                    break Some(error);
+                }
             };
             refund_bandwidth(inner, &permit, count)?;
             if count == 0 {
-                break;
+                break None;
             }
+            // Payload bytes are flowing; reset request-phase retry count so
+            // transient connect/5xx retries do not starve mid-stream recovery.
+            body_retries = 0;
             let chunk = &buffer[..count];
             let next_received = received
                 .checked_add(chunk.len() as u64)
@@ -564,6 +669,30 @@ pub(super) async fn execute_transfer(
                 })?;
                 checkpoint = Instant::now();
             }
+        };
+        if let Some(error) = body_error {
+            // Retry at the exact checkpoint on the same retained inode. The
+            // next response must pass the normal If-Range/Content-Range and
+            // validator checks; QUIC and unvalidated representations are not
+            // retried through this path.
+            if !retryable_body || downloaded == 0 || body_retries >= BODY_RETRIES {
+                return Err(format!("Receiving download: {error}"));
+            }
+            writer.flush().await.map_err(|error| format!("Flushing download: {error}"))?;
+            file = writer.into_inner();
+            file.sync_data().await.map_err(|error| format!("Synchronizing download progress: {error}"))?;
+            inner.update(id, |stored| {
+                stored.job.downloaded = downloaded;
+                stored.job.speed = 0;
+                stored.job.eta_seconds = None;
+            })?;
+            body_retries += 1;
+            retry_delay = Some(segment_delay(body_retries, 0, None));
+            checkpoint = Instant::now();
+            speed_since = checkpoint;
+            speed_start = downloaded;
+            last_speed = 0;
+            continue;
         }
         if response_bytes.is_some_and(|n| n != received) {
             return Err("Download response ended before its declared length".into());
@@ -609,14 +738,29 @@ pub(super) async fn execute_transfer(
     if downloaded < 80 {
         return Err("Downloaded file is too short to be a ZIM archive".into());
     }
-    let mut magic = [0u8; 4];
-    file.read_exact(&mut magic)
+    let mut header = [0u8; 80];
+    file.read_exact(&mut header)
         .await
         .map_err(|e| format!("Reading ZIM signature: {e}"))?;
-    if magic != *b"ZIM\x04" {
+    if header[..4] != *b"ZIM\x04" {
         return Err("Downloaded resource is not a ZIM archive (invalid magic)".into());
     }
     let snapshot = inner.snapshot(id)?;
+    match zim_length(&header, downloaded) {
+        ZimLength::Whole => {}
+        // With an exact size (a Metalink's or a shared library's) every byte
+        // of the object did arrive: it is the wrong object, and no retry can
+        // complete it.
+        ZimLength::EndsEarly if !snapshot.segmented && snapshot.expected_size != Some(downloaded) => {
+            // The response ended without an error, so its byte count was taken
+            // for the object's size. The archive says otherwise. Forget that
+            // size, so Retry can continue the part (or fetch it again) instead
+            // of being held to a length that was never the object's.
+            inner.update(id, |stored| stored.job.total = None)?;
+            return Err(ZIM_ENDED_EARLY.into());
+        }
+        _ => return Err(ZIM_LENGTH_MISMATCH.into()),
+    }
     file.seek(std::io::SeekFrom::Start(0))
         .await
         .map_err(|e| e.to_string())?;
@@ -645,6 +789,7 @@ pub(super) async fn execute_transfer(
                     file.into_std().await,
                     downloaded,
                     &digest,
+                    identity,
                     FinalizeMode::Worker,
                 );
             }
@@ -718,7 +863,16 @@ pub(super) async fn execute_transfer(
             return Err(CHECKSUM_LENGTH_CHANGED.into());
         }
         hashed += count as u64;
-        hasher.update(&buffer[..count]);
+        // Run CPU-bound SHA-256 compression off the Tokio async worker thread.
+        let chunk = std::mem::take(&mut buffer);
+        let (next_hasher, next_buffer) = tokio::task::spawn_blocking(move || {
+            hasher.update(&chunk[..count]);
+            (hasher, chunk)
+        })
+        .await
+        .map_err(|error| format!("Checksum worker failed: {error}"))?;
+        hasher = next_hasher;
+        buffer = next_buffer;
         #[cfg(test)]
         {
             let delay = inner.hash_delay.load(Ordering::Acquire);
@@ -739,7 +893,7 @@ pub(super) async fn execute_transfer(
         record_verification_failure(inner, id, after, &digest, &error);
         return Err(error);
     }
-    record_verification_success(inner, id, after, &digest)?;
+    record_verification_success(inner, id, after.clone(), &digest)?;
     if let Some(action) = worker_stop_action(inner, signal)? {
         return stop_file(inner, id, &mut file, downloaded, action).await;
     }
@@ -749,6 +903,7 @@ pub(super) async fn execute_transfer(
         file.into_std().await,
         downloaded,
         &digest,
+        after,
         FinalizeMode::Worker,
     )
 }

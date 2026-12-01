@@ -2,8 +2,9 @@
 //! Explicit full-archive edition cutover. Durable intent is evidence, never a
 //! restored authorization; all mutating entry points require the service's
 //! normal-writable/privacy/window admission lease and source-mutation gate.
+#![forbid(unsafe_code)]
 use crate::{
-    acquisition::{DownloadJob, DownloadManager},
+    acquisition::{DownloadJob, DownloadManager, ImportPublication},
     archive_source::{self, RetainedSource},
     catalog::CatalogEntry,
     imports::{ImportManager, ReadyImport},
@@ -86,6 +87,25 @@ pub struct EditionTransaction {
     pub rolled_back_installation_id: Option<String>,
     #[serde(default)]
     pub rollback_book: Option<Book>,
+    /// The person chose to stop keeping the superseded original: its file was
+    /// deleted (or was already gone, or belongs to another app) and it no
+    /// longer reserves its path, its provider grant or a rollback.
+    #[serde(default)]
+    pub original_discarded: bool,
+}
+/// What `edition_discard_original` did with the original's file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DiscardedFile {
+    /// Deleted permanently.
+    Deleted,
+    /// Moved to the system Trash.
+    Trashed,
+    /// Nothing was at the original's location any more; nothing was deleted.
+    Missing,
+    /// The original belongs to another app's document provider, which Kiwix
+    /// cannot delete from; only Kiwix's hold on it was released.
+    External,
 }
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,7 +142,12 @@ pub(crate) struct RollbackPreparation {
     source: RetainedSource,
 }
 #[derive(Default)]
-pub(crate) struct EditionManager { decisions: Mutex<HashMap<String, Decision>> }
+pub(crate) struct EditionManager {
+    decisions: Mutex<HashMap<String, Decision>>,
+    /// Serializes a rollback's commit with deleting a retained original, so
+    /// neither can act on a transaction the other is changing.
+    originals: Mutex<()>,
+}
 
 fn writable(state: &State) -> Result<(), String> {
     if state.settings.private_mode || state.settings.read_only {
@@ -271,7 +296,7 @@ impl EditionManager {
         let mut decisions = self.decisions.lock().map_err(|_| "Edition authorization unavailable")?;
         let decision = decisions.get_mut(token).ok_or("Select this edition again before downloading")?;
         authorize(decision, epoch, window)?;
-        decision.source.unchanged()?;
+        recheck_original(decision)?;
         std::fs::create_dir_all(&decision.directory).map_err(|error| format!("Opening edition download directory: {error}"))?;
         let directory = std::fs::canonicalize(&decision.directory).map_err(|error| error.to_string())?;
         let intent = store.update(|state| {
@@ -365,31 +390,41 @@ impl EditionManager {
         &self, store: &Store, intent_id: &str, ready: &ReadyImport,
         imports: &ImportManager, downloads: &DownloadManager,
     ) -> Result<EditionIntent, String> {
-        let result = imports.with_ready_sources(ready, |books, sources| {
+        let result = imports.with_ready_sources(ready, |books, sources, publication| {
             let state = store.read()?;
             writable(&state)?;
             let expected = state.edition_intents.iter().find(|intent| intent.id == intent_id)
                 .ok_or("Unknown edition intent")?;
-            if let Err(error) = verify_ready(expected, ready.receipt(), books, sources, downloads) {
-                return Ok(Err(error));
+            let (id, publication) = match verify_ready(expected, ready.receipt(), books, sources, publication) {
+                Ok(verified) => verified,
+                Err(error) => return Ok(Err(error)),
+            };
+            // Compare the worker's exact publication proof, not a persisted
+            // Ready identity. Hold its producer's ownership through the write.
+            match downloads.with_import_publication(id, &sources[0], publication, || {
+                Ok((|| {
+                    let identity = sources[0].identity()?;
+                    if expected.status == "ready" && expected.receipt.as_deref() == Some(ready.receipt())
+                        && expected.verified.as_ref() == Some(&books[0])
+                        && expected.verified_identity.as_ref() == Some(&identity)
+                    { return Ok(expected.clone()); }
+                    store.update(|state| {
+                        writable(state)?;
+                        ready.sources_unchanged()?;
+                        let intent = state.edition_intents.iter_mut().find(|intent| intent.id == intent_id)
+                            .ok_or("Unknown edition intent")?;
+                        if &*intent != expected { return Err("Edition intent changed during verification".into()); }
+                        intent.verified = Some(books[0].clone());
+                        intent.verified_identity = Some(identity);
+                        intent.receipt = Some(ready.receipt().into());
+                        intent.status = "ready".into();
+                        Ok(intent.clone())
+                    })
+                })())
+            }) {
+                Ok(recorded) => recorded.map(Ok),
+                Err(error) => Ok(Err(error)),
             }
-            if expected.status == "ready" && expected.receipt.as_deref() == Some(ready.receipt())
-                && expected.verified.as_ref() == Some(&books[0])
-                && expected.verified_identity.as_ref() == Some(&sources[0].identity()?)
-            { return Ok(Ok(expected.clone())); }
-            store.update(|state| {
-                writable(state)?;
-                let intent = state.edition_intents.iter_mut().find(|intent| intent.id == intent_id)
-                    .ok_or("Unknown edition intent")?;
-                if intent.destination != expected.destination || intent.download_id != expected.download_id
-                    || !matches!(intent.status.as_str(), "reserved" | "downloading" | "ready")
-                { return Err("Edition intent changed during verification".into()); }
-                intent.verified = Some(books[0].clone());
-                intent.verified_identity = Some(sources[0].identity()?);
-                intent.receipt = Some(ready.receipt().into());
-                intent.status = "ready".into();
-                Ok(intent.clone())
-            }).map(Ok)
         })?;
         match result {
             Ok(intent) => Ok(intent),
@@ -426,25 +461,27 @@ impl EditionManager {
         let decision = decisions.get(token).ok_or("Select this edition again before replacing")?;
         authorize(decision, epoch, window)?;
         if decision.intent_id.as_deref() != Some(intent_id) { return Err("Edition authorization belongs to another download".into()); }
-        decision.source.unchanged()?;
-        imports.with_ready_sources(ready, |books, sources| {
+        recheck_original(decision)?;
+        imports.with_ready_sources(ready, |books, sources, publication| {
             let state = store.read()?;
             validate_decision(decision, &state)?;
             let expected = state.edition_intents.iter().find(|intent| intent.id == intent_id)
                 .ok_or("Unknown edition intent")?.clone();
-            verify_ready(&expected, ready.receipt(), books, sources, downloads)?;
+            let (id, publication) = verify_ready(&expected, ready.receipt(), books, sources, publication)?;
             if expected.status != "ready" || expected.receipt.as_deref() != Some(ready.receipt())
                 || expected.verified_identity.as_ref() != Some(&sources[0].identity()?)
             { return Err("Verify this edition before replacing the installed archive".into()); }
-            store.update(|state| {
-                validate_decision(decision, state)?;
-                for source in sources { source.unchanged()?; }
-                let intent = state.edition_intents.iter().find(|intent| intent.id == intent_id)
-                    .ok_or("Unknown edition intent")?.clone();
-                if intent.status != "ready" || intent.receipt != expected.receipt
-                    || intent.verified_identity != expected.verified_identity
-                { return Err("Edition intent changed before commit".into()); }
-                state.replace_edition(&intent, &books[0], ready.receipt())
+            downloads.with_import_publication(id, &sources[0], publication, || {
+                store.update(|state| {
+                    validate_decision(decision, state)?;
+                    ready.sources_unchanged()?;
+                    let intent = state.edition_intents.iter().find(|intent| intent.id == intent_id)
+                        .ok_or("Unknown edition intent")?.clone();
+                    if intent != expected {
+                        return Err("Edition intent changed before commit".into());
+                    }
+                    state.replace_edition(&intent, &books[0], ready.receipt())
+                })
             })
         })
     }
@@ -472,6 +509,7 @@ impl EditionManager {
         let transaction = state.edition_transactions.iter().find(|entry| entry.id == transaction_id)
             .ok_or("Unknown edition transaction")?.clone();
         if transaction.rolled_back_installation_id.is_some() { return Err("This edition was already rolled back".into()); }
+        if transaction.original_discarded { return Err(ORIGINAL_DISCARDED.into()); }
         let current = state.books.iter().find(|book| book.installation_id == expected_installation
             && book.installation_id == transaction.replacement.installation_id)
             .ok_or("The installed edition changed; rollback cannot overwrite it")?.clone();
@@ -494,6 +532,7 @@ impl EditionManager {
         if prepared.epoch != epoch || prepared.window != window {
             return Err("Edition rollback authorization expired; choose rollback again".into());
         }
+        let _originals = self.originals.lock().map_err(|_| "Edition authorization unavailable")?;
         prepared.source.unchanged()?;
         if prepared.source.identity()? != prepared.transaction.original_identity {
             return Err("Original archive changed after rollback verification".into());
@@ -506,12 +545,126 @@ impl EditionManager {
                 .cloned().ok_or_else(|| "Rollback transaction disappeared".into())
         })
     }
+
+    /// Delete the superseded original of a committed edition and close its
+    /// transaction. Run on a blocking worker: a Trash on another volume copies.
+    /// A rollback cannot commit between the checks here and the deletion.
+    ///
+    /// The file is removed first and the transaction is marked afterwards: an
+    /// interruption in between leaves an open transaction whose original is
+    /// missing, which the next call closes. The opposite order could release
+    /// the original's reservation while its file still exists.
+    pub(crate) fn discard_original(
+        &self, store: &Store, transaction_id: &str, trash: bool,
+    ) -> Result<(EditionTransaction, DiscardedFile), String> {
+        let _originals = self.originals.lock().map_err(|_| "Edition authorization unavailable")?;
+        let state = store.read()?;
+        writable(&state)?;
+        let transaction = state.discardable_original(transaction_id)?.clone();
+        drop(state);
+        let file = remove_original(&transaction, trash)?;
+        let transaction = store.update(|state| {
+            writable(state)?;
+            state.discard_edition_original(&transaction)
+        })?;
+        Ok((transaction, file))
+    }
+}
+const ORIGINAL_UNAVAILABLE: &str = "The drive or folder holding the original is not available. Reconnect it and try again";
+const ORIGINAL_DISCARDED: &str = "The original of this edition was deleted, so it can no longer be rolled back";
+/// Whether `parent` is the folder the original was in, rather than what is
+/// left at its path while its volume is away. A mount point stays behind as
+/// an empty directory on the parent filesystem when its drive is unmounted,
+/// so an existing directory is not enough: it must be on the device recorded
+/// for the original (a file's folder is always on the file's own filesystem),
+/// or, because device numbers can change between mounts, at least hold
+/// something.
+fn folder_held_original(parent: &std::path::Path, recorded_device: Option<u64>) -> bool {
+    use cap_fs_ext::MetadataExt;
+    let Ok(directory) = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority()) else {
+        return false;
+    };
+    directory.dir_metadata().is_ok_and(|metadata| Some(metadata.dev()) == recorded_device)
+        || directory.entries().is_ok_and(|mut entries| entries.next().is_some())
+}
+/// Re-retain and identity-check the original as rollback does, then delete it
+/// through the library's own deletion path: the exact part cohort the archive
+/// declares, staged by exclusive rename, never a path sweep. Unlike rollback
+/// this does not checksum the content; a damaged original stays deletable.
+fn remove_original(transaction: &EditionTransaction, trash: bool) -> Result<DiscardedFile, String> {
+    let original = &transaction.original;
+    if original.source_reference.is_some() {
+        return Ok(DiscardedFile::External);
+    }
+    // Only a name that is absent from the folder that held it counts as gone.
+    // A folder that cannot be reached (an unplugged or unmounted drive) says
+    // nothing about the file, and closing the record then would give up the
+    // rollback without freeing anything. Any other failure is reported too,
+    // so an unreadable folder is never mistaken for a deleted file.
+    match std::fs::symlink_metadata(&original.path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // The device recorded for the original's first part.
+            let recorded = serde_json::to_value(&transaction.original_identity).ok()
+                .and_then(|identity| identity.get(0)?.get("device")?.as_u64());
+            let folder = std::path::Path::new(&original.path).parent()
+                .is_some_and(|parent| folder_held_original(parent, recorded));
+            return if folder { Ok(DiscardedFile::Missing) } else { Err(ORIGINAL_UNAVAILABLE.into()) };
+        }
+        Err(error) => return Err(format!("The original archive could not be checked, so it was not deleted: {error}")),
+        Ok(_) => {}
+    }
+    let source = archive_source::retain(original)
+        .map_err(|error| format!("The original archive could not be checked, so it was not deleted: {error}"))?;
+    if source.identity()? != transaction.original_identity {
+        return Err("The retained original archive changed since this update, so Kiwix did not delete it. Delete the file yourself if you no longer need it, then choose this again".into());
+    }
+    source.unchanged()?;
+    // Windows cannot move a file out from under these handles.
+    drop(source);
+    crate::library_files::delete_book(original, trash)?;
+    Ok(if trash { DiscardedFile::Trashed } else { DiscardedFile::Deleted })
 }
 fn authorize(decision: &Decision, epoch: u64, window: &str) -> Result<(), String> {
     if decision.epoch != epoch || decision.window != window || decision.token.is_empty() {
         return Err("Edition authorization expired; select this edition again".into());
     }
     Ok(())
+}
+/// `RetainedSource::unchanged` proves the path still names the pinned inode and
+/// compares size/mtime, but mtime is restorable. Recompute the full content
+/// identity, which includes Unix change time, before reserving or committing so
+/// a rewrite that restores timestamps cannot inherit the original's authority.
+/// A zero or degenerate Unix change time is not proof and refuses the operation;
+/// Windows exposes creation/modification time rather than change time, so there
+/// a deliberately restored mtime still leaves only the retained read handles as
+/// proof (the recheck still rejects replacement, growth and ordinary rewrites).
+fn recheck_original(decision: &Decision) -> Result<(), String> {
+    decision.source.unchanged()?;
+    if !change_times_provable(&decision.source)? {
+        return Err("The installed archive's change time is unavailable; select this edition again".into());
+    }
+    if decision.source.identity()? != decision.identity {
+        return Err("The installed archive changed; select this edition again".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn change_times_provable(source: &RetainedSource) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    for (_, file) in source.files() {
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        let nanos = metadata.ctime_nsec();
+        if !(0..1_000_000_000).contains(&nanos) || (metadata.ctime() == 0 && nanos == 0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(not(unix))]
+fn change_times_provable(_source: &RetainedSource) -> Result<bool, String> {
+    Ok(true)
 }
 fn validate_decision(decision: &Decision, state: &State) -> Result<(), String> {
     writable(state)?;
@@ -524,10 +677,10 @@ fn validate_decision(decision: &Decision, state: &State) -> Result<(), String> {
     { return Err("Catalog source changed; select this edition again".into()); }
     Ok(())
 }
-fn verify_ready(
-    intent: &EditionIntent, receipt: &str, books: &[Book], sources: &[RetainedSource],
-    downloads: &DownloadManager,
-) -> Result<(), String> {
+fn verify_ready<'a, 'b>(
+    intent: &'a EditionIntent, receipt: &str, books: &[Book], sources: &[RetainedSource],
+    publication: Option<&'b ImportPublication>,
+) -> Result<(&'a str, &'b ImportPublication), String> {
     if books.len() != 1 || sources.len() != 1 || books[0].path != intent.destination
         || !matches!(intent.status.as_str(), "reserved" | "downloading" | "ready")
     { return Err("Verified import does not belong to this edition intent".into()); }
@@ -535,10 +688,10 @@ fn verify_ready(
     if receipt != id && !receipt.strip_prefix(id).is_some_and(|suffix| suffix.starts_with(':')) {
         return Err("Edition receipt belongs to another acquisition".into());
     }
-    if intent.verified_identity.as_ref() != Some(&sources[0].identity()?) {
-        downloads.validate_edition_publication(id, &intent.destination, &sources[0])?;
-    }
-    check_book(&intent.selection, &books[0], intent.lineage_associated)
+    let publication = publication.filter(|proof| proof.destination() == intent.destination)
+        .ok_or("Edition import has no verified download publication")?;
+    check_book(&intent.selection, &books[0], intent.lineage_associated)?;
+    Ok((id, publication))
 }
 
 impl State {
@@ -604,6 +757,7 @@ impl State {
             id: id.clone(), intent_id: intent.id.clone(), original: intent.target.clone(),
             original_identity: intent.original_identity.clone(), replacement,
             revision, rolled_back_installation_id: None, rollback_book: None,
+            original_discarded: false,
         };
         self.consumed_acquisitions.insert(receipt.into());
         let durable = self.edition_intents.iter_mut().find(|entry| entry.id == intent.id)
@@ -614,9 +768,49 @@ impl State {
         Ok(transaction)
     }
 
+    /// A book that is the discarded original of an edition update. Its file
+    /// is gone or released, so it reserves nothing: not its path for a
+    /// download or an import, and not its provider grant.
+    pub(crate) fn original_discarded(&self, book: &Book) -> bool {
+        self.edition_transactions.iter().any(|transaction| transaction.original_discarded
+            && transaction.original.installation_id == book.installation_id)
+    }
+
+    /// The open transaction whose original may be deleted. A rolled-back
+    /// transaction's original is the installed archive again, and nothing the
+    /// library currently lists may be deleted through this path.
+    fn discardable_original(&self, transaction_id: &str) -> Result<&EditionTransaction, String> {
+        let transaction = self.edition_transactions.iter().find(|entry| entry.id == transaction_id)
+            .ok_or("Unknown edition transaction")?;
+        if transaction.rolled_back_installation_id.is_some() {
+            return Err("This edition was rolled back, so its original is the installed archive. Remove it from the library instead".into());
+        }
+        if transaction.original_discarded { return Err("The original of this edition was already deleted".into()); }
+        let original = &transaction.original;
+        if self.books.iter().any(|book| book.installation_id == original.installation_id
+            || book.path == original.path
+            || book.source_reference.as_ref().zip(original.source_reference.as_ref())
+                .is_some_and(|(installed, retained)| installed.reference == retained.reference)) {
+            return Err("The original of this edition is in the library. Remove it from the library instead".into());
+        }
+        Ok(transaction)
+    }
+
+    pub(crate) fn discard_edition_original(&mut self, expected: &EditionTransaction) -> Result<EditionTransaction, String> {
+        let current = self.discardable_original(&expected.id)?;
+        if current.original != expected.original || current.original_identity != expected.original_identity {
+            return Err("Edition transaction changed; its original was not released".into());
+        }
+        let transaction = self.edition_transactions.iter_mut().find(|entry| entry.id == expected.id)
+            .ok_or("Edition transaction is no longer available")?;
+        transaction.original_discarded = true;
+        Ok(transaction.clone())
+    }
+
     pub(crate) fn rollback_edition(&mut self, expected: &EditionTransaction) -> Result<Book, String> {
         let transaction = self.edition_transactions.iter().find(|entry| entry.id == expected.id)
             .ok_or("Edition transaction is no longer available")?;
+        if transaction.original_discarded { return Err(ORIGINAL_DISCARDED.into()); }
         if transaction.rolled_back_installation_id.is_some()
             || transaction.replacement != expected.replacement || transaction.original != expected.original {
             return Err("Edition transaction changed; rollback was not authorized".into());
@@ -819,6 +1013,74 @@ mod tests {
         state.settings.pinned_book_ids.push("old".into());
         state.reader_storage.insert(old.installation_id.clone(), serde_json::json!({"cookie": "private"}));
         (state, intent, new)
+    }
+
+    #[tokio::test]
+    async fn edition_ready_rechecks_its_download_even_with_a_saved_verified_identity() {
+        use sha2::{Digest, Sha256};
+        use std::{fs, time::Duration};
+
+        let root = std::env::temp_dir().join(format!("kiwix-edition-publication-{}", new_id()));
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let store = std::sync::Arc::new(Store::new(root.join("profile")).unwrap());
+        let download_state = root.join("downloads");
+        fs::create_dir(&download_state).unwrap();
+        let path = root.join("edition.zim");
+        let bytes = include_bytes!("../tests/fixtures/small.zim");
+        fs::write(&path, bytes).unwrap();
+        let path_str = path.to_str().unwrap();
+        let book = crate::imports::load_book(path_str, true, false).unwrap();
+        let (_, mut intent, _) = setup(false);
+        let id = new_id();
+        intent.destination = path_str.to_owned();
+        intent.download_id = Some(id.clone());
+        intent.status = "downloading".into();
+        intent.receipt = None;
+        intent.verified = None;
+        intent.verified_identity = None;
+        intent.selection.entry.name = book.metadata.name;
+        intent.selection.entry.language = book.metadata.language;
+        intent.selection.entry.date = book.metadata.date;
+        intent.selection.entry.tags = book.metadata.tags;
+        store.update(|state| {
+            state.edition_intents.push(intent.clone());
+            Ok(())
+        }).unwrap();
+
+        let ownership = crate::torrent::CleanupEntry::retain(&path, &fs::File::open(&path).unwrap()).unwrap();
+        let digest = hex::encode(Sha256::digest(bytes));
+        let journal = serde_json::json!({ (id.clone()): {
+            "id": &id, "url": &intent.selection.entry.url, "fileName": "edition.zim",
+            "destination": path_str, "status": "complete", "downloaded": bytes.len(),
+            "total": bytes.len(), "speed": 0,
+            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z",
+            "publication": {"size": bytes.len(), "sha256": digest},
+            "publishedOwnership": ownership,
+        }});
+        fs::write(download_state.join("downloads.json"), serde_json::to_vec(&journal).unwrap()).unwrap();
+        let downloads = DownloadManager::new(download_state, store.clone(), Default::default()).unwrap();
+        let imports = ImportManager::new().unwrap();
+        imports.enqueue_publication(&id, vec![path_str.to_owned()], downloads.import_publication(&id)).unwrap();
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(ready) = imports.ready().into_iter().next() { break ready; }
+                imports.changed().notified().await;
+            }
+        }).await.unwrap();
+
+        let editions = EditionManager::new();
+        let admitted = editions.ready(&store, &intent.id, &ready, &imports, &downloads).unwrap();
+        assert!(admitted.verified_identity.is_some());
+        downloads.remove_terminal(&id).unwrap();
+        assert!(editions.ready(&store, &intent.id, &ready, &imports, &downloads).is_err());
+        assert_eq!(imports.status(&id).unwrap().state, crate::imports::ImportState::Failed);
+        assert_eq!(fs::read(&path).unwrap().as_slice(), bytes);
+        imports.shutdown();
+        drop(ready);
+        drop(downloads);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1062,6 +1324,306 @@ mod tests {
         refreshed.entry.url = "https://example.org/substituted.zim".into();
         assert!(!same_selection(&intent.selection, &refreshed));
     }
+
+    #[test]
+    fn a_discarded_original_closes_its_transaction_and_refuses_rollback() {
+        let (mut state, intent, verified) = setup(false);
+        let transaction = state.replace_edition(&intent, &verified, "download").unwrap();
+        assert!(!transaction.original_discarded);
+        assert!(!state.original_discarded(&intent.target));
+        // A profile written before this field existed loads as "not discarded".
+        let mut saved = serde_json::to_value(&transaction).unwrap();
+        assert_eq!(saved["originalDiscarded"], false);
+        saved.as_object_mut().unwrap().remove("originalDiscarded");
+        assert_eq!(serde_json::from_value::<EditionTransaction>(saved).unwrap(), transaction);
+
+        let discarded = state.discard_edition_original(&transaction).unwrap();
+        assert!(discarded.original_discarded);
+        assert!(state.original_discarded(&intent.target));
+        assert!(!state.original_discarded(&state.books[0]));
+        state.validate().unwrap();
+        // The current edition and every reference transition are untouched.
+        assert_eq!(state.books[0], transaction.replacement);
+        assert_eq!(state.reference_revision, transaction.revision);
+        let error = state.rollback_edition(&discarded).unwrap_err();
+        assert!(error.contains("was deleted") && error.contains("rolled back"), "{error}");
+        assert_eq!(state.books[0], transaction.replacement);
+        assert!(state.discard_edition_original(&transaction).unwrap_err().contains("already deleted"));
+    }
+
+    #[test]
+    fn an_original_the_library_lists_again_is_never_discarded() {
+        // After a rollback the original is the installed archive.
+        let (mut state, intent, verified) = setup(false);
+        let transaction = state.replace_edition(&intent, &verified, "download").unwrap();
+        state.rollback_edition(&transaction).unwrap();
+        let rolled_back = state.edition_transactions[0].clone();
+        let error = state.discard_edition_original(&rolled_back).unwrap_err();
+        assert!(error.contains("rolled back"), "{error}");
+        assert!(!state.edition_transactions[0].original_discarded);
+
+        // A library row at the original's location, however it got there.
+        let (mut state, intent, verified) = setup(false);
+        let transaction = state.replace_edition(&intent, &verified, "download").unwrap();
+        let mut listed = book("other", "2024-01");
+        listed.path.clone_from(&transaction.original.path);
+        state.books.push(listed);
+        let error = state.discard_edition_original(&transaction).unwrap_err();
+        assert!(error.contains("is in the library"), "{error}");
+        assert!(!state.edition_transactions[0].original_discarded);
+
+        // A transaction whose original was swapped is not the one confirmed.
+        let (mut state, intent, verified) = setup(false);
+        let transaction = state.replace_edition(&intent, &verified, "download").unwrap();
+        let mut forged = transaction.clone();
+        forged.original.path = "/archives/another.zim".into();
+        assert!(state.discard_edition_original(&forged).is_err());
+        assert!(!state.edition_transactions[0].original_discarded);
+    }
+
+    /// The whole command against real files: the superseded original is
+    /// deleted through the library's own deletion path, its name becomes
+    /// available again, and rollback says why it is gone.
+    #[cfg(desktop)]
+    #[tokio::test]
+    async fn discarding_a_retained_original_deletes_it_and_frees_its_name() {
+        use serde_json::json;
+        use std::{fs, path::Path};
+        let root = std::env::temp_dir().join(format!("kiwix-edition-discard-{}", new_id()));
+        fs::create_dir(&root).unwrap();
+        let root = fs::canonicalize(root).unwrap();
+        let library = root.join("library");
+        fs::create_dir(&library).unwrap();
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.zim");
+        let service = crate::service::Service::new(root.join("profile"), false, false).unwrap();
+        let generation = service.launch_generation();
+        let commit = |name: &str, folder: &Path| {
+            let original_path = folder.join(format!("{name}-original.zim"));
+            let replacement_path = library.join(format!("{name}-replacement.zim"));
+            fs::copy(&fixture, &original_path).unwrap();
+            fs::copy(&fixture, &replacement_path).unwrap();
+            let mut original = crate::imports::load_book(original_path.to_str().unwrap(), false, false).unwrap();
+            original.metadata.date = "2024-01".into();
+            let mut replacement = original.clone();
+            replacement.path = replacement_path.to_string_lossy().into_owned();
+            replacement.metadata.id = new_id();
+            replacement.metadata.date = "2025-01".into();
+            replacement.installation_id = new_installation_id();
+            let entry: CatalogEntry = serde_json::from_value(json!({
+                "id":format!("urn:uuid:{}", replacement.metadata.id),
+                "title":replacement.metadata.title,"description":replacement.metadata.description,
+                "language":replacement.metadata.language,"creator":replacement.metadata.creator,
+                "publisher":replacement.metadata.publisher,"date":replacement.metadata.date,
+                "name":replacement.metadata.name,"tags":replacement.metadata.tags,
+                "size":replacement.metadata.size,"articleCount":replacement.metadata.article_count,
+                "mediaCount":replacement.metadata.media_count,"url":format!("https://example.org/{name}.zim"),
+                "thumbnailUrl":null,"torrentUrl":null
+            })).unwrap();
+            let receipt = format!("{name}-job");
+            let intent = EditionIntent {
+                id: new_id(),
+                selection: EditionSelection {
+                    source_id: "a".repeat(64), source_url: "https://example.org/catalog".into(),
+                    entry_id: "b".repeat(64), catalog_generation: 1, entry,
+                },
+                lineage_associated: true,
+                target: original.clone(),
+                original_identity: archive_source::retain(&original).unwrap().identity().unwrap(),
+                destination: replacement.path.clone(), download_directory: library.to_string_lossy().into_owned(),
+                download_id: Some(receipt.clone()), receipt: Some(receipt.clone()),
+                status: "ready".into(), verified: Some(replacement.clone()),
+                verified_identity: None, transaction_id: None,
+            };
+            let transaction = service.store.update(|state| {
+                state.settings.trash_deleted_files = false;
+                state.books.retain(|book| book.metadata.id != original.metadata.id);
+                state.books.push(original.clone());
+                state.edition_intents.push(intent.clone());
+                state.replace_edition(&intent, &replacement, &receipt)
+            }).unwrap();
+            // Only the transaction under test may claim this archive's UUID.
+            service.store.update(|state| {
+                state.books.retain(|book| book.installation_id != transaction.replacement.installation_id);
+                Ok(())
+            }).unwrap();
+            (original_path, replacement_path, transaction)
+        };
+        let reserved = |path: &Path| service.store
+            .with_acquisition_destination(path, || -> Result<(), String> { Ok(()) }).is_err();
+        let import = |path: &Path| service.clone().dispatch("import_archives", json!({
+            "paths":[path.to_string_lossy()],"privacyGeneration":generation
+        }));
+        let discard = |id: &str| service.clone().dispatch("edition_discard_original", json!({
+            "transactionId":id,"privacyGeneration":generation
+        }));
+
+        let (original_path, replacement_path, transaction) = commit("first", &library);
+        // While the original is retained its name is reserved and not importable.
+        assert!(reserved(&original_path));
+        let refused = import(&original_path).await.unwrap();
+        assert!(refused["errors"].to_string().contains("edition decision"), "{refused}");
+
+        // A deletion that fails changes nothing: here the Trash is refused under test.
+        service.store.update(|state| { state.settings.trash_deleted_files = true; Ok(()) }).unwrap();
+        let error = discard(&transaction.id).await.unwrap_err();
+        assert!(error.contains("Moving archive to Trash"), "{error}");
+        assert_eq!(fs::read(&original_path).unwrap(), fs::read(&fixture).unwrap());
+        assert!(!service.store.read().unwrap().edition_transactions[0].original_discarded);
+        assert!(reserved(&original_path));
+        service.store.update(|state| { state.settings.trash_deleted_files = false; Ok(()) }).unwrap();
+
+        // An original that changed since the update is not the one retained.
+        let saved = fs::read(&original_path).unwrap();
+        fs::rename(&original_path, library.join("aside.zim")).unwrap();
+        fs::write(&original_path, &saved).unwrap();
+        let error = discard(&transaction.id).await.unwrap_err();
+        assert!(error.contains("changed since this update"), "{error}");
+        assert_eq!(fs::read(&original_path).unwrap(), saved);
+        fs::remove_file(&original_path).unwrap();
+        fs::rename(library.join("aside.zim"), &original_path).unwrap();
+        // On Unix the rename moved the inode's change time, so the recorded
+        // and current identity now differ for good: the person deletes such a
+        // file, and the command then only closes the transaction.
+        #[cfg(unix)]
+        {
+            assert!(discard(&transaction.id).await.unwrap_err().contains("changed since this update"));
+            assert!(original_path.exists());
+        }
+
+        // The ordinary case, on a second untouched transaction.
+        let (second_original, second_replacement, second) = commit("second", &library);
+        let reply = discard(&second.id).await.unwrap();
+        assert_eq!(reply["originalFile"], "deleted", "{reply}");
+        assert_eq!(reply["transaction"]["id"], second.id.as_str());
+        assert_eq!(reply["transaction"]["originalDiscarded"], true);
+        assert!(!second_original.exists());
+        assert_eq!(fs::read(&second_replacement).unwrap(), fs::read(&fixture).unwrap());
+        let mut names: Vec<_> = fs::read_dir(&library).unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, ["first-original.zim", "first-replacement.zim", "second-replacement.zim"],
+            "only the discarded original may be gone, and no staging folder may remain");
+        // Rollback and a second discard are refused, each saying why.
+        let error = service.clone().dispatch("edition_rollback", json!({
+            "transactionId":second.id,"expectedInstallationId":second.replacement.installation_id,
+            "privacyGeneration":generation
+        })).await.unwrap_err();
+        assert!(error.contains("was deleted"), "{error}");
+        assert!(discard(&second.id).await.unwrap_err().contains("already deleted"));
+        // Its name can be published to and imported from again.
+        assert!(!reserved(&second_original));
+        fs::copy(&fixture, &second_original).unwrap();
+        let readmitted = import(&second_original).await.unwrap();
+        assert_eq!(readmitted["errors"], json!([]), "{readmitted}");
+        assert_eq!(readmitted["books"][0]["path"], second_original.to_string_lossy().as_ref());
+        // The retained original of the other transaction is still protected.
+        assert!(reserved(&original_path));
+
+        // An unreachable folder (an unplugged drive) is not a deleted file:
+        // the record stays open, so rollback is still there on reconnection.
+        let away = root.join("unplugged");
+        fs::rename(&library, &away).unwrap();
+        let error = discard(&transaction.id).await.unwrap_err();
+        assert!(error.contains("is not available. Reconnect it"), "{error}");
+        assert!(!service.store.read().unwrap().edition_transactions[0].original_discarded);
+        fs::rename(&away, &library).unwrap();
+        assert!(reserved(&original_path));
+
+        // An original at the root of a mount point whose drive is unmounted:
+        // the path's folder exists, but it is the empty directory left on
+        // another filesystem. Modelled by an original alone in its folder
+        // whose recorded device is changed to one the folder is not on (a
+        // real unmounted mount point cannot be made here), then removed.
+        let lonely = root.join("mount-point");
+        fs::create_dir(&lonely).unwrap();
+        let (third_original, _, third) = commit("third", &lonely);
+        let recorded = third.original_identity.clone();
+        let elsewhere: ContentIdentity = {
+            let mut identity = serde_json::to_value(&recorded).unwrap();
+            identity[0]["device"] = json!(identity[0]["device"].as_u64().unwrap() + 1);
+            serde_json::from_value(identity).unwrap()
+        };
+        let record = |identity: &ContentIdentity| service.store.update(|state| {
+            state.edition_transactions.iter_mut().find(|saved| saved.id == third.id).unwrap()
+                .original_identity = identity.clone();
+            Ok(())
+        }).unwrap();
+        record(&elsewhere);
+        fs::remove_file(&third_original).unwrap();
+        let error = discard(&third.id).await.unwrap_err();
+        assert!(error.contains("is not available. Reconnect it"), "{error}");
+        assert!(reserved(&third_original));
+        // The same empty folder on the recorded device did hold the file.
+        record(&recorded);
+        let reply = discard(&third.id).await.unwrap();
+        assert_eq!(reply["originalFile"], "missing", "{reply}");
+        assert!(!reserved(&third_original));
+
+        // A file the person already deleted leaves only the record to close.
+        fs::remove_file(&original_path).unwrap();
+        let reply = discard(&transaction.id).await.unwrap();
+        assert_eq!(reply["originalFile"], "missing", "{reply}");
+        assert_eq!(reply["transaction"]["originalDiscarded"], true);
+        assert!(replacement_path.is_file());
+        assert!(!reserved(&original_path));
+
+        // The decision is durable.
+        service.shutdown().await.unwrap();
+        drop(service);
+        let store = Store::new(root.join("profile")).unwrap();
+        assert!(store.read().unwrap().edition_transactions.iter().all(|saved| saved.original_discarded));
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_the_folder_that_held_the_original_makes_it_missing() {
+        use cap_fs_ext::MetadataExt;
+        let folder = std::env::temp_dir().join(format!("kiwix-edition-folder-{}", new_id()));
+        std::fs::create_dir(&folder).unwrap();
+        let device = cap_std::fs::Dir::open_ambient_dir(&folder, cap_std::ambient_authority())
+            .unwrap().dir_metadata().unwrap().dev();
+        // Empty: only the recorded device says this is the original's folder.
+        assert!(folder_held_original(&folder, Some(device)));
+        assert!(!folder_held_original(&folder, Some(device + 1)));
+        assert!(!folder_held_original(&folder, None));
+        // Device numbers can change between mounts; a folder that holds
+        // something is not an unmounted mount point.
+        std::fs::write(folder.join("other.zim"), b"neighbour").unwrap();
+        assert!(folder_held_original(&folder, Some(device + 1)));
+        assert!(folder_held_original(&folder, None));
+        // No folder at all.
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!folder_held_original(&folder, Some(device)));
+    }
+
+    #[test]
+    fn a_discarded_provider_original_gives_up_its_capability() {
+        let directory = std::env::temp_dir().join(format!("kiwix-edition-provider-{}", new_id()));
+        std::fs::create_dir(&directory).unwrap();
+        let store = Store::new(directory.clone()).unwrap();
+        let (_, mut intent, verified) = setup(false);
+        let provider = crate::provider_reference::ProviderReference {
+            reference: new_id(), display_name: "original.zim".into(), persistent: true,
+        };
+        intent.target.path = provider.path_marker();
+        intent.target.source_reference = Some(provider.clone());
+        let transaction = store.update(|state| {
+            state.books.push(intent.target.clone());
+            state.edition_intents.push(intent.clone());
+            state.replace_edition(&intent, &verified, "download")
+        }).unwrap();
+        // Both the transaction and its committed intent retain the grant.
+        assert!(store.retains_provider_reference(&provider.reference).unwrap());
+        // Kiwix cannot delete from another app's provider: nothing is deleted,
+        // and the reply says so instead of reporting a deletion.
+        let (discarded, file) = EditionManager::new().discard_original(&store, &transaction.id, false).unwrap();
+        assert_eq!(file, DiscardedFile::External);
+        assert!(discarded.original_discarded);
+        assert!(!store.retains_provider_reference(&provider.reference).unwrap());
+        drop(store);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -1170,5 +1732,73 @@ mod authorization_tests {
         drop(manager);
         drop(store);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reserve_rejects_an_original_rewritten_after_prepare() {
+        use std::{fs, io::{Seek, SeekFrom, Write}};
+        let directory = std::env::temp_dir().join(format!("kiwix-edition-original-{}", new_id()));
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("original.zim");
+        fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.zim"),
+            &source,
+        ).unwrap();
+        let mut old = crate::imports::load_book(source.to_str().unwrap(), false, false).unwrap();
+        old.metadata.name = "encyclopedia_eng".into();
+        old.metadata.language = "eng".into();
+        old.metadata.date = "2025-01".into();
+        old.metadata.tags = vec!["_flavour:maxi".into()];
+        let root = "https://example.org/catalog";
+        let selection = EditionSelection {
+            source_id: crate::catalog::source_id(root).unwrap(), source_url: root.into(),
+            entry_id: "opaque-newer-entry".into(), catalog_generation: 1,
+            entry: CatalogEntry {
+                id: "opaque-newer-entry".into(), title: old.metadata.title.clone(),
+                description: String::new(), language: old.metadata.language.clone(),
+                creator: String::new(), publisher: String::new(), date: "2026-01".into(),
+                name: old.metadata.name.clone(), tags: old.metadata.tags.clone(), size: old.metadata.size,
+                article_count: 1, media_count: 0, url: "https://example.org/new.zim".into(),
+                thumbnail_url: None, torrent_url: None, torrent_resolver_url: None,
+            },
+        };
+        // Real ZIM metadata may omit the flavour inferred by the catalog parser.
+        old.metadata.tags.clear();
+        let store = Store::new(directory.join("profile")).unwrap();
+        store.update(|state| {
+            state.books.push(old.clone());
+            state.settings.catalog_url = root.into();
+            state.settings.download_directory = directory.join("archives").to_string_lossy().into_owned();
+            Ok(())
+        }).unwrap();
+        let manager = EditionManager::new();
+        let prepared = manager.prepare(&store, 7, "main", &old, selection, true).unwrap();
+        // Rewrite the original in place without changing its length, then put
+        // mtime back. The stamp-only path still accepts it; the full content
+        // identity (which includes ctime) must not.
+        let modified = fs::metadata(&source).unwrap().modified().unwrap();
+        let mut file = fs::OpenOptions::new().write(true).open(&source).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.write_all(b"changed!").unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        fs::OpenOptions::new().write(true).open(&source).unwrap()
+            .set_modified(modified).unwrap();
+        {
+            let decisions = manager.decisions.lock().unwrap();
+            let decision = decisions.get(&prepared.token).unwrap();
+            assert!(
+                decision.source.unchanged().is_ok(),
+                "the stamp check cannot see a rewrite whose mtime was restored"
+            );
+            assert!(recheck_original(decision).is_err());
+        }
+        let error = manager.reserve(&store, &prepared.token, 7, "main").unwrap_err();
+        assert!(error.contains("installed archive changed"), "{error}");
+        assert!(store.read().unwrap().edition_intents.is_empty());
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
     }
 }

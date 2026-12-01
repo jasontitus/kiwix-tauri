@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Segmented (multi-range) HTTP transfers with durable per-range progress.
+#![forbid(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
 
@@ -210,7 +211,11 @@ pub(super) async fn segment_worker(
     let mut writer = BufWriter::with_capacity(WRITE_BUDGET, file);
     let mut buffer = vec![0u8; READ_BUDGET];
     let mut retries = 0usize;
+    // Ranges that ended early without a transport error. Unlike `retries` this
+    // never resets, so such a server cannot keep the worker requesting forever.
+    let mut short_bodies = 0u32;
     let mut since_sync = Instant::now();
+    let mut retry_delay = None;
     loop {
         if *stop.borrow() || *signal.borrow() != Signal::Run {
             flush_segment(&mut writer, counters, index, done).await?;
@@ -219,6 +224,11 @@ pub(super) async fn segment_worker(
         if done >= length {
             flush_segment(&mut writer, counters, index, done).await?;
             return Ok(());
+        }
+        if let Some(delay) = retry_delay.take() {
+            if !segment_sleep(&mut stop, &mut signal, delay).await? {
+                return Ok(()); // The previous attempt already flushed its progress.
+            }
         }
         let request_start = range.start + done;
         let expected = range.end - request_start + 1;
@@ -349,16 +359,15 @@ pub(super) async fn segment_worker(
                 "Object validator changed during a segmented transfer",
             ));
         }
-        let before = done;
         let mut received = 0u64;
         let stream = response
             .bytes_stream()
             .map(|result| result.map_err(std::io::Error::other));
         futures_util::pin_mut!(stream);
         let mut reader = StreamReader::new(stream);
-        loop {
+        let body_error = loop {
             if received >= expected {
-                break;
+                break None;
             }
             let remaining = (expected - received).min(READ_BUDGET as u64) as usize;
             let permit = tokio::select! {
@@ -378,7 +387,7 @@ pub(super) async fn segment_worker(
                 flush_segment(&mut writer, counters, index, done).await?;
                 return Ok(());
             };
-            let count = tokio::select! {
+            let result = tokio::select! {
                 biased;
                 changed = stop.changed() => {
                     if changed.is_err() || *stop.borrow() {
@@ -394,19 +403,18 @@ pub(super) async fn segment_worker(
                     }
                     continue;
                 }
-                result = reader.read(&mut buffer[..permit.bytes.min(remaining)]) => match result {
-                    Ok(count) => count,
-                    Err(error) => {
-                        flush_segment(&mut writer, counters, index, done).await?;
-                        return Err(SegmentError::fatal(format!(
-                            "Receiving download segment: {error}"
-                        )));
-                    }
-                },
+                result = reader.read(&mut buffer[..permit.bytes.min(remaining)]) => result,
+            };
+            let count = match result {
+                Ok(count) => count,
+                Err(error) => {
+                    refund_bandwidth(inner, &permit, 0).map_err(SegmentError::fatal)?;
+                    break Some(error);
+                }
             };
             refund_bandwidth(inner, &permit, count).map_err(SegmentError::fatal)?;
             if count == 0 {
-                break;
+                break None;
             }
             if count as u64 > expected - received {
                 return Err(SegmentError::fatal(
@@ -424,25 +432,28 @@ pub(super) async fn segment_worker(
             received += count as u64;
             done += count as u64;
             counters.written[index].store(done, Ordering::Release);
+            // Payload is flowing again, so earlier transient failures are over.
+            // Like the single-stream path, count only failures in a row: a
+            // multi-gigabyte range must survive more than eight drops in total.
+            retries = 0;
             if since_sync.elapsed() >= SYNC_INTERVAL {
                 flush_segment(&mut writer, counters, index, done).await?;
                 since_sync = Instant::now();
             }
-        }
+        };
         flush_segment(&mut writer, counters, index, done).await?;
-        if done > before {
-            retries = 0;
-        }
         if received < expected {
+            if body_error.is_none() {
+                short_bodies += 1;
+            }
             retries += 1;
-            if retries > SEGMENT_RETRIES {
-                return Err(SegmentError::fatal(
-                    "Download segment ended before its declared length",
-                ));
+            if retries > SEGMENT_RETRIES || short_bodies > SHORT_BODY_CONTINUES {
+                return Err(SegmentError::fatal(match body_error {
+                    Some(error) => format!("Receiving download segment: {error}"),
+                    None => "Download segment ended before its declared length".into(),
+                }));
             }
-            if !segment_sleep(&mut stop, &mut signal, segment_delay(retries, index, None)).await? {
-                return Ok(());
-            }
+            retry_delay = Some(segment_delay(retries, index, None));
             continue;
         }
         if done == length {

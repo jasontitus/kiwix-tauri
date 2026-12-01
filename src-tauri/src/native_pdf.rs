@@ -17,6 +17,7 @@ pub use presentation::Presentation;
 pub use cleanup::retry_cleanup;
 pub use cleanup::Report;
 pub(crate) use cleanup::Files;
+pub(crate) use cleanup::sweep_stale;
 #[cfg(test)]
 #[path = "native_pdf/origin_tests.rs"]
 mod origin_tests;
@@ -84,9 +85,11 @@ impl OwnedPdf {
         #[cfg(target_os = "ios")]
         {
             use std::os::unix::ffi::OsStrExt;
-            unsafe extern "C" { fn kiwix_pdf_exclude_scratch(path: *const std::ffi::c_char) -> bool; }
+            unsafe extern "C" { safe fn kiwix_pdf_exclude_scratch(path: crate::ffi::CPath<'_>) -> bool; }
             let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).map_err(|_| "Invalid PDF scratch directory")?;
-            if !unsafe { kiwix_pdf_exclude_scratch(path.as_ptr()) } {
+            // SAFETY: `path` is a live NUL-terminated C string for the call;
+            // native reads it synchronously and retains no pointer.
+            if !kiwix_pdf_exclude_scratch(crate::ffi::CPath::new(&path)) {
                 return Err("iOS could not exclude PDF temporary storage from backup".into());
             }
         }
@@ -326,6 +329,10 @@ pub async fn render(app: tauri::AppHandle, snapshot: Snapshot, scratch_root: Pat
     impl Drop for CancelOnDrop { fn drop(&mut self) { self.0.cancel(); } }
     let _cancel_on_drop = CancelOnDrop(cancel.clone());
     let read_cancel = cancel.clone();
+    // Scratch of a process that was killed mid-export holds a captured article.
+    // Reclaim it now, detached: a large leftover tree must not delay this export.
+    let (stale_root, stale_report) = (scratch_root.clone(), report.clone());
+    drop(tokio::task::spawn_blocking(move || cleanup::sweep_stale(&stale_root, &stale_report)));
     // Snapshot capture has already completed in the authenticated live frame.
     // No archive reload can erase interactive state between capture and export.
     let mut owned = OwnedPdf::create(&scratch_root, report, permit)?;

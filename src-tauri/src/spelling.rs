@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 //! Explicit, cancellable spelling dictionaries built from public archive titles.
 //! Existing caches load single-flight in read-only workers; `building` covers
 //! loading as well as explicit indexing. Interactive calls never scan a cache.
@@ -87,8 +87,30 @@ impl Identity {
         })
     }
 
+    /// The same identity computed from the retained source's file identity,
+    /// without opening the archive. Used only to decide which cache files
+    /// still belong to a library entry.
+    pub(crate) fn from_content(
+        content: &crate::integrity::ContentIdentity,
+        metadata: &ArchiveMetadata,
+        installation_id: &str,
+    ) -> Result<Self, String> {
+        Ok(Self {
+            generation: Self::content_generation(content)?,
+            version: VERSION,
+            uuid: metadata.id.clone(),
+            installation_id: installation_id.to_owned(),
+            archive_bytes: metadata.size,
+            articles: metadata.article_count,
+        })
+    }
+
     fn generation(archive: &Archive) -> Result<[u8; 32], String> {
-        let bytes = serde_json::to_vec(&archive.content_identity()?).map_err(err)?;
+        Self::content_generation(&archive.content_identity()?)
+    }
+
+    fn content_generation(content: &crate::integrity::ContentIdentity) -> Result<[u8; 32], String> {
+        let bytes = serde_json::to_vec(content).map_err(err)?;
         Ok(sha256::hash(&bytes).into())
     }
 
@@ -558,6 +580,81 @@ impl SpellingManager {
         Ok(status)
     }
 
+    /// Whether a spelling cache directory exists at all (most profiles never
+    /// build a dictionary). Metadata only.
+    pub(crate) fn cache_present(&self) -> bool {
+        fs::symlink_metadata(&self.directory).is_ok_and(|metadata| metadata.is_dir())
+    }
+
+    /// Remove cache files no library entry can use: dictionaries (`.words`)
+    /// and rollback backups (`.previous`) of keys outside `live`, and every
+    /// staging (`.tmp`) or scratch (`.run`) file a killed build left behind.
+    /// `live` must describe every library entry; the caller skips the sweep
+    /// while any entry is unavailable. Nothing runs while a build or cache
+    /// load is active, or while caches are not writable. Only exact cache
+    /// names are removed, through the retained no-follow directory, and only
+    /// regular files. Returns how many files were removed.
+    pub(crate) fn sweep(&self, live: &[Identity]) -> Result<usize, String> {
+        // Holding lifecycle keeps a build from starting until the sweep ends.
+        let _lifecycle = self.lifecycle.lock().map_err(err)?;
+        let mut keep: std::collections::HashSet<String> = live.iter().map(Identity::key).collect();
+        {
+            let inner = self.inner.lock().map_err(err)?;
+            if !inner.writable
+                || inner.job.as_ref().is_some_and(|job| !job.handle.is_finished())
+                || inner.loads.values().any(|handle| !handle.is_finished())
+            {
+                return Ok(0);
+            }
+            // Whatever this process already resolved stays, even if the
+            // caller derived a different key for it.
+            keep.extend(inner.dictionaries.keys().cloned());
+            keep.extend(inner.statuses.keys().cloned());
+            keep.extend(inner.failures.keys().cloned());
+        }
+        let dir = match open_directory(&self.directory, false) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(err(error)),
+        };
+        let mut names = Vec::new();
+        for entry in dir.entries().map_err(err)? {
+            let entry = entry.map_err(err)?;
+            if !entry.file_type().map_err(err)?.is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str() {
+                names.push(name.to_owned());
+            }
+        }
+        // A legacy dictionary still explains "rebuild" for its live entry
+        // until a current dictionary exists.
+        for identity in live {
+            if !names.iter().any(|name| *name == format!("{}.words", identity.key())) {
+                keep.insert(identity.unbound_key(2));
+            }
+        }
+        let mut removed = 0;
+        for name in names {
+            let remove = match sweep_name(&name) {
+                Some(SweepName::Dictionary(key) | SweepName::Backup(key)) => !keep.contains(key),
+                Some(SweepName::Staging) => true,
+                None => false,
+            };
+            if !remove {
+                continue;
+            }
+            check_cache_directory(&dir).map_err(err)?;
+            match dir.remove_file(&name) {
+                Ok(()) => removed += 1,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                // An open file on Windows, for example: the next sweep retries.
+                Err(error) => eprintln!("Spelling cache cleanup: {error}"),
+            }
+        }
+        Ok(removed)
+    }
+
     /// Cancel and join whichever build is running, if any. Windows library
     /// moves use this because the build holds its archive open.
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -667,6 +764,42 @@ fn err(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+enum SweepName<'a> {
+    Dictionary(&'a str),
+    Backup(&'a str),
+    Staging,
+}
+
+fn cache_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn cache_uuid(text: &str) -> bool {
+    uuid::Uuid::try_parse(text).is_ok_and(|uuid| uuid.hyphenated().to_string() == text)
+}
+
+/// The exact names this module creates: `{key}.words`,
+/// `.{key}.{uuid}.previous`, `.{key}.{uuid}.tmp` and `.spelling-{uuid}.run`.
+fn sweep_name(name: &str) -> Option<SweepName<'_>> {
+    if let Some(key) = name.strip_suffix(".words") {
+        return cache_key(key).then_some(SweepName::Dictionary(key));
+    }
+    if let Some(uuid) = name.strip_prefix(".spelling-").and_then(|rest| rest.strip_suffix(".run")) {
+        return cache_uuid(uuid).then_some(SweepName::Staging);
+    }
+    let rest = name.strip_prefix('.')?;
+    let (key, rest) = rest.split_once('.')?;
+    let (uuid, suffix) = rest.split_once('.')?;
+    if !cache_key(key) || !cache_uuid(uuid) {
+        return None;
+    }
+    match suffix {
+        "previous" => Some(SweepName::Backup(key)),
+        "tmp" => Some(SweepName::Staging),
+        _ => None,
+    }
+}
+
 fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Acquire) {
         Err("Spelling build cancelled".into())
@@ -709,6 +842,7 @@ fn open_directory(path: &Path, create: bool) -> io::Result<Dir> {
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     let profile = crate::storage::open_directory_nofollow(parent)?;
     if create {
+        #[cfg_attr(windows, allow(unused_mut))]
         let mut builder = cap_std::fs::DirBuilder::new();
         #[cfg(unix)]
         cap_std::fs::DirBuilderExt::mode(&mut builder, 0o700);
@@ -1075,7 +1209,17 @@ fn publish_index(
     let was_published = published.is_ok();
     let error = match published {
         Ok(()) => match confirm_and_flush() {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // The replacement is durable: the rollback copy is no longer
+                // needed. Remove only the file this publish moved aside; a
+                // leftover is collected by the next cache sweep.
+                if let Some(old) = previous {
+                    if check_cache_directory(dir).is_ok() && old.matches_in(dir, backup).unwrap_or(false) {
+                        let _ = dir.remove_file(backup);
+                    }
+                }
+                return Ok(());
+            }
             Err(error) => error,
         },
         Err(error) => err(error),
@@ -1278,15 +1422,19 @@ mod tests {
         Mutex::new(inner)
     }
 
+    /// Wait for a released loader. A loader that already finished removed its
+    /// own handle in the same locked step that published its result, so a
+    /// missing handle means there is nothing left to wait for.
     fn finish_load(manager: &SpellingManager, identity: &Identity) {
         let handle = manager
             .inner
             .lock()
             .unwrap()
             .loads
-            .remove(&identity.key())
-            .unwrap();
-        handle.join().unwrap();
+            .remove(&identity.key());
+        if let Some(handle) = handle {
+            handle.join().unwrap();
+        }
     }
 
     fn fixture(directory: &Path) -> Dictionary {
@@ -1691,8 +1839,10 @@ mod tests {
             .unwrap();
             assert!(new.matches_in(&dir, &name).unwrap());
             assert!(open_verified(&path, &id).unwrap().words > 0);
+            // A successful publish keeps no rollback copy behind.
+            assert!(!profile.0.join(backup).exists());
             if let Some(old) = old {
-                assert!(old.matches_in(&dir, backup).unwrap());
+                assert!(!old.matches_in(&dir, backup).unwrap_or(false));
             }
         }
     }
@@ -2078,5 +2228,95 @@ mod tests {
         assert!(inner.job.is_none());
         assert_eq!(inner.statuses[&identity.key()].state, "cancelled");
         assert!(!directory.0.exists());
+    }
+
+    #[test]
+    fn sweep_removes_only_cache_files_that_no_live_entry_uses() {
+        let profile = TestDirectory::new();
+        fs::create_dir_all(&profile.0).unwrap();
+        let directory = profile.0.join("spelling");
+        drop(fixture(&directory));
+        let live = identity();
+        let mut removed = identity();
+        removed.installation_id = "removed-installation".into();
+        let words = |identity: &Identity| directory.join(format!("{}.words", identity.key()));
+        fs::copy(words(&live), words(&removed)).unwrap();
+        let run = uuid::Uuid::new_v4();
+        let names = [
+            format!(".{}.{run}.previous", removed.key()),
+            format!(".{}.{run}.previous", live.key()),
+            format!(".{}.{run}.tmp", live.key()),
+            format!(".spelling-{run}.run"),
+            // Not names this module creates: never touched.
+            "notes.words".to_string(),
+            format!("{}.sqlite", removed.key()),
+            format!("{}.words.bak", removed.key()),
+            format!(".{}.{run}.other", removed.key()),
+        ];
+        for name in &names {
+            fs::write(directory.join(name), b"cache").unwrap();
+        }
+        fs::create_dir(directory.join(format!("{}.words", "b".repeat(64)))).unwrap();
+        #[cfg(unix)]
+        let outside = {
+            let outside = profile.0.join("outside");
+            fs::write(&outside, b"outside").unwrap();
+            std::os::unix::fs::symlink(&outside, directory.join(format!("{}.words", "c".repeat(64)))).unwrap();
+            outside
+        };
+        let manager = SpellingManager::new(directory.clone());
+        // Caches are not writable (private or read-only mode): nothing runs.
+        assert_eq!(manager.sweep(&[]).unwrap(), 0);
+        manager.set_writable(true).unwrap();
+        assert_eq!(manager.sweep(std::slice::from_ref(&live)).unwrap(), 4);
+        assert!(words(&live).is_file());
+        assert!(!words(&removed).exists());
+        assert!(directory.join(&names[1]).is_file(), "a live entry's backup is kept for recovery");
+        for name in &names[4..] {
+            assert!(directory.join(name).is_file(), "{name}");
+        }
+        assert!(directory.join(format!("{}.words", "b".repeat(64))).is_dir());
+        #[cfg(unix)]
+        {
+            assert!(fs::symlink_metadata(directory.join(format!("{}.words", "c".repeat(64)))).is_ok());
+            assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        }
+
+        // A legacy dictionary keeps explaining "rebuild" until a current one exists.
+        let legacy = directory.join(format!("{}.words", live.unbound_key(2)));
+        fs::write(&legacy, b"legacy").unwrap();
+        fs::remove_file(words(&live)).unwrap();
+        assert_eq!(manager.sweep(std::slice::from_ref(&live)).unwrap(), 0);
+        assert!(legacy.is_file());
+
+        // No live entries: every cache file goes, nothing else does.
+        assert_eq!(manager.sweep(&[]).unwrap(), 2);
+        assert!(!legacy.exists());
+        assert!(!directory.join(&names[1]).exists());
+        for name in &names[4..] {
+            assert!(directory.join(name).is_file(), "{name}");
+        }
+    }
+
+    #[test]
+    fn sweep_name_accepts_only_this_modules_cache_names() {
+        let key = "0123456789abcdef".repeat(4);
+        let run = uuid::Uuid::new_v4();
+        assert!(matches!(sweep_name(&format!("{key}.words")), Some(SweepName::Dictionary(found)) if found == key));
+        assert!(matches!(sweep_name(&format!(".{key}.{run}.previous")), Some(SweepName::Backup(found)) if found == key));
+        assert!(matches!(sweep_name(&format!(".{key}.{run}.tmp")), Some(SweepName::Staging)));
+        assert!(matches!(sweep_name(&format!(".spelling-{run}.run")), Some(SweepName::Staging)));
+        for name in [
+            format!("{}.words", key.to_uppercase()),
+            format!("{}.words", &key[1..]),
+            format!("{key}.sqlite"),
+            format!(".{key}.{}.tmp", run.simple()),
+            format!(".{key}.{run}.tmp.extra"),
+            format!("{key}.{run}.tmp"),
+            ".spelling-x.run".to_string(),
+            "../escape.words".to_string(),
+        ] {
+            assert!(sweep_name(&name).is_none(), "{name}");
+        }
     }
 }

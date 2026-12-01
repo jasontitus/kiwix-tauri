@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Public BLE connection assistance. Only trusted Share all / selected Connect
 //! actions authorize native radio configuration. Metadata reads never authorize it.
+#![forbid(unsafe_code)]
 use super::*;
 use crate::{localswarm::library::LibraryPeerDescriptor, nearby_public_link::{Framing, Kind, PublicLibrary, HostRequest, ReverseReply}};
 use serde::{Deserialize, Serialize};
@@ -176,12 +177,20 @@ impl Service {
         }).await.map_err(|_|"The public Nearby information exchange timed out")?
     }
     async fn nearby_stop_owner(&self, id: Option<&str>) -> Result<(), String> {
-        crate::nearby_log!("[nearby] stop owner id={id:?}");
+        self.nearby_stop_owner_if(id, false).await
+    }
+    /// `pending_only` stops an owner only while its connection is still being
+    /// made. The decision and the removal happen under one state lock, so a
+    /// connection that completes concurrently is either kept or was never
+    /// established; it cannot be judged pending and then stopped as accepted.
+    async fn nearby_stop_owner_if(&self, id: Option<&str>, pending_only: bool) -> Result<(), String> {
+        crate::nearby_log!("[nearby] stop owner id={id:?} pending_only={pending_only}");
         let owners = {
             let mut state = self.nearby.inner.lock().map_err(|_| "Nearby state unavailable")?;
+            let chosen = |owner: &Owner| id.is_none_or(|id| id == owner.work.id) && (!pending_only || owner.descriptor.is_none());
             let mut owners = Vec::new();
-            if state.publisher.as_ref().is_some_and(|owner| id.is_none_or(|id| id == owner.work.id)) { owners.push(state.publisher.take().unwrap()); }
-            if state.consumer.as_ref().is_some_and(|owner| id.is_none_or(|id| id == owner.work.id)) { owners.push(state.consumer.take().unwrap()); }
+            if state.publisher.as_ref().is_some_and(chosen) { owners.push(state.publisher.take().unwrap()); }
+            if state.consumer.as_ref().is_some_and(chosen) { owners.push(state.consumer.take().unwrap()); }
             for owner in &owners { owner.work.cancel.cancel(); }
             owners
         };
@@ -380,7 +389,8 @@ impl Service {
             "nativeReady":self.nearby.native_ready.load(Ordering::SeqCst),
             "consumer":state.consumer.as_ref().map(|owner| &owner.status),
             "discovery":state.consumer.as_ref().is_some_and(|owner|owner.scanning && !owner.work.cancel.is_cancelled()),
-            "peers":state.consumer.as_ref().filter(|owner|!owner.work.cancel.is_cancelled()).map(|owner|owner.peers.clone()).unwrap_or_default()}))
+            "peers":state.consumer.as_ref().filter(|owner|!owner.work.cancel.is_cancelled()).map(|owner|owner.peers.clone()).unwrap_or_default(),
+            "error":state.consumer.as_ref().and_then(discovery_failure)}))
     }
     pub(super) fn nearby_resolve(&self, peer_id: &str) -> Result<LibraryPeerDescriptor, String> {
         let (work, descriptor) = {
@@ -394,12 +404,31 @@ impl Service {
         if let Some(route) = &descriptor.route { route.check()?; }
         Ok(descriptor)
     }
+    /// The lease-free entry (`operation` returns to this before it takes the
+    /// privacy lease), so starting discovery takes that lease here.
     pub(super) async fn nearby_command(self: Arc<Self>, command: &str, args: Value) -> Result<Value, String> {
+        self.nearby_command_with(command, args, false).await
+    }
+    /// For a dispatch arm that already holds the privacy read lease. Taking it
+    /// again would nest two read guards: a writer queued between them blocks
+    /// the second read while it waits for the first, and nothing ever runs.
+    #[cfg_attr(not(any(mobile, test)), expect(dead_code, reason = "Only the mobile localswarm_discovery arm also starts Bluetooth finding"))]
+    pub(super) async fn nearby_discover_leased(self: Arc<Self>, args: Value) -> Result<Value, String> {
+        self.nearby_command_with("nearby_discover", args, true).await
+    }
+    async fn nearby_command_with(self: Arc<Self>, command: &str, args: Value, leased: bool) -> Result<Value, String> {
         let label = args.get("__windowLabel").and_then(Value::as_str).unwrap_or("main").to_string();
         self.ensure_window_active(&label)?;
         if command == "nearby_stop" {
             let _gate = self.nearby.gate.lock().await;
-            self.nearby_stop_owner(args.get("owner").and_then(Value::as_str)).await?;
+            let owner = args.get("owner").and_then(Value::as_str);
+            let pending_only = args.get("pendingOnly").and_then(Value::as_bool) == Some(true);
+            // `pendingOnly`: the person closed a connection that was still
+            // being made. Never end one that already carries accepted
+            // downloads: its route is theirs until Stop all or another
+            // connection. It always names one owner; without one it stops nothing.
+            if pending_only && owner.is_none() { return Ok(Value::Null); }
+            self.nearby_stop_owner_if(owner, pending_only).await?;
             return Ok(Value::Null);
         }
         #[cfg(mobile)]
@@ -443,10 +472,29 @@ impl Service {
                 return self.nearby_status();
             }
         }
-        if !enabled { return self.nearby_status(); }
+        if !enabled {
+            // Turning finding off also dismisses a finder that already ended
+            // by itself; otherwise its failure stays on screen with nothing
+            // running. It has no radio or route left, so a native complaint
+            // while reaping it is not the person's problem.
+            let ended = self.nearby.inner.lock().map_err(|_|"Nearby state unavailable")?.consumer.as_ref()
+                .filter(|owner|owner.work.label==label && owner.work.cancel.is_cancelled()).map(|owner|owner.work.id.clone());
+            if let Some(id) = ended {
+                let _gate = self.nearby.gate.lock().await;
+                let _ = self.nearby_stop_owner(Some(&id)).await;
+            }
+            return self.nearby_status();
+        }
+        // Decided before anything platform-specific, so "exactly one privacy
+        // lease on every path" is the same code everywhere.
+        let _mode = if leased { None } else { Some(self.privacy_gate.read().await) };
         if !cfg!(mobile) { return self.nearby_status(); }
         if !self.nearby.native_ready.load(Ordering::SeqCst) { return Err("Native Nearby listeners are not ready yet. Try again.".into()); }
-        let _mode = self.privacy_gate.read().await;
+        self.nearby_discover_start(label).await
+    }
+    /// Replace a stopped or failed finder with a new one. The caller holds the
+    /// privacy read lease for the whole call; this never takes it.
+    async fn nearby_discover_start(self: &Arc<Self>, label: String) -> Result<Value, String> {
         let _gate = self.nearby.gate.lock().await;
         let old = self.nearby.inner.lock().map_err(|_| "Nearby state unavailable")?.consumer.as_ref().map(|owner|(owner.work.id.clone(),owner.status.phase.clone(),owner.work.cancel.is_cancelled()));
         if let Some((id,phase,cancelled)) = old {
@@ -1003,9 +1051,190 @@ impl Service {
         let _ = self.nearby_release_owners(ids).await;
     }
 }
+/// Why Bluetooth finding is not running, when its own task ended in failure
+/// (Bluetooth off, permission denied, the radio stopped). That task records
+/// the failure and then cancels its owner; a failed connection to one sender
+/// leaves the owner scanning and is reported with that sender instead. The
+/// sharing side reports its failure through `publisher`.
+fn discovery_failure(owner: &Owner) -> Option<&str> {
+    if owner.status.phase != "failed" || !owner.work.cancel.is_cancelled() { return None; }
+    // A lifecycle gate is not a failure and is never shown.
+    owner.status.error.as_deref().filter(|error| !error.contains(crate::user_error::SUSPENDED_CODE))
+}
 fn decode_packet(encoded: Option<&str>) -> Result<Vec<u8>,String> {
     let encoded = encoded.ok_or("Bluetooth packet is missing")?;
     let bytes = STANDARD.decode(encoded).map_err(|_|"Invalid Bluetooth packet encoding")?;
     if !(9..=512).contains(&bytes.len()) || STANDARD.encode(&bytes)!=encoded { return Err("Invalid Bluetooth packet length or encoding".into()); }
     Ok(bytes)
+}
+
+#[cfg(all(test, not(mobile)))]
+mod tests {
+    use super::*;
+    struct Profile(PathBuf);
+    impl Profile { fn new() -> Self { Self(std::env::temp_dir().join(format!("kiwix-nearby-service-{}", Uuid::new_v4()))) } }
+    impl Drop for Profile { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    /// Bluetooth off or not allowed fails after "Share all" and "Find nearby"
+    /// have returned. Status is the only place either can be seen.
+    #[tokio::test]
+    async fn bluetooth_failures_are_visible_in_status_and_a_failed_connection_stays_with_its_sender() {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        assert!(service.nearby_status().unwrap()["error"].is_null());
+
+        // Sharing: the publisher task records why it is not advertising.
+        let (publisher, _events, _actions) = service.nearby_insert("main".into(), true).unwrap();
+        service.nearby_status_update(&publisher, "failed", Some("BLE_POWERED_OFF".into()));
+        let status = service.nearby_status().unwrap();
+        assert_eq!(status["publisher"]["phase"], "failed");
+        assert_eq!(status["publisher"]["error"], "BLE_POWERED_OFF");
+        // The receive view has its own line; a sharing failure is not repeated there.
+        assert!(status["error"].is_null());
+
+        // Finding: a failed connection to one sender leaves the finder running
+        // and is reported with that sender, not as "finding stopped".
+        let (finder, _events, _actions) = service.nearby_insert("main".into(), false).unwrap();
+        service.nearby_status_update(&finder, "failed", Some("The sender is not reachable on the current Wi-Fi".into()));
+        let status = service.nearby_status().unwrap();
+        assert!(status["error"].is_null());
+        assert_eq!(status["consumer"]["error"], "The sender is not reachable on the current Wi-Fi");
+        // The finder's own failure ends it, exactly as its task does.
+        service.nearby_status_update(&finder, "failed", Some("[NEARBY_PERMISSION_DENIED] - NEARBY_PERMISSION_DENIED".into()));
+        finder.cancel.cancel();
+        let status = service.nearby_status().unwrap();
+        assert_eq!(status["error"], "[NEARBY_PERMISSION_DENIED] - NEARBY_PERMISSION_DENIED");
+        assert_eq!(status["discovery"], false);
+        // Leaving the foreground is not a failure and is never shown.
+        service.nearby_status_update(&finder, "failed", Some(crate::user_error::suspended()));
+        assert!(service.nearby_status().unwrap()["error"].is_null());
+        // No native radio exists here, so retirement reports that; the
+        // owners are still gone.
+        let _ = service.nearby_retire().await;
+        let status = service.nearby_status().unwrap();
+        assert!(status["error"].is_null() && status["consumer"].is_null() && status["publisher"].is_null());
+    }
+
+    /// The whole path: a finder that cannot start its radio reports why. On
+    /// this platform the radio is always unavailable, which is such a failure.
+    #[tokio::test]
+    async fn a_finder_that_cannot_start_reports_why_instead_of_looking_forever() {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        service.nearby_discover_start("main".into()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let error = loop {
+            let status = service.nearby_status().unwrap();
+            if let Some(error) = status["error"].as_str() { break error.to_string(); }
+            assert!(Instant::now() < deadline, "The failed finder never reported its error: {status}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(error.starts_with("Bluetooth discovery requires"), "{error}");
+        let _ = service.nearby_retire().await;
+    }
+
+    /// `localswarm_discovery` holds the privacy read lease while it starts the
+    /// finder. Tokio's lock prefers writers, so a second read behind a queued
+    /// writer never returns: the start must not take the lease again.
+    #[tokio::test]
+    async fn starting_the_finder_under_a_held_lease_does_not_wait_behind_a_queued_writer() {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        let gate = service.privacy_gate.clone();
+        let held = gate.read().await;
+        let queued = gate.clone();
+        let writer = tokio::spawn(async move { drop(queued.write().await); });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while gate.try_read().is_ok() { tokio::task::yield_now().await; }
+        }).await.expect("the writer never queued");
+        tokio::time::timeout(Duration::from_secs(5), service.nearby_discover_start("main".into())).await
+            .expect("starting the finder waited for the privacy lease it already holds").unwrap();
+        assert!(!writer.is_finished(), "the lease was released early");
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), writer).await.unwrap().unwrap();
+        let _ = service.nearby_retire().await;
+    }
+
+    /// The two entries themselves, as far as this platform runs them: the
+    /// leased one must return under a held lease with a writer queued, and the
+    /// public one must take its own lease (so it waits for that writer).
+    #[tokio::test]
+    async fn the_leased_entry_takes_no_second_lease_and_the_public_entry_takes_exactly_one() {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        let args = json!({"enabled": true, "privacyGeneration": service.launch_generation()});
+        let gate = service.privacy_gate.clone();
+        let held = gate.read().await;
+        let queued = gate.clone();
+        let writer = tokio::spawn(async move { drop(queued.write().await); });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while gate.try_read().is_ok() { tokio::task::yield_now().await; }
+        }).await.expect("the writer never queued");
+        tokio::time::timeout(Duration::from_secs(5), service.clone().nearby_discover_leased(args.clone())).await
+            .expect("the leased entry waited for the privacy lease its caller holds").unwrap();
+        let public = tokio::spawn(service.clone().nearby_command("nearby_discover", args));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!public.is_finished(), "the public entry must take the privacy lease itself");
+        assert!(!writer.is_finished());
+        drop(held);
+        tokio::time::timeout(Duration::from_secs(3), writer).await.unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), public).await.unwrap().unwrap().unwrap();
+        let _ = service.nearby_retire().await;
+    }
+
+    /// Turning Find nearby off dismisses a finder that had already failed.
+    #[tokio::test]
+    async fn turning_finding_off_dismisses_a_finder_that_already_failed() {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        let (finder, _events, _actions) = service.nearby_insert("main".into(), false).unwrap();
+        service.nearby_status_update(&finder, "failed", Some("BLE_POWERED_OFF".into()));
+        finder.cancel.cancel();
+        assert_eq!(service.nearby_status().unwrap()["error"], "BLE_POWERED_OFF");
+        let off = json!({"enabled": false, "privacyGeneration": service.launch_generation()});
+        let status = service.clone().nearby_command("nearby_discover", off.clone()).await.unwrap();
+        assert!(status["error"].is_null());
+        assert!(status["consumer"].is_null());
+        // A finder that is still running is not removed by this path.
+        let (running, _events, _actions) = service.nearby_insert("main".into(), false).unwrap();
+        service.nearby_status_update(&running, "connected", None);
+        let status = service.clone().nearby_command("nearby_discover", off).await.unwrap();
+        assert_eq!(status["consumer"]["owner"], running.id.as_str());
+        assert!(!running.cancel.is_cancelled());
+        let _ = service.nearby_retire().await;
+    }
+
+    /// Closing a connect dialog abandons a connection still being made, and
+    /// only that: an established one carries accepted downloads.
+    #[tokio::test]
+    async fn abandoning_a_pending_connection_never_ends_an_established_one() {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        let (finder, _events, _actions) = service.nearby_insert("main".into(), false).unwrap();
+        let established = LibraryPeerDescriptor {
+            session_id: "b".repeat(32), peer_id: "a".repeat(32), name: "Sender".into(), port: 4433,
+            addresses: vec!["192.168.1.2".into()], native_services: Vec::new(), direct: false, route: None,
+            cancel: CancellationToken::new(), authority: Default::default(),
+        };
+        service.nearby.inner.lock().unwrap().owner_mut(&finder.id).unwrap().descriptor = Some(established.clone());
+        let abandon = json!({"owner": finder.id, "pendingOnly": true});
+        service.clone().nearby_command("nearby_stop", abandon.clone()).await.unwrap();
+        assert!(!finder.cancel.is_cancelled());
+        assert!(!established.cancel.is_cancelled());
+        assert!(service.nearby_status().unwrap()["consumer"].is_object());
+        // Still connecting: nothing accepted depends on it, so it ends.
+        // (Stopping reports the missing native radio here; the owner is gone.)
+        service.nearby.inner.lock().unwrap().owner_mut(&finder.id).unwrap().descriptor = None;
+        let _ = service.clone().nearby_command("nearby_stop", abandon).await;
+        assert!(finder.cancel.is_cancelled());
+        assert!(service.nearby_status().unwrap()["consumer"].is_null());
+        // An unknown owner, or none, with `pendingOnly` stops nothing.
+        let (publisher, _events, _actions) = service.nearby_insert("main".into(), true).unwrap();
+        service.clone().nearby_command("nearby_stop", json!({"pendingOnly": true})).await.unwrap();
+        service.clone().nearby_command("nearby_stop", json!({"owner": "unknown", "pendingOnly": true})).await.unwrap();
+        assert!(!publisher.cancel.is_cancelled());
+        // The plain owner-scoped stop is unchanged.
+        let _ = service.clone().nearby_command("nearby_stop", json!({"owner": publisher.id})).await;
+        assert!(publisher.cancel.is_cancelled());
+    }
 }

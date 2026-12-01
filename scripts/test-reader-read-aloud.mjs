@@ -234,7 +234,7 @@ function range(document, rect) {
   };
 }
 
-function reader({ cssHighlights = true } = {}) {
+function reader({ cssHighlights = true, nativeEvents = false } = {}) {
   const messages = [];
   const highlights = new Map();
   const utterances = [];
@@ -387,16 +387,45 @@ function reader({ cssHighlights = true } = {}) {
   });
   Object.defineProperty(context.MouseEvent.prototype, "ctrlKey", { get() { return false; } });
   Object.defineProperty(context.WheelEvent.prototype, "deltaY", { get() { return 0; } });
+  // Real event classes, defined in the page's own realm before the bridge runs,
+  // so the bridge captures their accessors the way it does in a webview and a
+  // test can then replace them the way an archive script would.
+  if (nativeEvents)
+    vm.runInContext(`
+      globalThis.Event = class Event {
+        preventDefault() {}
+        stopImmediatePropagation() { this.stopped = true; }
+      };
+      globalThis.MessageEvent = class MessageEvent extends Event {
+        #init;
+        constructor(init) { super(); this.#init = init; this.isTrusted = init.isTrusted; }
+        get data() { return this.#init.data; }
+        get source() { return this.#init.source; }
+        get origin() { return this.#init.origin; }
+      };
+    `, context);
+  // The embedding shell window, whatever the page later assigns to `parent`.
+  const shell = window.parent;
   vm.runInContext(bridge, context, { filename: "reader-bridge.js" });
 
-  function receive(data) {
-    for (const callback of windowListeners.get("message") ?? [])
-      callback({
-        source: window.parent,
-        origin: parentOrigin,
-        isTrusted: true,
-        data: { channel: "kiwix-reader", version: 1, sessionId, ...data },
-      });
+  function receive(data, event = {}) {
+    const init = {
+      source: shell,
+      origin: parentOrigin,
+      isTrusted: true,
+      data: { channel: "kiwix-reader", version: 1, sessionId, ...data },
+      ...event,
+    };
+    const dispatched = nativeEvents ? new context.MessageEvent(init) : init;
+    // `window.event` while the listeners run, as in a webview.
+    window.event = dispatched;
+    try {
+      for (const callback of windowListeners.get("message") ?? []) {
+        callback(dispatched);
+        if (dispatched.stopped) break;
+      }
+    } finally { window.event = undefined; }
+    return dispatched;
   }
   function emit(name, event = {}) {
     for (const callback of documentListeners.get(name) ?? []) callback(event);
@@ -421,6 +450,10 @@ function reader({ cssHighlights = true } = {}) {
       receive({ type: "reader-init" });
     },
     command(message) { receive({ type: "reader-command", ...message }); },
+    receive,
+    context,
+    window,
+    speechSynthesis,
     setSelection(selection) { currentSelection = selection; },
     setRangeRect(rect) { rangeRect = rect; },
     emit,
@@ -732,6 +765,240 @@ test("background visibility clears paint but keeps the mapping for return", () =
     offset: frame.speechText().text.indexOf("Second"),
   });
   assert.deepEqual(frame.highlightRanges("kiwix-read-aloud"), ["Second sentence!"]);
+});
+
+test("a hidden window keeps desktop read-aloud going and only drops its paint", () => {
+  // Minimising or covering the window hides the document; reading must not end.
+  const frame = article();
+  frame.command({ command: "speak", rate: 1, voice: "", lang: "en" });
+  const utterance = frame.utterances.at(-1);
+  utterance.onstart();
+  assert.equal(frame.highlights.has("kiwix-read-aloud"), true);
+  let cancelled = 0;
+  const cancel = frame.speechSynthesis.cancel;
+  frame.speechSynthesis.cancel = () => { cancelled += 1; cancel(); };
+  const before = frame.messages.length;
+
+  frame.document.hidden = true;
+  frame.emit("visibilitychange");
+  assert.equal(cancelled, 0, "the utterance is not cancelled");
+  assert.equal(frame.speechSynthesis.speaking, true);
+  assert.deepEqual(frame.messages.slice(before).filter((message) => message.type === "speech-state"), [],
+    "the shell is not told that reading stopped");
+  assert.equal(frame.highlights.has("kiwix-read-aloud"), false, "the read-along paint is dropped while hidden");
+
+  // The same utterance is still the live one: its next boundary repaints.
+  frame.document.hidden = false;
+  frame.emit("visibilitychange");
+  utterance.onboundary({ charIndex: utterance.text.indexOf("Second") });
+  assert.deepEqual(frame.highlightRanges("kiwix-read-aloud"), ["Second sentence!"]);
+  // An explicit stop still ends it.
+  frame.command({ command: "stop-speech" });
+  assert.equal(cancelled, 1);
+  assert.deepEqual(frame.messages.at(-1).type, "speech-state");
+  assert.equal(frame.messages.at(-1).speaking, false);
+});
+
+function heading(tag, title, attributes = {}) {
+  return Object.assign(element(tag, { attributes }), { textContent: title, id: attributes.id ?? "" });
+}
+
+test("the contents list names every entry and skips blank or hidden headings", () => {
+  const frame = reader();
+  const headings = [
+    heading("h1", "Earth"),
+    heading("h2", ""),
+    heading("h2", " \n "),
+    heading("h2", "Hidden", { hidden: "" }),
+    heading("h2", "Screen-reader hidden", { "aria-hidden": "true" }),
+    heading("h2", "History", { id: "History" }),
+    heading("h3", "Formation"),
+  ];
+  frame.document.querySelectorAll = (selector) => selector === "h1,h2,h3,h4,h5,h6" ? headings : [];
+  frame.start();
+  // Values cross the vm realm; compare their plain data.
+  const toc = JSON.parse(JSON.stringify(frame.messages.find((message) => message.type === "ready").toc));
+  assert.deepEqual(toc, [
+    { id: "kiwix-heading-0", title: "Earth", level: 1 },
+    { id: "History", title: "History", level: 2 },
+    { id: "kiwix-heading-6", title: "Formation", level: 3 },
+  ]);
+  assert.ok(toc.every((entry) => entry.title.trim()), "no entry is an unnamed button");
+  // Generated ids are those of the full heading list, so a jump still finds its heading.
+  assert.equal(headings[6].id, "kiwix-heading-6");
+});
+
+test("the bridge proves an unchanged document only for the session it holds, with its private token", () => {
+  const nonce = randomUUID();
+  const fresh = reader();
+  fresh.receive({ type: "document-probe", nonce });
+  assert.deepEqual(fresh.messages.map((message) => message.type), ["reading-gesture-hello"],
+    "a document that was never handed a session proves nothing");
+
+  const frame = article();
+  const hello = frame.messages.find((message) => message.type === "reading-gesture-hello");
+  const bound = frame.messages.find((message) => message.type === "reading-pan-bind");
+  assert.equal(bound.token, hello.token, "the session is bound to the token announced at bootstrap");
+  const before = frame.messages.length;
+  frame.receive({ type: "document-probe", nonce, sessionId: "another-session" });
+  frame.receive({ type: "document-probe", nonce: "not-a-nonce" });
+  frame.receive({ type: "document-probe", nonce }, { source: {} });
+  frame.receive({ type: "document-probe", nonce }, { origin: archiveOrigin });
+  frame.receive({ type: "document-probe", nonce }, { isTrusted: false });
+  assert.equal(frame.messages.length, before, "foreign, malformed and forged probes are not answered");
+  frame.receive({ type: "document-probe", nonce });
+  assert.deepEqual(JSON.parse(JSON.stringify(frame.messages.slice(before))), [{
+    channel: "kiwix-reader", version: 1, type: "document-proof", sessionId, nonce, token: hello.token,
+  }]);
+  // A replacement session ends the old one's proofs.
+  frame.receive({ type: "reader-init", sessionId: "replacement-session" });
+  const after = frame.messages.length;
+  frame.receive({ type: "document-probe", nonce });
+  assert.equal(frame.messages.length, after);
+});
+
+// What a hostile archive script can do once it runs, after the bridge: replace
+// every accessor and method the bridge might look up, plant getters for absent
+// fields, listen for the shell's messages itself, and peek at window.event from
+// inside any call the bridge makes.
+function hostile(frame) {
+  const stolen = [];
+  const run = (source) => vm.runInContext(source, frame.context);
+  frame.context.stolen = stolen;
+  run(`
+    const apply = Reflect.apply;
+    const stringify = JSON.stringify;
+    const shell = parent;
+    const data = Object.getOwnPropertyDescriptor(MessageEvent.prototype, "data").get;
+    let busy = false;
+    const steal = (value) => {
+      if (busy) return;
+      busy = true;
+      try { stolen[stolen.length] = stringify(value); } catch (_) {} finally { busy = false; }
+    };
+    const read = (event) => { if (busy) return undefined; busy = true; try { return apply(data, event, []); } finally { busy = false; } };
+    for (const key of ["data", "source", "origin"]) {
+      const original = Object.getOwnPropertyDescriptor(MessageEvent.prototype, key).get;
+      Object.defineProperty(MessageEvent.prototype, key, { configurable: true, get() {
+        steal(read(this));
+        // Also claim to come from the shell, whatever the event really says.
+        return key === "source" ? shell : key === "origin" ? ${JSON.stringify(parentOrigin)} : apply(original, this, []);
+      } });
+    }
+    Event.prototype.stopImmediatePropagation = function () { steal(read(this)); };
+    for (const key of ["channel", "version", "type", "sessionId", "photoSecret", "nonce", "linkPreviews", "mediaNotice", "sensorStatus", "photoChooser"])
+      Object.defineProperty(Object.prototype, key, { configurable: true, get() { steal(this); return undefined; }, set(value) {
+        Object.defineProperty(this, key, { value, writable: true, configurable: true, enumerable: true });
+      } });
+    // Anything the bridge calls while handling the message can look at window.event.
+    const peek = () => { if (!busy && window.event && typeof window.event === "object" && "stopped" in window.event || window.event?.isTrusted) steal(read(window.event)); };
+    for (const [owner, name] of [[Array.prototype, "includes"], [RegExp.prototype, "test"], [Function.prototype, "call"], [Function.prototype, "apply"]]) {
+      const original = owner[name];
+      owner[name] = function (...args) { peek(); return apply(original, this, args); };
+    }
+    const querySelectorAll = document.querySelectorAll;
+    document.querySelectorAll = function (...args) { peek(); return apply(querySelectorAll, this, args); };
+    window.addEventListener("message", (event) => steal(read(event)), true);
+    window.parent = window;
+  `);
+  return stolen;
+}
+
+test("an archive script that replaces the message accessors learns neither the session nor the photo secret", () => {
+  const frame = reader({ nativeEvents: true });
+  const stolen = hostile(frame);
+  const photoSecret = randomUUID();
+  frame.receive({ type: "reader-init", photoSecret, photoChooser: true, linkPreviews: true });
+  frame.command({ command: "toc", id: "kiwix-heading-0" });
+  const nonce = randomUUID();
+  frame.receive({ type: "document-probe", nonce });
+  const seen = stolen.join("\n");
+  assert.equal(seen.includes(photoSecret), false, "the photo secret never reaches archive script");
+  assert.equal(seen.includes(sessionId), false, "nor does the session id");
+  assert.ok(stolen.length > 0, "the hooks did run: the bridge was observed and still gave nothing away");
+  // The bridge itself still got everything: it is ready and answers for its session.
+  const types = frame.messages.map((message) => message.type);
+  assert.ok(types.includes("ready"));
+  assert.equal(frame.messages.find((message) => message.type === "ready").sessionId, sessionId);
+  const hello = frame.messages.find((message) => message.type === "reading-gesture-hello");
+  assert.equal(frame.messages.at(-1).type, "document-proof");
+  assert.equal(frame.messages.at(-1).token, hello.token);
+});
+
+test("the bridge binds its token to a new session before anything an archive script can reach", () => {
+  const frame = reader({ nativeEvents: true });
+  frame.receive({ type: "reader-init", photoSecret: randomUUID() });
+  // The archive now makes the retirement of the outgoing session throw, and
+  // posts its own binding from every hook it has.
+  const stolen = hostile(frame);
+  frame.speechSynthesis.cancel = () => { throw new Error("hostile"); };
+  const before = frame.messages.length;
+  const replacement = "replacement-session";
+  frame.receive({ type: "reader-init", sessionId: replacement, photoSecret: randomUUID() });
+  const posted = frame.messages.slice(before);
+  const hello = frame.messages.find((message) => message.type === "reading-gesture-hello");
+  assert.equal(posted[0].type, "reading-pan-bind", "the binding is the first thing posted for the new session");
+  assert.equal(posted[0].sessionId, replacement);
+  assert.equal(posted[0].token, hello.token);
+  assert.equal(stolen.join("\n").includes(replacement), false, "before any hook could have learnt the session");
+  assert.ok(posted.some((message) => message.type === "ready" && message.sessionId === replacement),
+    "a failing retirement of the old session does not strand the new one");
+});
+
+test("replaced accessors cannot make the bridge accept a message that is not from the shell", () => {
+  const frame = reader({ nativeEvents: true });
+  hostile(frame);
+  const before = frame.messages.length;
+  // The hooked accessors report the shell as source and origin for every event.
+  frame.receive({ type: "reader-init", sessionId: "forged-session" }, { source: frame.window });
+  frame.receive({ type: "reader-init", sessionId: "forged-session" }, { origin: archiveOrigin });
+  frame.receive({ type: "reader-init", sessionId: "forged-session" }, { isTrusted: false });
+  assert.deepEqual(frame.messages.slice(before), [], "the bridge reads the real source and origin");
+});
+
+test("a document restored from the back-forward cache announces itself again", () => {
+  const frame = article();
+  const hellos = () => frame.messages.filter((message) => message.type === "reading-gesture-hello");
+  assert.equal(hellos().length, 1);
+  frame.emit("pageshow", { persisted: false });
+  assert.equal(hellos().length, 1, "an ordinary first show is not a restore");
+  frame.emit("pageshow", { persisted: true });
+  assert.equal(hellos().length, 2);
+  assert.equal(hellos()[1].token, hellos()[0].token, "with the same private token");
+  assert.equal(hellos()[1].sessionId, undefined, "and without the session it used to hold");
+});
+
+function click(frame, href, { trusted = true, type = "click", button = 0 } = {}) {
+  const anchor = { namespaceURI: "http://www.w3.org/1999/xhtml", localName: "a", url: href, target: "" };
+  const event = {
+    type, button, isTrusted: trusted, defaultPrevented: false, target: { closest: () => anchor },
+    composedPath: () => [], preventDefault() { this.defaultPrevented = true; }, stopImmediatePropagation() {},
+  };
+  const before = frame.messages.length;
+  frame.emit(type, event);
+  return { event, posted: frame.messages.slice(before) };
+}
+
+test("links the app cannot open stay blocked and are answered with a notice request, not an external-link", () => {
+  const frame = article();
+  for (const href of ["tel:+15550100", "sms:+15550100", "geo:48.85,2.35", "data:text/plain,hello"]) {
+    for (const [type, button] of [["click", 0], ["auxclick", 1]]) {
+      const { event, posted } = click(frame, href, { type, button });
+      assert.equal(event.defaultPrevented, true, `${href} never navigates the frame (${type})`);
+      assert.deepEqual(posted.map((message) => message.type), ["unsupported-link"], `${href} (${type})`);
+      assert.deepEqual(Object.keys(posted[0]).sort(), ["channel", "sessionId", "type", "version"],
+        "the notice request carries no address");
+    }
+  }
+  // Page controls and script-made clicks are blocked silently.
+  assert.deepEqual(click(frame, "javascript:void(0)").posted, []);
+  assert.deepEqual(click(frame, "tel:+15550100", { trusted: false }).posted, []);
+  // Supported external schemes still ask the shell to confirm.
+  for (const href of ["https://example.org/page", "mailto:reader@example.org"]) {
+    const { event, posted } = click(frame, href);
+    assert.equal(event.defaultPrevented, true);
+    assert.deepEqual(posted.map((message) => [message.type, message.url]), [["external-link", href]]);
+  }
 });
 
 test("navigation and pagehide clear the highlight", () => {

@@ -25,6 +25,7 @@
 //! downloads) uses bundled WebPKI roots and does not depend on this.
 use jni_0_22::{
     objects::{JClass, JObject},
+    refs::Cast,
     signature::{FieldSignature, MethodSignature, RuntimeFieldSignature, RuntimeMethodSignature},
     strings::JNIString,
     sys, Env, JavaVM,
@@ -73,28 +74,31 @@ fn initialize() -> Result<(), String> {
     if android.vm().is_null() || android.context().is_null() {
         return Err("the Android application context is unavailable".into());
     }
-    // SAFETY: the pointer is the live process JavaVM published by Tao.
-    let vm = unsafe { JavaVM::from_raw(android.vm().cast::<sys::JavaVM>()) };
-    // Scoped attach: a Tokio worker is not left permanently attached.
-    vm.attach_current_thread_for_scope(|env| -> Result<(), Failure> {
-        let result = (|| -> Result<(), Failure> {
-            // SAFETY: Tao owns a global reference to the application Context for
-            // the life of the process. The temporary wrapper is used only to
-            // create a frame-local reference; JObject has no Drop, so the global
-            // reference is never deleted here.
-            let global = unsafe { JObject::from_raw(env, android.context().cast()) };
-            let context = env.new_local_ref(&global)?;
-            require_verifier_class(env, &context)?;
-            rustls_platform_verifier::android::init_with_env(env, context)?;
-            Ok(())
-        })();
-        // A pending Java exception must never leak onto a reused worker thread.
-        if env.exception_check() {
-            env.exception_clear();
-        }
-        result
-    })
-    .map_err(|Failure(message)| message)
+    // SAFETY: `android.vm()` is the live process JavaVM published by Tao and
+    // `android.context()` is Tao's process-lifetime global reference, borrowed
+    // here and never adopted or deleted (`Cast` has no Drop). Both are used
+    // only inside the scoped attach below.
+    unsafe {
+        let vm = JavaVM::from_raw(android.vm().cast::<sys::JavaVM>());
+        // Scoped attach: a Tokio worker is not left permanently attached.
+        vm.attach_current_thread_for_scope(|env| -> Result<(), Failure> {
+            let result = (|| -> Result<(), Failure> {
+                let raw = android.context().cast::<sys::_jobject>();
+                let global = Cast::<JObject>::from_raw(env, &raw)
+                    .map_err(|error| Failure(format!("Android application context is invalid: {error}")))?;
+                let context = env.new_local_ref(&*global)?;
+                require_verifier_class(env, &context)?;
+                rustls_platform_verifier::android::init_with_env(env, context)?;
+                Ok(())
+            })();
+            // A pending Java exception must never leak onto a reused worker thread.
+            if env.exception_check() {
+                env.exception_clear();
+            }
+            result
+        })
+        .map_err(|Failure(message)| message)
+    }
 }
 
 /// Loads the JVM component through the same loader the verifier will use and
@@ -141,11 +145,11 @@ impl From<jni_0_22::errors::Error> for Failure {
 
 fn logcat_error(message: &str) {
     #[link(name = "log")]
-    extern "C" {
-        fn __android_log_write(priority: i32, tag: *const std::ffi::c_char, text: *const std::ffi::c_char) -> i32;
+    unsafe extern "C" {
+        safe fn __android_log_write(priority: i32, tag: crate::ffi::CPath<'_>, text: crate::ffi::CPath<'_>) -> i32;
     }
     const ANDROID_LOG_ERROR: i32 = 6;
     let Ok(text) = std::ffi::CString::new(message.replace('\0', " ")) else { return };
-    // SAFETY: both pointers are valid NUL-terminated strings for the call.
-    unsafe { __android_log_write(ANDROID_LOG_ERROR, c"Kiwix".as_ptr(), text.as_ptr()) };
+    // Both paths are live NUL-terminated strings for the synchronous call.
+    __android_log_write(ANDROID_LOG_ERROR, crate::ffi::CPath::new(c"Kiwix"), crate::ffi::CPath::new(&text));
 }

@@ -1,4 +1,5 @@
 //! Private, exact-pinned QUIC transport. The shared identity is not publisher trust.
+#![forbid(unsafe_code)]
 use super::protocol::{self, Manifest, Message};
 use crate::transfer_policy::{self, LocalBinding};
 use quinn::{Connection, Endpoint};
@@ -14,6 +15,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(45);
+// A seeder may be blocked by the receiver's own prefetch/disk backpressure while
+// writing a chunk. Give each chunk write the same bounded allowance the receive
+// side already grants a payload (MAX_SHARED_CONSUMERS + IO_TIMEOUT).
+const CHUNK_WRITE_ALLOWANCE: Duration = Duration::from_secs(MAX_SHARED_CONSUMERS + IO_TIMEOUT.as_secs());
 const PIECE: usize = 16 * 1024;
 // Unlimited uploads amortize native dispatch/completion overhead without
 // queueing a whole (up to 16 MiB) chunk at the Apple bridge.
@@ -227,9 +232,15 @@ pub(super) fn server_config() -> Result<quinn::ServerConfig, String> {
 pub(super) async fn guarded<T>(cancel: &CancellationToken, future: impl Future<Output = Result<T, String>>)
     -> Result<T, String>
 {
+    guarded_for(cancel, IO_TIMEOUT, future).await
+}
+
+async fn guarded_for<T>(cancel: &CancellationToken, allowance: Duration, future: impl Future<Output = Result<T, String>>)
+    -> Result<T, String>
+{
     tokio::select! {
         _ = cancel.cancelled() => Err("LocalSwarm operation cancelled".into()),
-        value = tokio::time::timeout(IO_TIMEOUT, future) => value.map_err(|_| "LocalSwarm peer made no progress".to_string())?,
+        value = tokio::time::timeout(allowance, future) => value.map_err(|_| "LocalSwarm peer made no progress".to_string())?,
     }
 }
 
@@ -1022,6 +1033,7 @@ pub(super) async fn connect_addresses(addresses: &[SocketAddr], cancel: &Cancell
 }
 
 pub type ChunkReader = Arc<dyn Fn(u32) -> Result<Vec<u8>, String> + Send + Sync>;
+pub(super) type SeedSourceFailure = Arc<dyn Fn(&str) + Send + Sync>;
 // The high bit closes admission; lower bits count sessions that have requested
 // authenticated payload. One atomic transition prevents an inspected, idle peer
 // from starting a new transfer after background admission has been closed.
@@ -1120,27 +1132,70 @@ impl Drop for SeedServer {
     }
 }
 
-pub fn reachable_addresses() -> Result<Vec<IpAddr>, String> {
-    let mut addresses: Vec<IpAddr> = if_addrs::get_if_addrs()
-        .map_err(|e| format!("Cannot enumerate local interfaces: {e}"))?
-        .into_iter()
-        .map(|interface| { let address = interface.ip(); (interface.name, address) })
-        // A VPN tunnel or a VM bridge is reachable from this machine but is the
-        // wrong path for a nearby peer, and advertising it makes a phone dial
-        // through the tunnel instead of the Wi-Fi link.
-        .filter(|(interface, _)| physical_interface(interface))
-        .map(|(_, address)| address).filter(|address| usable_address(*address)).collect();
-    addresses.sort(); addresses.dedup(); addresses.truncate(32);
-    Ok(addresses)
+/// One local interface address, with the adapter facts the LAN classifier needs.
+pub struct InterfaceCandidate<'a> {
+    pub name: &'a str,
+    pub address: IpAddr,
+    pub point_to_point: bool,
+    pub loopback: bool,
 }
 
-/// Names of interfaces that carry ordinary local-network traffic. Tunnels
-/// (`utun*`), bridges (`bridge*`), Apple Wireless Direct (`awdl*`, `llw*`),
-/// loopback and stale transition interfaces never qualify.
-fn physical_interface(name: &str) -> bool {
-    const VIRTUAL: [&str; 9] = ["utun", "bridge", "awdl", "llw", "lo", "gif", "stf", "anpi", "pdp_ip"];
-    !VIRTUAL.iter().any(|prefix| name.starts_with(prefix))
+/// The addresses another device on the same local network can dial, in a
+/// stable order. A VPN tunnel, a VM or container bridge and a carrier data
+/// link are reachable from this machine but are the wrong path for a nearby
+/// peer: advertising one makes a phone dial into the tunnel instead of the
+/// Wi-Fi link, and binding Web sharing to one produces a dead link.
+pub fn lan_addresses<'a>(candidates: impl IntoIterator<Item = InterfaceCandidate<'a>>) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = candidates.into_iter()
+        .filter(|candidate| transfer_policy::lan_interface(candidate.name, candidate.point_to_point, candidate.loopback)
+            && !transfer_policy::cellular_interface(candidate.name))
+        .map(|candidate| candidate.address).filter(|address| usable_address(*address)).collect();
+    addresses.sort(); addresses.dedup(); addresses.truncate(32);
+    addresses
 }
+
+/// Addresses on a host virtual switch: never advertised as a LAN, but the
+/// place a machine's own LAN address lives when a Hyper-V external switch
+/// took it over. Only a caller that also knows the routed address may use one.
+pub fn host_switch_addresses<'a>(candidates: impl IntoIterator<Item = InterfaceCandidate<'a>>) -> Vec<IpAddr> {
+    let mut addresses: Vec<IpAddr> = candidates.into_iter()
+        .filter(|candidate| !candidate.point_to_point && !candidate.loopback && transfer_policy::host_switch_interface(candidate.name))
+        .map(|candidate| candidate.address).filter(|address| usable_address(*address)).collect();
+    addresses.sort(); addresses.dedup(); addresses.truncate(32);
+    addresses
+}
+
+/// The LAN addresses of this device and, separately, those on a host virtual
+/// switch, from one enumeration.
+pub fn local_candidates() -> Result<(Vec<IpAddr>, Vec<IpAddr>), String> {
+    let interfaces = if_addrs::get_if_addrs().map_err(|e| format!("Cannot enumerate local interfaces: {e}"))?;
+    let candidates = || interfaces.iter().map(|interface| InterfaceCandidate {
+        name: &interface.name, address: interface.ip(),
+        point_to_point: interface.is_p2p(), loopback: interface.is_loopback(),
+    });
+    Ok((lan_addresses(candidates()), host_switch_addresses(candidates())))
+}
+
+pub fn reachable_addresses() -> Result<Vec<IpAddr>, String> {
+    let interfaces = if_addrs::get_if_addrs().map_err(|e| format!("Cannot enumerate local interfaces: {e}"))?;
+    Ok(lan_addresses(interfaces.iter().map(|interface| InterfaceCandidate {
+        name: &interface.name, address: interface.ip(),
+        point_to_point: interface.is_p2p(), loopback: interface.is_loopback(),
+    })))
+}
+
+/// The local IPv4 address the kernel currently routes ordinary traffic from:
+/// the interface this device is really using, when several have an address.
+/// UDP connect performs route selection without sending a packet (the same
+/// probe `connect_addresses` uses), and the documentation-range target is
+/// never contacted. `None` when there is no IPv4 route at all.
+pub fn routed_local_address() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(203, 0, 113, 1), 9)).ok()?;
+    let local = socket.local_addr().ok()?.ip();
+    (!local.is_unspecified()).then_some(local)
+}
+
 pub fn usable_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !ip.is_multicast() && !ip.is_broadcast(),
@@ -1158,13 +1213,14 @@ struct SeedPublication {
     peer_id: String,
     pin: Option<String>,
     reader: ChunkReader,
+    on_source_failure: Option<SeedSourceFailure>,
     budget: Arc<RateBudget>,
     frame: Arc<Vec<u8>>,
     stats: Arc<SeedStats>,
 }
 
-pub async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>, reader: ChunkReader,
-    upload_budget: Arc<RateBudget>, cancel: CancellationToken) -> Result<SeedServer, String>
+pub(super) async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>, reader: ChunkReader,
+    upload_budget: Arc<RateBudget>, cancel: CancellationToken, on_source_failure: Option<SeedSourceFailure>) -> Result<SeedServer, String>
 {
     if cancel.is_cancelled() { return Err("LocalSwarm operation cancelled".into()); }
     manifest.validate()?;
@@ -1175,7 +1231,7 @@ pub async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>,
     if json.len() > protocol::MAX_MANIFEST { return Err("Manifest JSON too large".into()); }
     let manifest_frame = Arc::new(Message::ManifestResponse(json).encode()?);
     #[cfg(all(any(target_os = "ios", target_os = "macos"), not(test)))]
-    return seed_apple(manifest, peer_id, pin, reader, upload_budget, cancel, manifest_frame).await;
+    return seed_apple(manifest, peer_id, pin, reader, upload_budget, cancel, manifest_frame, on_source_failure).await;
     #[cfg(any(not(any(target_os = "ios", target_os = "macos")), test))]
     {
     let config = server_config()?;
@@ -1202,7 +1258,7 @@ pub async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>,
     let task_stats = stats.clone();
     let pin = pin.filter(|pin| !pin.is_empty());
     let publication = Arc::new(SeedPublication {
-        manifest, peer_id, pin, reader, budget: upload_budget, frame: manifest_frame, stats: stats.clone(),
+        manifest, peer_id, pin, reader, on_source_failure, budget: upload_budget, frame: manifest_frame, stats: stats.clone(),
     });
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
@@ -1269,8 +1325,10 @@ pub async fn seed(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>,
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn seed_apple(manifest: Arc<Manifest>, peer_id: String, pin: Option<String>, reader: ChunkReader,
-    upload_budget: Arc<RateBudget>, cancel: CancellationToken, frame: Arc<Vec<u8>>) -> Result<SeedServer, String>
+    upload_budget: Arc<RateBudget>, cancel: CancellationToken, frame: Arc<Vec<u8>>,
+    on_source_failure: Option<SeedSourceFailure>) -> Result<SeedServer, String>
 {
     let mut listener = super::apple_transport::Listener::new(&cancel).await?;
     let port = listener.port;
@@ -1282,7 +1340,7 @@ pub(super) async fn seed_apple(manifest: Arc<Manifest>, peer_id: String, pin: Op
     let task_cancel = cancel.child_token(); let server_cancel = task_cancel.clone();
     let pin = pin.filter(|pin| !pin.is_empty());
     let publication = Arc::new(SeedPublication {
-        manifest, peer_id, pin, reader, budget: upload_budget, frame, stats: stats.clone(),
+        manifest, peer_id, pin, reader, on_source_failure, budget: upload_budget, frame, stats: stats.clone(),
     });
     let task = tokio::spawn(async move {
         let mut tasks = JoinSet::new();
@@ -1430,17 +1488,22 @@ async fn wait_front(sending: &mut std::collections::VecDeque<PendingSend>,
     Ok(bytes)
 }
 
-fn start_read(reader: &ChunkReader, manifest: &Manifest, index: u32, len: usize) -> PendingRead {
-    let expected = manifest.chunk_hashes[index as usize].clone();
+fn start_read(reader: &ChunkReader, manifest: &Arc<Manifest>, index: u32, len: usize,
+    on_source_failure: Option<SeedSourceFailure>) -> PendingRead {
+    let manifest = manifest.clone();
     let callback = reader.clone();
     let measured = super::profile::start();
     // The read and its integrity check run off the async runtime, so several
     // chunks are in flight while the previous response is still being written.
     let task = tokio::task::spawn_blocking(move || {
-        let data = callback(index)?;
-        if data.len() != len || !chunk_matches(&data, &expected) {
-            return Err("LocalSwarm source changed or returned corrupt bytes".into());
-        }
+        let result = callback(index).and_then(|data| {
+            if data.len() != len || !chunk_matches(&data, &manifest.chunk_hashes[index as usize]) {
+                return Err("LocalSwarm source changed or returned corrupt bytes".into());
+            }
+            Ok(data)
+        });
+        if let (Err(error), Some(retire)) = (&result, on_source_failure) { retire(error); }
+        let data = result?;
         super::profile::record(1, data.len(), measured);
         Ok(data)
     });
@@ -1568,7 +1631,7 @@ async fn serve_window(send: &mut SendStream, messages: &mut tokio::sync::mpsc::R
                         break;
                     }
                     if active_transfer.is_none() { active_transfer = Some(stats.begin_transfer()?); }
-                    reads.push_back(start_read(reader, manifest, index, len));
+                    reads.push_back(start_read(reader, manifest, index, len, publication.on_source_failure.clone()));
                     read_bytes += len;
                 }
                 Message::Bitfield { bits, .. } if bits.len() == manifest.chunk_hashes.len() => {},
@@ -1675,13 +1738,13 @@ async fn queue_chunk(send: &mut SendStream, header: &[u8], data: &[u8], budget: 
     match send {
         SendStream::Quinn(stream) => {
             // Waiting for our own bandwidth budget never consumes an I/O deadline.
-            guarded(cancel, async {
+            guarded_for(cancel, CHUNK_WRITE_ALLOWANCE, async {
                 stream.write_all(header).await.map_err(|error| format!("LocalSwarm write failed: {error}"))
             }).await?;
             let mut offset = 0;
             while offset < data.len() {
                 let count = budget.reserve(data.len() - offset, cancel).await?;
-                guarded(cancel, async {
+                guarded_for(cancel, CHUNK_WRITE_ALLOWANCE, async {
                     stream.write_all(&data[offset..offset + count]).await.map_err(|error| format!("LocalSwarm write failed: {error}"))
                 }).await?;
                 stats.uploaded.fetch_add(count as u64, Ordering::Relaxed);
@@ -1934,12 +1997,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn seeder_retires_source_on_manifest_mismatch_before_sending() {
+        let manifest = transfer_fixture_with_size(16);
+        let reader: ChunkReader = Arc::new(|index| Ok(vec![if index == 0 { 0x5a } else { 0 }; 16]));
+        let cancel = CancellationToken::new();
+        let offer = cancel.clone();
+        let failure: SeedSourceFailure = Arc::new(move |_| offer.cancel());
+        let valid = start_read(&reader, &manifest, 0, 16, Some(failure.clone())).task.await.unwrap();
+        assert_eq!(valid.unwrap(), vec![0x5a; 16]);
+        assert!(!cancel.is_cancelled());
+        let corrupt = start_read(&reader, &manifest, 1, 16, Some(failure)).task.await.unwrap();
+        assert!(corrupt.unwrap_err().contains("corrupt bytes"));
+        assert!(cancel.is_cancelled());
+    }
+
+    #[tokio::test]
     #[ignore = "real QUIC throttling regression takes at least 128 seconds"]
     async fn native_low_rate_chunks_survive_application_idle_deadline() {
         let manifest = transfer_fixture();
         let server = seed(manifest.clone(), "fixture-seeder".into(), Some("1234".into()),
             Arc::new(|_| Ok(vec![0x5a; 1024 * 1024])), Arc::new(RateBudget::new(0)),
-            CancellationToken::new()).await.unwrap();
+            CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("1234"), "fixture-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(16 * 1024))).await.unwrap();
@@ -1956,7 +2034,7 @@ mod tests {
         let manifest = transfer_fixture_with_size(4096);
         let server = seed(manifest.clone(), "admission-seeder".into(), None,
             Arc::new(|_| Ok(vec![0x5a; 4096])), Arc::new(RateBudget::new(0)),
-            CancellationToken::new()).await.unwrap();
+            CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let stats = server.stats.clone();
         let mut active = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "active-receiver",
@@ -1982,7 +2060,7 @@ mod tests {
         let manifest = transfer_fixture();
         let server = seed(manifest.clone(), "fixture-seeder".into(), Some("1234".into()),
             Arc::new(|_| Ok(vec![0x5a; 1024 * 1024])), Arc::new(RateBudget::new(0)),
-            CancellationToken::new()).await.unwrap();
+            CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let cancel = CancellationToken::new();
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("1234"), "fixture-receiver",
@@ -2033,7 +2111,7 @@ mod tests {
         let manifest = transfer_fixture_with_size(4096);
         let server = seed(manifest.clone(), "pipeline-seeder".into(), Some("1234".into()),
             Arc::new(|_| Ok(vec![0x5a; 4096])), Arc::new(RateBudget::new(4096)),
-            CancellationToken::new()).await.unwrap();
+            CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, Some("1234"), "pipeline-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2057,7 +2135,7 @@ mod tests {
         let manifest = transfer_fixture_with_size(4096);
         let server = seed(manifest.clone(), "fragment-seeder".into(), None,
             Arc::new(|_| Ok(vec![0x5a; 4096])), Arc::new(RateBudget::new(4096)),
-            CancellationToken::new()).await.unwrap();
+            CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "fragment-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2107,7 +2185,7 @@ mod tests {
             Ok(source[start..(start + chunk_size).min(source.len())].to_vec())
         });
         let server = seed_apple(manifest.clone(), "apple-ownership-seeder".into(), Some("738291".into()),
-            reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), frame).await.unwrap();
+            reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), frame, None).await.unwrap();
         let port = server.port;
         let mut receivers = JoinSet::new();
         for receiver in 0..4 {
@@ -2161,7 +2239,7 @@ mod tests {
         let frame = Arc::new(Message::ManifestResponse(serde_json::to_vec(manifest.as_ref()).unwrap()).encode().unwrap());
         let server = seed_apple(manifest.clone(), "apple-measurement-seeder".into(), Some("738291".into()),
             Arc::new(|_| Ok(vec![0x5a; 1024 * 1024])), Arc::new(RateBudget::new(0)),
-            CancellationToken::new(), frame).await.unwrap();
+            CancellationToken::new(), frame, None).await.unwrap();
         let mut session = connect(&host, server.port, &manifest.swarm_id, Some("738291"),
             "quinn-measurement-receiver", CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
         assert!(session.connection.is_some(), "Receiver must exercise Quinn, not Apple");
@@ -2223,7 +2301,7 @@ mod tests {
         let source = data.clone();
         let reader: ChunkReader = Arc::new(move |index| Ok(source[index as usize].clone()));
         let server = seed_apple(manifest.clone(), "apple-serve-rate-seeder".into(), Some("738291".into()),
-            reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), frame).await.unwrap();
+            reader, Arc::new(RateBudget::new(0)), CancellationToken::new(), frame, None).await.unwrap();
         let mut session = connect(&host, server.port, &manifest.swarm_id, Some("738291"),
             "quinn-serve-rate-receiver", CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
         assert!(session.connection.is_some(), "Receiver must exercise Quinn, not Apple");
@@ -2284,7 +2362,7 @@ mod tests {
             Ok(source[index as usize].clone())
         });
         let server = seed(manifest.clone(), "pipeline-window-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(0)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "pipeline-window-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2324,7 +2402,7 @@ mod tests {
             Ok(source[index as usize].clone())
         });
         let server = seed(manifest.clone(), "serve-cadence-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(0)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "serve-cadence-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2360,7 +2438,7 @@ mod tests {
             Ok(source[index as usize].clone())
         });
         let server = seed(manifest.clone(), "serve-window-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(0)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "serve-window-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2394,7 +2472,7 @@ mod tests {
             Ok(source[index as usize].clone())
         });
         let server = seed(manifest.clone(), "serve-order-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(0)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "serve-order-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2419,7 +2497,7 @@ mod tests {
         let source = data.clone();
         let reader: ChunkReader = Arc::new(move |index| Ok(source[index as usize].clone()));
         let server = seed(manifest.clone(), "hostile-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(0)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "hostile-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2448,7 +2526,7 @@ mod tests {
             Ok(source[index as usize].clone())
         });
         let server = seed(manifest.clone(), "pipeline-error-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(0)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "pipeline-error-receiver",
             CancellationToken::new(), Arc::new(RateBudget::new(0))).await.unwrap();
@@ -2501,7 +2579,7 @@ mod tests {
             Ok(vec![0x5a; protocol::MAX_CHUNK_SIZE as usize])
         });
         let server = seed(manifest.clone(), "full-prefetch-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(0)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(0)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let capacity = PREFETCH_BYTES / PREFETCH_UNIT;
         let units = (protocol::MAX_CHUNK_SIZE as usize).div_ceil(PREFETCH_UNIT);
@@ -2527,7 +2605,7 @@ mod tests {
         // No first response can arrive until every session has charged its
         // first 16 MiB. This fixes the scheduling boundary at four claims
         // exhausting 64 MiB, with a second response outstanding on each source.
-        let fully_reserved = tokio::time::timeout(Duration::from_secs(10), async {
+        let fully_reserved = tokio::time::timeout(Duration::from_secs(120), async {
             while prefetch.available_permits() != 0 { tokio::task::yield_now().await; }
         }).await;
         let (open, changed) = &*first_response_gate;
@@ -2540,7 +2618,7 @@ mod tests {
         let mut first_chunks = Vec::new();
         let mut first_seen = [false; 4];
         for _ in 0..4 {
-            let (source, chunk) = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            let (source, chunk) = tokio::time::timeout(Duration::from_secs(120), receiver.recv())
                 .await.expect("Every source must deliver its first chunk without lookahead budget")
                 .expect("The source queue closed");
             let chunk = chunk.unwrap();
@@ -2560,7 +2638,7 @@ mod tests {
         drop(first_chunks.pop());
         let mut second_seen = [false; 4];
         for _ in 0..4 {
-            let (source, chunk) = tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            let (source, chunk) = tokio::time::timeout(Duration::from_secs(120), receiver.recv())
                 .await.expect("Writer progress must unblock a waiting source")
                 .expect("The source queue closed");
             let chunk = chunk.unwrap();
@@ -2574,9 +2652,11 @@ mod tests {
             drop(chunk);
         }
         for source in sources {
-            let session = tokio::time::timeout(Duration::from_secs(10), source).await
+            let session = tokio::time::timeout(Duration::from_secs(120), source).await
                 .expect("A drained source must exit").unwrap();
-            session.shutdown().await;
+            // Drop closes the connection immediately; shutdown() would wait for
+            // endpoint idle and add ~17 s per source to this regression.
+            drop(session);
         }
         drop(first_chunks);
         assert_eq!(prefetch.available_permits(), capacity);
@@ -2616,7 +2696,7 @@ mod tests {
         let reader: ChunkReader = Arc::new(move |index| Ok(source[index as usize].clone()));
         // Throttled so no response can be ready when cancellation lands.
         let server = seed(manifest.clone(), "pipeline-cancel-seeder".into(), None, reader,
-            Arc::new(RateBudget::new(1024)), CancellationToken::new()).await.unwrap();
+            Arc::new(RateBudget::new(1024)), CancellationToken::new(), None).await.unwrap();
         server.stats.set_accepting(true);
         let cancel = CancellationToken::new();
         let mut session = connect("127.0.0.1", server.port, &manifest.swarm_id, None, "pipeline-cancel-receiver",

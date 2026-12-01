@@ -23,11 +23,11 @@ toml = { version = "1", default-features = false, features = ["parse", "std"] }
 tempfile = "3.27"
 # Reference implementation used by the case-fold data generator and parity test.
 icu_casemap = "=2.4.0"
-# The lib test target compiles native/desktop_sdk.rs to test SDK root resolution.
-cc = "1"
 # The updater tests build a mock Tauri app so the real plugin state and
 # minisign verification run without launching a window.
 tauri = { version = "2.12", features = ["test"] }
+# Exercises the reqwest 0.13 provider contract used by librqbit and the updater.
+reqwest13 = { package = "reqwest", version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "json", "socks"] }
 
 [dependencies]
 tauri = { version = "2.12", features = [] }
@@ -64,9 +64,10 @@ html5ever = "0.39.0"
 # Already in the graph through dom_query; the PDF sanitizer tokenizes <style>
 # text with it to tell a CSS `<` delimiter from a `<` inside a string or URL.
 cssparser = "0.37.0"
-# The rust-tls feature enables reqwest's existing TLS and selects the patched
-# SHA wrapper through the upstream sha1-ring feature. Recheck both on upgrade.
-librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls"] }
+# The rust-tls-no-provider feature selects reqwest 0.13's rustls backend without
+# AWS-LC; the app installs ring once at startup. It also selects the patched SHA
+# wrapper through the upstream sha1-ring feature. Recheck both on upgrade.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls-no-provider"] }
 zimfile-xapian = { git = "https://github.com/jasontitus/zimru-xapian.git", rev = "da3221d79734dab7e7e3415af1bb3454f8608250" }
 zimru = { git = "https://github.com/jasontitus/zimru.git", rev = "cbafcb41da64c390c7889b122c677f23bcde8dc5", default-features = false }
 cap-std = "4"
@@ -106,6 +107,8 @@ misaki-rs = { version = "0.9.0", default-features = false }
 regex = "1"
 rodio = { version = "0.20.1", default-features = false, features = ["wav"] }
 bzip2-turbo-rs = { version = "=0.1.0", default-features = false, features = ["std"] }
+# Already in the graph and patched via vendor/flate2-1.1.11; used for bounded gzip StreetZim JSON decoding.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 
 # Kokoro read-aloud runtime (see [dependencies]). Static everywhere except
 # Windows, which needs the shared build (see the Windows table below).
@@ -115,7 +118,7 @@ sherpa-onnx = "2.0.1"
 # Typed Unix filesystem, ownership, clock and socket operations.
 [target.'cfg(unix)'.dependencies]
 # Preserve kernel interface flags, addresses, netmasks and exact name/index receipts.
-nix = { version = "0.32.0", default-features = false, features = ["net"] }
+nix = { version = "0.32.0", default-features = false, features = ["net", "fs"] }
 rustix = { version = "1", default-features = false, features = ["std", "fs", "process", "time", "net"] }
 
 # The typed getpeereid wrapper is used only on the Apple/BSD rendezvous path.
@@ -171,9 +174,10 @@ ndk-context = "0.1.1"
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = "0.18.2"
 webkit2gtk = { version = "2.0.2", features = ["v2_40"] }
-# GeoClue location over the system bus (location_linux.rs); the note below about
-# keeping zbus out of Linux builds was about the unused single-instance plugin.
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+# GeoClue location over the system bus (location_linux.rs). That provider is not
+# built yet, so zbus is compiled only with the `experimental-location` feature
+# (see build.rs); default Linux builds leave it out.
+zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 # Only Windows registers this plugin (lib.rs); Linux and macOS use instance.rs's
@@ -187,6 +191,10 @@ tauri-plugin-single-instance = "2"
 # bundles those DLLs beside the executable (docs/PACKAGING.md).
 sherpa-onnx = { version = "2.0.1", default-features = false, features = ["shared"] }
 webview2-com = "0.39.1"
+winapi-util = "0.1"
+# Token/SID, security-descriptor, pipe-peer and private-ACL checks shared with
+# the kiwix-mcp relay.
+win-security = { path = "../win-security" }
 windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_IO", "Win32_System_Memory", "Win32_Networking_WinSock", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Pipes", "Foundation", "Devices_Geolocation"] }
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android", target_os = "macos")))'.dependencies]
@@ -214,6 +222,10 @@ objc2-web-kit = { version = "0.3", default-features = false, features = ["std", 
 custom-protocol = ["tauri/custom-protocol"]
 android-evaluation = ["dep:jni"]
 localswarm-profiling = []
+# Type-checks the unreleased Linux (GeoClue) and Android location providers.
+# Effective only together with KIWIX_EXPERIMENTAL_LOCATION=1 (build.rs), so
+# `--all-features` alone never builds them. Not for release builds.
+experimental-location = ["dep:zbus"]
 
 [patch.crates-io]
 # Count and decode torrent filename bytes through checked Rust APIs.
@@ -260,6 +272,7 @@ httparse = { path = "vendor/httparse-1.10.1" }
 hyper = { path = "vendor/hyper-1.12.0" }
 # Keep the torrent metadata, peer framing and socket receive paths on checked slices.
 librqbit = { path = "vendor/librqbit-9.1.0" }
+librqbit-utp = { path = "vendor/librqbit-utp-0.7.0" }
 byteorder = { path = "vendor/byteorder-1.5.0" }
 librqbit-bencode = { path = "vendor/librqbit-bencode-9.1.0" }
 librqbit-peer-protocol = { path = "vendor/librqbit-peer-protocol-9.1.0" }

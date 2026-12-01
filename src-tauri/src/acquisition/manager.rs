@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! The public `DownloadManager` API: admission, control, listing and import handoff.
+#![forbid(unsafe_code)]
 #[allow(unused_imports)]
 use super::*;
 
@@ -401,20 +402,6 @@ impl DownloadManager {
         Ok(vec![(destination, ownership.with_publication(intent.size, Some(expected)))])
     }
 
-    /// The edition verifier must hold its pinned import while comparing this
-    /// durable publication receipt. Path names and archive UUIDs alone confer
-    /// neither ownership nor replacement authority.
-    pub(crate) fn validate_edition_publication(
-        &self, id: &str, destination: &str,
-        source: &crate::archive_source::RetainedSource,
-    ) -> Result<(), String> {
-        let publication = self.import_publication(id)?;
-        if publication.destination() != destination {
-            return Err("Downloaded archive path changed before import".into());
-        }
-        publication.verify(source, || false)?;
-        self.with_import_publication(id, source, &publication, || Ok(()))
-    }
 
     pub(crate) fn import_publication(&self, id: &str) -> Result<ImportPublication, String> {
         let state = self.inner.state()?;
@@ -885,7 +872,12 @@ impl DownloadManager {
             StoredJob {
                 job: job.clone(),
                 transport: Some(transport),
-                expected_size,
+                // Only a size that is exact by construction is enforced: the
+                // shared-library grant's here, a Metalink's once the worker
+                // has resolved it. A catalog's display length may be rounded,
+                // so it admits the download above and is never compared with
+                // what the server sends.
+                expected_size: if shared.is_some() { expected_size } else { None },
                 transfer_url: None,
                 etag: None,
                 last_modified: None,
