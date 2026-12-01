@@ -626,7 +626,7 @@ fn redact_paths(scalars: &[char]) -> Vec<char> {
 
 // --- Step 2: secrets ---------------------------------------------------------
 
-const SECRET_KEYS: [&str; 34] = [
+const SECRET_KEYS: [&str; 38] = [
     "authorization",
     "access_token",
     "refresh_token",
@@ -661,6 +661,10 @@ const SECRET_KEYS: [&str; 34] = [
     "token",
     "auth",
     "pin",
+    "sharecode",
+    "share_code",
+    "share-code",
+    "share code",
 ];
 
 /// Line ends and the last apostrophe of each line, computed once so that no
@@ -774,6 +778,7 @@ fn secret_at(
         }
         let gap = next;
         next = find_from(scalars, next, |scalar| !scalar.is_whitespace());
+        let tuple = scalars.get(next) == Some(&',');
         let separator = match scalars.get(next) {
             Some('=') if scalars.get(next + 1) == Some(&'>') => 2,
             Some('=') => 1,
@@ -794,11 +799,29 @@ fn secret_at(
             return Some((next, scalars.len()));
         }
         let (start, end) = secret_value(scalars, lines, next, key);
+        if tuple {
+            if contains_secret_key(scalars, start, end) { return Some((start, scalars.len())); }
+            // A quoted diagnostic can end with the keyword: the supposed tuple
+            // value is then the next field's key. Never skip over its credential.
+            let quote = end + usize::from(scalars.get(end) == Some(&'\\'));
+            if matches!(scalars.get(quote), Some('"' | '\'')) {
+                let direct = find_from(scalars, quote + 1, |c| !c.is_whitespace());
+                if scalars.get(direct) == Some(&',') { return Some((start, scalars.len())); }
+                let after = find_from(scalars, quote + 1, |c| c != ')' && !c.is_whitespace());
+                if matches!(scalars.get(after), Some(':' | '=')) {
+                    return Some((start, scalars.len()));
+                }
+            }
+        }
         if end > start {
             return Some((start, end));
         }
     }
     None
+}
+
+fn contains_secret_key(scalars: &[char], start: usize, end: usize) -> bool {
+    (start..end).any(|at| SECRET_KEYS.iter().any(|key| at + key.len() <= end && matches_ascii_word(scalars, at, key)))
 }
 
 /// The range of the secret value that begins at `start`. The forms are tried
@@ -830,6 +853,9 @@ fn secret_value(scalars: &[char], lines: &Lines, start: usize, key: &str) -> (us
     if let Some(quoted) = quoted_value(scalars, lines, inner) {
         return quoted;
     }
+    // Share codes may contain spaces. An unquoted diagnostic has no reliable
+    // boundary between the last group, another field label and its value.
+    if key.starts_with("share") { return (start, scalars.len()); }
     if key == "cookie" {
         return (start, lines.end[start]);
     }
@@ -856,6 +882,12 @@ fn secret_value(scalars: &[char], lines: &Lines, start: usize, key: &str) -> (us
     }
     if has_path_separator(&scalars[inner..end]) {
         let path = path_end(scalars, inner);
+        // A path can consume another credential label but stop before its
+        // value. Prefer losing the diagnostic to retaining that value.
+        let consumed = path.max(end);
+        if consumed < scalars.len() && contains_secret_key(scalars, inner, consumed) {
+            return (start, scalars.len());
+        }
         if path > end {
             end = if key == "authorization" { scalars.len() } else { path };
         }

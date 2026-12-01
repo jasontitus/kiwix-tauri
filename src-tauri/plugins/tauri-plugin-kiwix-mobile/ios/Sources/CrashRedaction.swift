@@ -181,6 +181,7 @@ enum CrashRedaction {
     "client_secret", "secret_access_key", "secret_key", "secret-key", "secretkey",
     "access_key", "access-key", "accesskey", "secret", "session_id", "sessionid", "jsessionid", "credentials", "credential",
     "signature", "cookie", "bearer", "token", "auth", "pin",
+    "sharecode", "share_code", "share-code", "share code",
   ].map { (name: $0, scalars: Text($0.unicodeScalars)) }
 
   /// Line ends, the last apostrophe of each line and word ends, computed once
@@ -284,6 +285,7 @@ enum CrashRedaction {
       }
       let gap = next
       next = skipWhitespace(chars, from: next)
+      let tuple = scalar(chars, next) == ","
       var separator = 0
       switch scalar(chars, next) {
       case "=":
@@ -305,9 +307,29 @@ enum CrashRedaction {
       // A folded value can itself look like a header. Do not retain its label or value.
       if next > lines.end[gap], next < chars.count { return next..<chars.count }
       let value = secretValue(chars, lines, next, key: key.name)
+      if tuple {
+        if containsSecretKey(chars, value) { return value.lowerBound..<chars.count }
+        let close = value.upperBound + (scalar(chars, value.upperBound) == "\\" ? 1 : 0)
+        if scalar(chars, close) == "\"" || scalar(chars, close) == "'" {
+          if scalar(chars, skipWhitespace(chars, from: close + 1)) == "," { return value.lowerBound..<chars.count }
+          var after = close + 1
+          while after < chars.count, chars[after] == ")" || isWhitespace(chars[after]) { after += 1 }
+          if scalar(chars, after) == ":" || scalar(chars, after) == "=" {
+            return value.lowerBound..<chars.count
+          }
+        }
+      }
       if value.upperBound > value.lowerBound { return value }
     }
     return nil
+  }
+
+  private static func containsSecretKey(_ chars: Text, _ span: Range<Int>) -> Bool {
+    span.contains { at in
+      secretKeys.contains { key in
+        at + key.scalars.count <= span.upperBound && key.scalars.indices.allSatisfy { lowercasedASCII(chars[at + $0]) == key.scalars[$0] }
+      }
+    }
   }
 
   /// The range of the secret value that begins at `start`: quoted (possibly
@@ -318,6 +340,7 @@ enum CrashRedaction {
     // the next line) is measured from inside them and goes with them.
     let inner = skipWrappers(chars, start)
     if let quoted = quotedValue(chars, lines, open: inner) { return quoted }
+    if key.hasPrefix("share") { return start..<chars.count } // Space-separated code; no unquoted boundary.
     if key == "cookie" {
       // One header carries several `name=value` pairs.
       return start..<lines.end[start]
@@ -349,6 +372,9 @@ enum CrashRedaction {
     // A value with a separator is a path or a URL and may contain spaces.
     if hasPathSeparator(chars, inner..<end) {
       let path = pathEnd(chars, inner)
+      // A path may consume another credential label but stop before its value.
+      let consumed = max(path, end)
+      if consumed < chars.count, containsSecretKey(chars, inner..<consumed) { return start..<chars.count }
       if path > end { end = key == "authorization" ? chars.count : path }
     }
     return start..<end

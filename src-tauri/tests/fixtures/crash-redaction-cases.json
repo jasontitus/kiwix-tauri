@@ -1024,6 +1024,54 @@
     "expected": "-[KiwixSession setAuthorization:[redacted]] + 88"
   },
   {
+    "input": "{\"shareCode\":\"0123 4567\",\"error\":\"cancelled\"}",
+    "expected": "{\"shareCode\":\"[redacted]\",\"error\":\"cancelled\"}"
+  },
+  {
+    "input": "share_code=0123 4567; auth:\nmore",
+    "expected": "share_code=[redacted]"
+  },
+  {
+    "input": "Share code: 0123-4567",
+    "expected": "Share code: [redacted]"
+  },
+  {
+    "input": "code: 403, share-code='0123-4567'",
+    "expected": "code: 403, share-code='[redacted]'"
+  },
+  {
+    "input": "{\"error\":\"Enter the sender's share code\",\"pin\":\"123456\"}",
+    "expected": "{\"error\":\"Enter the sender's share code\",\"[redacted]"
+  },
+  {
+    "input": "{\"error\":\"share code\",\"shareCode\":\"0123 4567\"}",
+    "expected": "{\"error\":\"share code\",\"[redacted]"
+  },
+  {
+    "input": "(\"shareCode\", \"0123 4567\"), code: 403",
+    "expected": "(\"shareCode\", \"[redacted]\"), code: 403"
+  },
+  {
+    "input": "token=/tmp/session shareCode: 0123 4567",
+    "expected": "token=[redacted]"
+  },
+  {
+    "input": "[\"error\",\"Enter the sender's share code\",\"pin\",\"123456\"]",
+    "expected": "[\"error\",\"Enter the sender's share code\",\"[redacted]"
+  },
+  {
+    "input": "token=/tmp/session->shareCode: 0123 4567",
+    "expected": "token=[redacted]"
+  },
+  {
+    "input": "(\"error\", \"Enter the sender's share code\", AnyHashable(\"pin\"), \"123456\")",
+    "expected": "(\"error\", \"Enter the sender's share code\", AnyHashable(\"[redacted]"
+  },
+  {
+    "input": "(\"error\", \"share code\", \"pin:\n123456\")",
+    "expected": "(\"error\", \"share code\", \"[redacted]"
+  },
+  {
     "input": "+[NSData(Kiwix) data:encoding:] + 88",
     "expected": "+[NSData(Kiwix) [url]"
   }

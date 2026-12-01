@@ -60,7 +60,7 @@ Scan from left to right. At each position `p`, look for a keyword that starts th
 
 **Keywords**, tried in this order:
 
-`authorization`, `access_token`, `refresh_token`, `api_key`, `api-key`, `apikey`, `password`, `passwd`, `passphrase`, `pass`, `pwd`, `private_key`, `private-key`, `privatekey`, `client_secret`, `secret_access_key`, `secret_key`, `secret-key`, `secretkey`, `access_key`, `access-key`, `accesskey`, `secret`, `session_id`, `sessionid`, `jsessionid`, `credentials`, `credential`, `signature`, `cookie`, `bearer`, `token`, `auth`, `pin`.
+`authorization`, `access_token`, `refresh_token`, `api_key`, `api-key`, `apikey`, `password`, `passwd`, `passphrase`, `pass`, `pwd`, `private_key`, `private-key`, `privatekey`, `client_secret`, `secret_access_key`, `secret_key`, `secret-key`, `secretkey`, `access_key`, `access-key`, `accesskey`, `secret`, `session_id`, `sessionid`, `jsessionid`, `credentials`, `credential`, `signature`, `cookie`, `bearer`, `token`, `auth`, `pin`, `sharecode`, `share_code`, `share-code`, `share code`.
 
 A keyword matches at `p` when all of these hold:
 
@@ -86,10 +86,13 @@ The first keyword in the list that matches wins. If none does, copy the scalar a
    - `"` at `q`: the value starts after it and ends before the first `"` on the same line for which the number of `\` directly before it (counted back no further than the value's start) is even; or at the line end if there is none.
    - `\` then `"` at `q`: the value starts after the `"` and ends before the `\` of the first `\"` on the same line whose `"` has exactly one `\` directly before it (counted back no further than the value's start); or at the line end if there is none.
    - `'` at `q`: ignore apostrophes between two ASCII letters or digits inside the value (`O'Brien`). The first other apostrophe on this line closes the value **only** if it is the last apostrophe on this line, its next scalar is whitespace, `, ; & ) ] }` or the end, and the value contains neither `/` nor `\`. Otherwise redact the remaining input: a later apostrophe may belong to the next key, whose credential can start on a subsequent line. For example, `{'token': 'value', 'pin': 1234}` loses the remainder of this text field, not just the next key's label.
-2. **`cookie`.** For the keyword `cookie`: from `v` to the line end.
+   - After a comma separator, the apparent value may instead be the next field's key. If the closing quote precedes another comma (ignoring whitespace), or `:` or `=` (ignoring closing wrappers and whitespace), redact from the start of its content through the end of the input.
+     If the consumed value contains a listed credential keyword, redact the remaining input even without a closing quote or delimiter. The consumed text may include the next field's label but not its credential, including a wrapped or folded field.
+2. **Share code or cookie.** For `sharecode`, `share_code`, `share-code` or `share code`, redact from `v` through the end of the input: spaces can separate groups within a code and an unquoted value has no reliable end. For `cookie`, redact from `v` to the line end.
 3. **Token.** The value starts at `v`. It ends at the first whitespace scalar or one of `,` `;` `&` `)` `]` `}` at or after `q`, or at the end of the text. So wrappers and the unquoted value inside them go together (`Some(1234)`, and the pretty-printed form with the value on the next line). The token is the part from `q`.
    - For `authorization` with a non-empty token, skip whitespace after it. Include a non-empty second token separated by whitespace (including folded credentials). Never exempt it because it resembles a header name: `build-token` in `Bearer build-token: rejected` is still the credential. If this second token contains `"`, `'`, `:` or `=`, or the next non-whitespace scalar after it is `:` or `=`, redact through the end of the input. This also redacts an adjacent header and its value together without trusting either one as public text.
    - If the token (with a second one, if any) contains `/` or `\`, extend it to `path_end(q)` if that is later. For `authorization`, when this extension is needed, take the remaining input instead: stopping at a `: ` or quote could swallow the next key and reveal its value.
+   - If the entire consumed path-like value (the longer of the token and the path) contains a listed credential keyword (ASCII case-insensitive), take the remaining input. The token or path may have consumed a credential label but stopped before its value. A path with no such keyword can retain its diagnostic, such as `: locked`.
 
 Replace the value, and only the value, with `[redacted]`. Quotes, wrappers, the keyword and the separator stay. Go on at the end of the value.
 
@@ -196,7 +199,7 @@ These are known and accepted. They are not in the vectors as expected output.
 - A path that does not start with one of the start shapes: `My Books/a.zim`, `%USERPROFILE%\Jane Doe`. That includes a rooted Windows path whose first component contains a space (`\Program Files\Kiwix\a.zim`) and a drive-relative path (`D:Users\Jane Doe`).
 - The host of an external `http` or `https` URL. It is kept on purpose, and it can itself be personal: `https://jane-doe.github.io/a` becomes `https://jane-doe.github.io`, and `https://jane-private-medical.s3.amazonaws.com/x` becomes `https://jane-private-medical.s3.amazonaws.com`.
 - What follows the `:` of an address-shaped remote: `git@github.com:janedoe/private-notes.git` becomes `[email]:janedoe/private-notes.git`, which still names the account and the repository.
-- A secret with spaces that is neither quoted nor path-like: only its first token goes.
+- For an ordinary single-token credential such as `password`, spaces in an unquoted, non-path value end the match. This limitation does not apply to share codes.
 - A value that is a struct, array or map (`Some(Token { … })`, `Ok([…])`, `Some(["a b"])`): only its first token goes.
 - A secret behind a keyword that is not in the list, or in a form the left and right sides reject (`OAuth=…`, `token hunter2` without a separator, or any `_` suffix after a keyword, such as `accessToken_value=…`, `secret_value=…`, `token_value=…` or `password_hash=…`).
 - An empty quoted value (`password=""`, `Some("")`) is no match for that keyword; the value forms after it are not tried, so `cookie="" a=b` is left unchanged.

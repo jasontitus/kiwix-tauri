@@ -193,6 +193,7 @@ internal object CrashRedaction {
         "secret_access_key", "secret_key", "secret-key", "secretkey", "access_key", "access-key", "accesskey",
         "secret", "session_id", "sessionid", "jsessionid", "credentials", "credential", "signature", "cookie",
         "bearer", "token", "auth", "pin",
+        "sharecode", "share_code", "share-code", "share code",
     )
 
     /** A half-open range of scalars. */
@@ -293,6 +294,7 @@ internal object CrashRedaction {
             // 4.2 Whitespace, then 4.3 the separator, then 4.4 whitespace.
             val gap = next
             next = skipWhitespace(points, next)
+            val tuple = points.at(next) == ','.code
             val separator = when {
                 points.at(next) == '='.code && points.at(next + 1) == '>'.code -> 2
                 points.at(next) == '='.code -> 1
@@ -310,10 +312,25 @@ internal object CrashRedaction {
             // A folded value can itself look like a header. Do not retain its label or value.
             if (next > lines.end[gap] && next < points.size) return Span(next, points.size)
             val value = secretValue(points, lines, next, key)
+            if (tuple) {
+                if (containsSecretKey(points, value.start, value.end)) return Span(value.start, points.size)
+                val close = value.end + if (points.at(value.end) == '\\'.code) 1 else 0
+                if (isOneOf(points.at(close), "\"'")) {
+                    if (points.at(skipWhitespace(points, close + 1)) == ','.code) return Span(value.start, points.size)
+                    var after = close + 1
+                    while (after < points.size && (points[after] == ')'.code || isWhiteSpace(points[after]))) after++
+                    if (isOneOf(points.at(after), ":=")) {
+                        return Span(value.start, points.size)
+                    }
+                }
+            }
             if (value.end > value.start) return value
         }
         return null
     }
+
+    private fun containsSecretKey(points: IntArray, start: Int, end: Int): Boolean =
+        (start until end).any { at -> secretKeys.any { at + it.length <= end && asciiEquals(points, at, at + it.length, it) } }
 
     private fun secretTokenEnd(points: IntArray, from: Int): Int {
         var index = from
@@ -326,6 +343,7 @@ internal object CrashRedaction {
         // 1. Quoted, possibly inside wrappers such as `Some(`.
         val inner = skipWrappers(points, start)
         quotedValue(points, lines, inner)?.let { return it }
+        if (key.startsWith("share")) return Span(start, points.size) // Space-separated code; no unquoted boundary.
         // 2. One cookie header carries several `name=value` pairs.
         if (key == "cookie") return Span(start, lines.end[start])
         // 3. One token, measured from inside any wrappers, which go with it
@@ -347,6 +365,9 @@ internal object CrashRedaction {
         // A value with `/` or `\` is a path or a URL and may contain spaces.
         if (hasPathSeparator(points, inner, end)) {
             val path = pathEnd(points, inner)
+            // A path may consume another credential label but stop before its value.
+            val consumed = maxOf(path, end)
+            if (consumed < points.size && containsSecretKey(points, inner, consumed)) return Span(start, points.size)
             if (path > end) end = if (key == "authorization") points.size else path
         }
         return Span(start, end)
