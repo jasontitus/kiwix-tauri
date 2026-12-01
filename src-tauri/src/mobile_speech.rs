@@ -170,7 +170,7 @@ impl State {
 pub(super) struct SpeechManager {
     state: Arc<Mutex<State>>,
     #[cfg(target_os = "ios")]
-    activity: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<Value>>>>,
+    activity: Arc<Mutex<Option<tokio::sync::mpsc::UnboundedSender<serde_json::Value>>>>,
     #[cfg(mobile)]
     engine_transport: Arc<tokio::sync::Mutex<()>>,
 }
