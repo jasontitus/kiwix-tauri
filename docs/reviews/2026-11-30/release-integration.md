@@ -24,6 +24,8 @@
 
 Two earlier Samsung runs stopped before file selection; both confirmed cleanup. A separate readiness check stopped before staging or installation because it could not confirm the Home launcher had focus. None of those attempts was counted as an import test.
 
+An unattended Android 16 emulator run used a separate instrumentation APK to send touch events inside the QA app. It verified the scrolled Animal article by its taxonomy, followed Eukaryota, found Bird by search and verified Bird again after an uninstrumented cold launch. A later revision with stricter safeguards recorded the empty-library step but did not confirm an Add files tap; it confirmed cleanup. The earlier pass does not qualify the revised runner for the Samsung. Neither instrumentation run used the handset.
+
 The frontend suite passed 555 tests with two platform-specific skips. The full serial Rust run passed 1,533 with 25 ignored. The iPhone transport, deadline and memory host checks passed 86 tests.
 
 Two physical search failures were in the test driver. First, WebKit exposed both a search-scope disclosure and a wrapper repeating its label. The driver now requires agreement and rejects competing scopes. Second, the recorded tap landed inside the native keyboard accessory’s bounds and the search drawer stayed open, even though XCTest reported the title hittable. The driver now uses the form toolbar’s Done button, verifies the keyboard and toolbar have withdrawn, then reacquires the exact Wikipedia 100 result. Neither fix relaxes the article-body assertion. Both changes and both passing simulator workflows were independently reviewed.
