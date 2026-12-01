@@ -853,7 +853,11 @@ Run the local build in PowerShell from the repository root.
 ```powershell
 $ErrorActionPreference = 'Stop'
 $config = Join-Path $env:TEMP ('kiwix-bundle-' + [guid]::NewGuid() + '.json')
+$sdk = Join-Path $env:TEMP ('kiwix-speech-' + [guid]::NewGuid())
+$previousSpeechLib = $env:SHERPA_ONNX_LIB_DIR
 try {
+  $env:SHERPA_ONNX_LIB_DIR = node scripts/windows-bundle-resources.mjs --prepare $sdk
+  if ($LASTEXITCODE -ne 0) { throw 'Windows speech SDK verification failed' }
   $overlay = node scripts/windows-bundle-resources.mjs
   if ($LASTEXITCODE -ne 0) { throw 'Windows runtime verification failed' }
   [IO.File]::WriteAllLines($config, [string[]]$overlay)
@@ -862,7 +866,9 @@ try {
   npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis --config $config
   if ($LASTEXITCODE -ne 0) { throw 'Tauri build failed' }
 } finally {
-  Remove-Item -LiteralPath $config
+  $env:SHERPA_ONNX_LIB_DIR = $previousSpeechLib
+  if (Test-Path -LiteralPath $sdk) { Remove-Item -LiteralPath $sdk -Recurse }
+  if (Test-Path -LiteralPath $config) { Remove-Item -LiteralPath $config }
 }
 ```
 

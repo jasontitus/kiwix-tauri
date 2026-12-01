@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { checkArchiveLibrary, checkArchiveLibraryFiles } from "./check-archive-libraries.mjs";
-import { windowsBundleResources } from "./windows-bundle-resources.mjs";
+import { extractWindowsSpeechSdk, stageTestDll, windowsBundleResources } from "./windows-bundle-resources.mjs";
 
 test("rejects native SDK libraries and permits Rust reader notices and unrelated libraries", () => {
   for (const name of ["libzim.9.dylib", "libzim.so.9.8.2", "Xapian-1.4.DLL", "libxapian.a", "zim.lib", "zim.dll"]) {
@@ -35,6 +36,49 @@ test("Windows resource selection requires the pinned speech runtime with no arch
   await assert.rejects(windowsBundleResources(root), { code: "ENOENT", path: path.join(root, "onnxruntime.dll") });
   await writeFile(path.join(root, "onnxruntime.dll"), "wrong bytes");
   await assert.rejects(windowsBundleResources(root), /checksum mismatch: onnxruntime\.dll/);
+});
+
+test("rejects a substituted Windows SDK before extracting anything", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "kiwix-win-sdk-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const destination = path.join(root, "prepared");
+  await assert.rejects(extractWindowsSpeechSdk(Buffer.from("not the pinned archive"), destination), /archive checksum mismatch/);
+  await assert.rejects(lstat(destination), { code: "ENOENT" });
+});
+
+test("Windows test DLL staging rejects a shadowing executable-local copy", async (t) => {
+  const debug = await mkdtemp(path.join(tmpdir(), "kiwix-win-tests-"));
+  t.after(() => rm(debug, { recursive: true, force: true }));
+  const name = "onnxruntime.dll";
+  const expected = Buffer.from("test runtime");
+  const digest = createHash("sha256").update(expected).digest("hex");
+  const deps = path.join(debug, "deps");
+  await mkdir(deps);
+  await writeFile(path.join(debug, name), expected);
+  await stageTestDll(debug, name, digest);
+  assert.deepEqual(await readFile(path.join(deps, name)), expected);
+  await stageTestDll(debug, name, digest);
+  await writeFile(path.join(deps, name), "different app-local DLL");
+  await assert.rejects(stageTestDll(debug, name, digest), /checksum mismatch/);
+  await rm(path.join(deps, name));
+  await writeFile(path.join(debug, name), "different profile DLL");
+  await assert.rejects(stageTestDll(debug, name, digest), /checksum mismatch/);
+  await assert.rejects(lstat(path.join(deps, name)), { code: "ENOENT" });
+});
+
+test("local Windows gate restores the caller's SDK on success and failures", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const fixture = await mkdtemp(path.join(tmpdir(), "kiwix-gate-"));
+  t.after(() => rm(fixture, { recursive: true, force: true }));
+  const windows = process.platform === "win32";
+  const script = fileURLToPath(new URL("./test-windows-gate-cleanup.ps1", import.meta.url));
+  const result = spawnSync(windows ? "powershell.exe" : "pwsh", [
+    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script, fixture,
+  ], { encoding: "utf8", timeout: 20_000 });
+  if (!windows && result.error?.code === "ENOENT") return t.skip("PowerShell not installed");
+  if (result.error) throw result.error;
+  assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 
 test("ELF import inspection rejects an SDK link with no SDK file in the package", { skip: process.platform !== "linux" }, async (t) => {

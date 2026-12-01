@@ -12,10 +12,10 @@ $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'env.ps1')
 $target = 'x86_64-pc-windows-msvc'
 New-Item -ItemType Directory -Force $Logs | Out-Null
-# sherpa-onnx's build script copies its runtime DLLs into the profile directory;
-# test executables run from deps\ and find them through PATH.
-$env:PATH = "$Source\src-tauri\target\$target\debug;$env:PATH"
+$env:CARGO_TARGET_DIR = Join-Path $Source 'src-tauri\target'
+$debug = Join-Path $env:CARGO_TARGET_DIR "$target\debug"
 Set-Location $Source
+$sdk = Join-Path $env:TEMP ('kiwix-speech-' + [guid]::NewGuid())
 $failed = @()
 
 function Step([string]$Name, [string]$Exe, [string[]]$ArgList) {
@@ -38,21 +38,35 @@ function Step([string]$Name, [string]$Exe, [string[]]$ArgList) {
     "{0}: exit={1}" -f $Name, $code
 }
 
-# The frontend is built first and nothing rebuilds it while cargo runs:
-# the app embeds dist/ at compile time, and a concurrent `vite build` empties it.
-Step 'npm-ci' 'npm.cmd' @('ci')
-Step 'npm-build' 'npm.cmd' @('run', 'build')
-Step 'unsafe-census' 'node' @('scripts/check-unsafe-census.mjs')
-Step 'js-tests' 'node' @('--test', 'scripts/test-*.mjs')
-Step 'py-tests' 'python' @('-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py')
-$app = @('--locked', '--manifest-path', 'src-tauri/Cargo.toml')
-$feature = @('--features', 'custom-protocol', '--target', $target)
-Step 'clippy-app' 'cargo' (@('clippy') + $app + @('--all-targets') + $feature + @('--', '-D', 'warnings'))
-Step 'clippy-mcp' 'cargo' @('clippy', '--locked', '--manifest-path', 'kiwix-mcp/Cargo.toml', '--all-targets', '--target', $target, '--', '-D', 'warnings')
-Step 'clippy-win-security' 'cargo' @('clippy', '--locked', '--manifest-path', 'win-security/Cargo.toml', '--all-targets', '--target', $target, '--', '-D', 'warnings')
-Step 'test-app' 'cargo' (@('test') + $app + $feature)
-Step 'test-mcp' 'cargo' @('test', '--locked', '--manifest-path', 'kiwix-mcp/Cargo.toml', '--target', $target)
-Step 'test-win-security' 'cargo' @('test', '--locked', '--manifest-path', 'win-security/Cargo.toml', '--target', $target)
+$previousSpeechLib = $env:SHERPA_ONNX_LIB_DIR
+try {
+    $env:SHERPA_ONNX_LIB_DIR = node scripts/windows-bundle-resources.mjs --prepare $sdk
+    if ($LASTEXITCODE -ne 0 -or !$env:SHERPA_ONNX_LIB_DIR) { throw 'Windows speech SDK verification failed' }
+
+    # The frontend is built first and nothing rebuilds it while cargo runs:
+    # the app embeds dist/ at compile time, and a concurrent `vite build` empties it.
+    Step 'npm-ci' 'npm.cmd' @('ci')
+    Step 'npm-build' 'npm.cmd' @('run', 'build')
+    Step 'unsafe-census' 'node' @('scripts/check-unsafe-census.mjs')
+    Step 'js-tests' 'node' @('--test', 'scripts/test-*.mjs')
+    Step 'py-tests' 'python' @('-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py')
+    $app = @('--locked', '--manifest-path', 'src-tauri/Cargo.toml')
+    $feature = @('--features', 'custom-protocol', '--target', $target)
+    Step 'clippy-app' 'cargo' (@('clippy') + $app + @('--all-targets') + $feature + @('--', '-D', 'warnings'))
+    Step 'clippy-mcp' 'cargo' @('clippy', '--locked', '--manifest-path', 'kiwix-mcp/Cargo.toml', '--all-targets', '--target', $target, '--', '-D', 'warnings')
+    Step 'clippy-win-security' 'cargo' @('clippy', '--locked', '--manifest-path', 'win-security/Cargo.toml', '--all-targets', '--target', $target, '--', '-D', 'warnings')
+    Step 'build-test-app' 'cargo' (@('test') + $app + $feature + @('--no-run'))
+    if ($failed -contains 'build-test-app') { exit 1 }
+    Step 'stage-test-dlls' 'node' @('scripts/windows-bundle-resources.mjs', '--stage-tests', $debug)
+    if ($failed -contains 'stage-test-dlls') { exit 1 }
+    $env:PATH = "$debug;$env:PATH"
+    Step 'test-app' 'cargo' (@('test') + $app + $feature)
+    Step 'test-mcp' 'cargo' @('test', '--locked', '--manifest-path', 'kiwix-mcp/Cargo.toml', '--target', $target)
+    Step 'test-win-security' 'cargo' @('test', '--locked', '--manifest-path', 'win-security/Cargo.toml', '--target', $target)
+} finally {
+    $env:SHERPA_ONNX_LIB_DIR = $previousSpeechLib
+    if (Test-Path -LiteralPath $sdk) { Remove-Item -LiteralPath $sdk -Recurse }
+}
 
 if ($failed.Count -gt 0) { "FAILED: $($failed -join ', ')"; exit 1 }
 'Gate passed.'

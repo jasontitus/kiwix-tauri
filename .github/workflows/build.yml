@@ -307,15 +307,21 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: package-lock.json
+      - name: Authenticate speech SDK before any native build
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath $env:CARGO_TARGET_DIR) { throw 'Expected clean Cargo output after checkout' }
+          $sdk = Join-Path $env:RUNNER_TEMP "kiwix-speech-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          $lib = node scripts/windows-bundle-resources.mjs --prepare $sdk
+          if ($LASTEXITCODE -ne 0) { throw 'Windows speech SDK verification failed' }
+          "SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
       - name: Rust tests on the Windows target
         # checks.yml only type-checks cfg(windows) code and tests on the MinGW
-        # target; this is the only place they execute. These are the commands
-        # and prerequisites of docs/WINDOWS-BUILD-PROVISIONING.md ("Build and
-        # test"): the frontend is built first and nothing rebuilds it while
-        # cargo runs, and the speech runtime DLLs are found through PATH.
+        # target; this is the only place they execute. Build first using the
+        # authenticated SDK, then verify the profile and executable-local DLLs.
         shell: pwsh
         timeout-minutes: 60
         run: |
@@ -323,8 +329,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'npm ci failed' }
           npm run build
           if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed' }
-          $env:PATH = "$(Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug');$env:PATH"
-          cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --target x86_64-pc-windows-msvc
+          $debug = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug'
+          $app = @('test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'custom-protocol', '--target', 'x86_64-pc-windows-msvc')
+          cargo @app --no-run
+          if ($LASTEXITCODE -ne 0) { throw 'Application test build failed' }
+          node scripts/windows-bundle-resources.mjs --stage-tests $debug
+          if ($LASTEXITCODE -ne 0) { throw 'Windows test DLL verification failed' }
+          $env:PATH = "$debug;$env:PATH"
+          cargo @app
           if ($LASTEXITCODE -ne 0) { throw 'Application tests failed' }
           cargo test --locked --manifest-path kiwix-mcp/Cargo.toml --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw 'Agent connector tests failed' }

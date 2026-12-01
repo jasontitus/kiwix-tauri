@@ -116,3 +116,33 @@ test("CI type-checks the unreleased Linux and Android location providers", () =>
       `${name}: one clippy run must use the shipping feature set`);
   }
 });
+
+test("the existing frontend check fails closed on an unsuccessful prerequisite", () => {
+  const body = job(read(root, ".github/workflows/checks.yml"), "frontend");
+  assert.match(body, /name: Frontend build and tests\n/);
+  assert.match(body, /needs: frontend-build\n    if: always\(\) && \(github\.event_name != 'pull_request' \|\| github\.event\.pull_request\.draft != true\)\n/);
+  assert.match(body, /    steps:\n      - name: [^\n]+\n        if: needs\.frontend-build\.result != 'success'\n        run: exit 1\n/);
+});
+
+test("the trusted Windows job verifies speech build inputs and test DLLs before use", () => {
+  const body = job(read(root, ".github/workflows/build.yml"), "windows");
+  const commands = [
+    "Test-Path -LiteralPath $env:CARGO_TARGET_DIR",
+    "node scripts/windows-bundle-resources.mjs --prepare $sdk",
+    '"SHERPA_ONNX_LIB_DIR=$lib" >> $env:GITHUB_ENV',
+    "cargo @app --no-run",
+    "node scripts/windows-bundle-resources.mjs --stage-tests $debug",
+    '$env:PATH = "$debug;$env:PATH"',
+    "cargo @app\n",
+    "$overlay = node scripts/windows-bundle-resources.mjs\n",
+  ];
+  let last = -1;
+  for (const command of commands) {
+    const position = body.indexOf(command);
+    assert.ok(position > last, `missing or out of order: ${command}`);
+    last = position;
+  }
+  for (const mode of ["--prepare \\$sdk", "--stage-tests \\$debug"]) {
+    assert.match(body, new RegExp(`${mode}\\n +if \\(\\$LASTEXITCODE -ne 0\\) \\{ throw `));
+  }
+});

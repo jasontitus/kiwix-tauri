@@ -40,18 +40,35 @@ The app reads archives with its Rust reader, so the Windows build needs no libzi
 Use an LF checkout. `.gitattributes` pins LF, but a working tree checked out before that file existed keeps its CRLF files until they are checked out again, and the byte-exact tests then fail. `git ls-files --eol` shows them as `i/lf w/crlf`; only `.bat` and `.cmd` files should appear that way.
 
 ```powershell
-npm ci
-npm run build
-node scripts/check-unsafe-census.mjs
-node --test scripts/test-*.mjs
-python -m unittest discover -s scripts -p 'test_*.py'
-cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --features custom-protocol --target x86_64-pc-windows-msvc -- -D warnings
-cargo test --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --target x86_64-pc-windows-msvc
-cargo test --locked --manifest-path kiwix-mcp/Cargo.toml --target x86_64-pc-windows-msvc
+$env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'src-tauri\target'
+$sdk = Join-Path $env:TEMP ('kiwix-speech-' + [guid]::NewGuid())
+$previousSpeechLib = $env:SHERPA_ONNX_LIB_DIR
+try {
+  $env:SHERPA_ONNX_LIB_DIR = node scripts/windows-bundle-resources.mjs --prepare $sdk
+  if ($LASTEXITCODE -ne 0) { throw 'Windows speech SDK verification failed' }
+  npm ci
+  npm run build
+  node scripts/check-unsafe-census.mjs
+  node --test scripts/test-*.mjs
+  python -m unittest discover -s scripts -p 'test_*.py'
+  cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets --features custom-protocol --target x86_64-pc-windows-msvc -- -D warnings
+  $app = @('test', '--locked', '--manifest-path', 'src-tauri/Cargo.toml', '--features', 'custom-protocol', '--target', 'x86_64-pc-windows-msvc')
+  cargo @app --no-run
+  if ($LASTEXITCODE -ne 0) { throw 'Application test build failed' }
+  $debug = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug'
+  node scripts/windows-bundle-resources.mjs --stage-tests $debug
+  if ($LASTEXITCODE -ne 0) { throw 'Windows test DLL verification failed' }
+  $env:PATH = "$debug;$env:PATH"
+  cargo @app
+  cargo test --locked --manifest-path kiwix-mcp/Cargo.toml --target x86_64-pc-windows-msvc
+} finally {
+  $env:SHERPA_ONNX_LIB_DIR = $previousSpeechLib
+  if (Test-Path -LiteralPath $sdk) { Remove-Item -LiteralPath $sdk -Recurse }
+}
 ```
 
 - Run these one at a time. The app embeds `dist/` at compile time, and `npm run build` or `tauri build` empties it while it rebuilds, so a concurrent `cargo` run fails in `rust_embed`.
-- The Rust test executables load the speech runtime DLLs from `src-tauri\target\x86_64-pc-windows-msvc\debug`; put that directory on `PATH`.
+- On the signing runner, start with a clean Cargo target. `--prepare` checks the entire Windows x64 speech archive (including import libraries) before extraction; `SHERPA_ONNX_LIB_DIR` prevents Cargo from fetching or using an unverified copy. After the build, `--stage-tests` checks the four DLLs in `debug` and places verified copies next to the executables in `debug\deps`, which Windows searches before `PATH`.
 - The Python tests cover host tools for macOS and Linux. The ones that need process groups, POSIX signals or no-follow opens are skipped on Windows.
 - `docs/windows-agent-tools/run-gate.ps1` runs all of the above and logs each step.
 
