@@ -256,6 +256,16 @@ final class PhoneWindowUI: XCTestCase {
         try one(app.buttons.matching(NSPredicate(format: "label == %@ OR identifier == %@", label, label)), label)
     }
 
+    private func workbenchLibraryButtons() -> XCUIElementQuery {
+        // The shell adds the formatted book count to this navigation button's AX label.
+        app.webViews.buttons.matching(NSPredicate(format: "label MATCHES %@",
+            #"Library(, [0-9]+(,[0-9]{3})*)?"#))
+    }
+
+    private func openWorkbenchLibrary() throws {
+        try one(workbenchLibraryButtons(), "Workbench Library", accepting: { $0.isHittable }).tap()
+    }
+
     private func animalResult(after field: XCUIElement) throws -> XCUIElement {
         let query = app.buttons.matching(NSPredicate(format:
             "label == %@ OR identifier == %@", "Animal", "Animal"))
@@ -335,7 +345,7 @@ final class PhoneWindowUI: XCTestCase {
     private func scrollIntoVisibleArea(_ element: XCUIElement, maxSwipes: Int = 12) throws -> XCUIElement {
         guard let app else { try reject("Application not initialized") }
         let window = app.windows.firstMatch.frame
-        let nav = app.buttons.matching(NSPredicate(format: "label == %@", "Library")).firstMatch
+        let nav = workbenchLibraryButtons().firstMatch
         let navAtBottom = nav.exists && finiteGeometry(nav) && nav.frame.minY > window.midY
         let bottom = navAtBottom ? nav.frame.minY : window.maxY - 20
         let visible = CGRect(x: window.minX, y: window.minY,
@@ -509,7 +519,7 @@ final class PhoneWindowUI: XCTestCase {
         let own = productRole == "ours"
         let folder = own ? "Kiwix" : "Kiwix Upstream"
         if own {
-            try tap(button("Library"))
+            try openWorkbenchLibrary()
             try one(app.webViews.buttons.matching(NSPredicate(format: "label == %@", "Library actions")),
                     "Library actions", accepting: { $0.isHittable }).tap()
             try one(app.webViews.buttons.matching(NSPredicate(format: "label == %@", "Import a managed copy")),
@@ -713,7 +723,7 @@ final class PhoneWindowUI: XCTestCase {
                 try tap(button("Add to library"))
             }
         }
-        try tap(button("Library"))
+        try openWorkbenchLibrary()
         try openOurWikiHome()
     }
 
@@ -918,21 +928,91 @@ final class PhoneWindowUI: XCTestCase {
         guard field.value as? String == "Animal" else { try reject("Actual Animal keyboard input did not match") }
     }
 
+    private func revealSearchControl(_ control: XCUIElement) throws -> XCUIElement {
+        // The search drawer is independently scrollable. Swipe within its
+        // visible column, above the keyboard, not on the underlying article.
+        for attempt in 0...4 {
+            _ = try budget()
+            guard finiteGeometry(control), control.isEnabled else { break }
+            let window = app.windows.firstMatch
+            var viewport = window.frame
+            if let keyboard = app.keyboards.allElementsBoundByAccessibilityElement.first(where: { finiteGeometry($0) && viewport.intersects($0.frame) }) {
+                viewport.size.height = min(viewport.height, max(0, keyboard.frame.minY - viewport.minY))
+            }
+            let frame = control.frame
+            let center = CGPoint(x: frame.midX, y: frame.midY)
+            if viewport.contains(center), control.isHittable {
+                return control
+            }
+            guard attempt < 4, viewport.height > 120, viewport.minX < center.x, center.x < viewport.maxX else { break }
+            let origin = window.coordinate(withNormalizedOffset: .zero)
+            let upper = origin.withOffset(CGVector(dx: center.x - viewport.minX, dy: viewport.height * 0.32))
+            let lower = origin.withOffset(CGVector(dx: center.x - viewport.minX, dy: viewport.height * 0.80))
+            if center.y < viewport.midY { upper.press(forDuration: 0.1, thenDragTo: lower) }
+            else { lower.press(forDuration: 0.1, thenDragTo: upper) }
+        }
+        try reject("Search control did not become hittable above the keyboard")
+    }
+
     private func searchAnimal(_ role: String) throws {
         let result: () throws -> XCUIElement
         let timingPrefix = productRole.map { "\($0)_" } ?? ""
         if role == "ours" {
             try searchBooksControl().tap()
+            // Both readers expose their selected scope in Search options. Never
+            // let a retained current-book/custom scope change the measured query.
+            let summaries = app.webViews.descendants(matching: .any).matching(NSPredicate(
+                // WebKit exposes both the disclosure and its plain "Search options"
+                // child as buttons. Only the disclosure carries the actual scope.
+                format: "(elementType == %d OR elementType == %d) AND label BEGINSWITH %@ AND (label CONTAINS %@ OR label MATCHES %@)",
+                XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.disclosureTriangle.rawValue,
+                "Search options", "All available books", #".*\b[0-9]+ selected books?\b.*"#))
+            let options = try one(summaries, "reader search settings")
+            if !options.label.contains("All available books") {
+                let all = app.webViews.buttons.matching(NSPredicate(format: "label == %@", "Search all books"))
+                let selected = app.webViews.descendants(matching: .any).matching(NSPredicate(
+                    format: "(elementType == %d OR elementType == %d) AND label MATCHES %@",
+                    XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.disclosureTriangle.rawValue,
+                    "[0-9]+ selected books?"))
+                if all.count == 1 {
+                    // Current-book scope has a direct toggle above Search options.
+                    try revealSearchControl(all.firstMatch).tap()
+                } else {
+                    if !selected.firstMatch.exists { try revealSearchControl(options).tap() }
+                    let selectedScope = try one(selected, "selected search books")
+                    let checkboxes = app.webViews.checkBoxes
+                    if !checkboxes.matching(NSPredicate(format: "label CONTAINS %@", "Wikipedia 100")).firstMatch.exists {
+                        try revealSearchControl(selectedScope).tap()
+                    }
+                    guard let pickerButton = all.allElementsBoundByAccessibilityElement.last(where: usable) else {
+                        try reject("Missing all-books action in expanded scope picker")
+                    }
+                    try revealSearchControl(pickerButton).tap()
+                    try revealSearchControl(options).tap()
+                }
+                _ = try one(summaries, "all-books search scope", accepting: { $0.label.contains("All available books") })
+            }
             let fields = app.webViews.descendants(matching: .textField).matching(NSPredicate(format:
                 "label == %@ OR placeholderValue == %@", "Search your offline library", "Search books"))
             let field = try one(fields, "offline article search field")
             _ = try budget()
             field.tap()
-            try typeAnimal(field)
-            result = { try self.workbenchAnimalResult() }
-            try timed("\(timingPrefix)search_tap_to_result_observation_seconds") {
-                try tap(button("Search"))
-                _ = try result()
+            switch environment["KIWIX_READER_SEARCH_GENERATION"] {
+            case "submit":
+                try typeAnimal(field)
+                result = { try self.workbenchAnimalResult() }
+                try timed("\(timingPrefix)search_tap_to_result_observation_seconds") {
+                    try tap(button("Search"))
+                    _ = try result()
+                }
+            case "live":
+                result = { try self.workbenchAnimalResult() }
+                try timed("\(timingPrefix)query_input_to_result_observation_seconds") {
+                    try typeAnimal(field)
+                    _ = try result()
+                }
+            default:
+                try reject("Unreviewed Workbench search behavior")
             }
         } else {
             try requireNativeReaderUncovered()
@@ -980,9 +1060,11 @@ final class PhoneWindowUI: XCTestCase {
                 }
             }
         }
+        let target = try result()
+        if role == "ours" { _ = try revealSearchControl(target) }
         try capture("animal-results")
         try timed("\(timingPrefix)result_tap_to_body_observation_seconds") {
-            try tap(try result())
+            try tap(target)
             let view = try visibleArchiveWebView(containing: "Animal")
             // Reading text is not tapping a control: repeated words and
             // non-hit-testable heading children are legitimate article content.
@@ -1037,9 +1119,7 @@ final class PhoneWindowUI: XCTestCase {
                 try saveOwnedArchiveCopy(filename, phase: "map-intake")
             }
         }
-        // Leave the resumed Animal article before querying the tab drawer.
-        // Its remote accessibility tree can still be unavailable after activation.
-        try tap(button("Library"))
+        try openWorkbenchLibrary()
         if environment["KIWIX_MAP_RENDEZVOUS"] == "1" {
             if try openPinnedHawaii() { return }
         } else {
@@ -1144,7 +1224,7 @@ final class PhoneWindowUI: XCTestCase {
         let springboard = XCUIApplication(bundleIdentifier: "com.apple.springboard")
         try dismissStaleJoinPrompts(springboard: springboard)
 
-        try tap(button("Library"))
+        try openWorkbenchLibrary()
         try capture("library")
         let details = app.buttons.matching(NSPredicate(format:
             "label BEGINSWITH %@", "Details and actions for"))
@@ -1221,7 +1301,7 @@ final class PhoneWindowUI: XCTestCase {
         }
         try capture("maps-catalog")
 
-        try tap(button("Library"))
+        try openWorkbenchLibrary()
         try scrollToButton("Open Hawaii").tap()
         let map = try archiveWebView()
         try readerNavigationControl().tap()
@@ -1255,7 +1335,7 @@ final class PhoneWindowUI: XCTestCase {
             guard app.wait(for: .runningForeground, timeout: min(30, try budget())) else {
                 try reject("Application did not become foreground")
             }
-            try tap(button("Library"))
+            try openWorkbenchLibrary()
             if environment["KIWIX_WIKI_TAB_TITLE"] == nil {
                 // Observation is an existence check: the fixture card can be
                 // below the fold, and scrolling is not part of this timing.
@@ -1282,7 +1362,7 @@ final class PhoneWindowUI: XCTestCase {
         // The WebView's accessibility frame can stay full-window even when the
         // toolbar is removed, so the observable is the shell navigation, which
         // becomes inert and leaves the accessibility tree while controls hide.
-        let library = app.buttons["Library"]
+        let library = workbenchLibraryButtons().firstMatch
         let shellBefore = library.exists
         panning.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.8))
             .press(forDuration: 0.05,
@@ -1319,7 +1399,7 @@ final class PhoneWindowUI: XCTestCase {
                 }
                 try saveOwnedArchiveCopy(filename, phase: "map-intake", timeout: 40)
             }
-            try tap(button("Library"))
+            try openWorkbenchLibrary()
             let opensMainPage: Bool
             if environment["KIWIX_MAP_RENDEZVOUS"] == "1" {
                 opensMainPage = try openPinnedHawaii()
@@ -1833,7 +1913,7 @@ final class PhoneWindowUI: XCTestCase {
             try selectRetainedTab($0, allowLibraryFallback: true)
         } ?? false
         if !retained {
-            try tap(button("Library"))
+            try openWorkbenchLibrary()
             try scrollToButton("Open \(title)").tap()
         }
         let article = try visibleArchiveWebView(containing: expectedText)

@@ -144,6 +144,10 @@ def validate_prepared(path, device, expected_sha256=None):
             raise ValueError(f"The {key} artifact is not ready.")
         if data.get("platform") != prepared["platform"]:
             raise ValueError(f"Prepared {key} artifact platform does not match the selected target.")
+        if key == "app" and prepared["platform"] == "simulator" and (
+                not re.fullmatch(r"[0-9a-f]{40}", str(prepared.get("source_commit", "")))
+                or data.get("source_commit") != prepared["source_commit"]):
+            raise ValueError("Simulator app does not match the frozen comparison revision")
     fixtures = () if prepared["mode"] == "launch" else ("map_source", "wiki_source") if prepared["mode"] == "comparison" else ("map_source",)
     for key in fixtures:
         fixture = prepared[key]
@@ -195,6 +199,8 @@ def cleanup_confirmed(result, prepared):
 
 def workload_arguments(prepared):
     arguments = ["--platform", prepared["platform"], "--mode", prepared["mode"], "--order", prepared["order"]]
+    if prepared["platform"] == "simulator":
+        arguments += ["--source-commit", prepared["source_commit"]]
     if prepared["mode"] != "launch":
         arguments += ["--map-source", prepared["map_source"]["path"]]
     if prepared["mode"] in ("acceptance", "comparison"):
@@ -394,9 +400,12 @@ def main_impl():
         for key, path in fixtures.items():
             if not path.is_file():
                 parser.error(f"{key} fixture is missing: {path}")
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "--verify", "--end-of-options", (args.revision or "HEAD") + "^{commit}"],
+            cwd=REPO, text=True).strip()
         print("Preparing current app off-phone. You can keep using the phone.", flush=True)
         app = run_json([sys.executable, str(SCRIPTS / "iphone-build.py"), "--platform", platform, "--build",
-                        "--repo", str(REPO), "--revision", args.revision or "HEAD",
+                        "--repo", str(REPO), "--revision", revision,
                         "--output", str(build_cache),
                         *target], 7200)
         products = {"app": app}
@@ -425,6 +434,8 @@ def main_impl():
         products["runner"] = runner
         prepared = {"schema": 3, "platform": platform, "device": device, "mode": workload, "order": order,
                     "tool_sha256": {str(p.relative_to(REPO)): sha256(p) for p in TOOL_FILES}}
+        if platform == "simulator":
+            prepared["source_commit"] = revision
         if workload == "comparison":
             prepared["comparison_scope"] = args.comparison_scope or "all"
         if workload == "nearby":

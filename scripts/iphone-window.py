@@ -42,6 +42,13 @@ MAP_SHA256 = "d2fe53fc134651433c2b174ff8a683aeacf9529eea45111d4e599b0b9f95b18d"
 PUBLIC_HAWAII = ("27a9d36f-d4b8-5f64-8261-e65ced7138cf", 148771331,
                  "b07b8943b8759add48d8364e8469a2ec9e66450e994921d0d818cfc3854daff3")
 UPSTREAM_COMMIT = "09a5ff1c9c3ffeda258ad593bbe16da612cfb149"
+READER_SEARCH_GENERATIONS = {
+    # SHA-256 entries from the frozen build's source_files (src/components/Reader.tsx).
+    "2cd8255a43aca3c4852960b6016a3b8562a7d321105d9b92e6514411cbe97da8": "submit",
+    "912643213e3678311fa2985d65aaa72b4cd074d22626b413538c22a3bcff76b5": "live",
+    "83f4e5386514702bf89e3083cab3c5602631d9db62b4196ecbeb81a971da3dfb": "live",
+    "04b05865045e866b3ad7c87f10ee04f3c81fc0ee7d0502460c7a54aa264bb2df": "live",
+}
 COMPARISON_PAGES = {
     "all": ("wiki-home", "animal-body", "map"),
     "wikipedia": ("wiki-home", "animal-body"),
@@ -298,11 +305,20 @@ def validate_runner(manifest, device, platform="device"):
         raise RuntimeError("Runner bundle identifier mismatch")
 
 
+def reader_search_generation(app):
+    reader = [sha for path, sha in app.get("source_files", []) if path == "src/components/Reader.tsx"]
+    if len(reader) != 1 or reader[0] not in READER_SEARCH_GENERATIONS:
+        raise RuntimeError("Unreviewed prepared Reader search behavior; qualify the source before opening a window")
+    return READER_SEARCH_GENERATIONS[reader[0]]
+
+
 def validate(args):
     app = json.loads(args.app_manifest.read_text())
     runner = json.loads(args.runner_manifest.read_text())
     if app.get("schema") != 1 or app.get("status") != "ready" or not app.get("source_commit"):
         raise RuntimeError("A ready exact-source application manifest is required")
+    if args.test_mode in ("comparison", "acceptance"):
+        app["reader_search_generation"] = reader_search_generation(app)
     if tree_hash(tree(app["app_path"])) != app["artifact_sha256"]:
         raise RuntimeError("Application bytes differ from exact reviewed build manifest")
     if app.get("platform") != args.platform:
@@ -375,8 +391,9 @@ def validate(args):
     if map_workload is not None and map_workload[3] != args.map_sha256:
         raise RuntimeError("Hawaii StreetZIM differs from the prepared reader workload")
     if args.platform == "simulator" and (
-            args.test_mode != "comparison" or app["source_commit"] != "c7b8cbc3f49fd5cf504813ad2a5d0dae706843be"):
-        raise RuntimeError("Simulator requires the pinned actual paired comparison build")
+            args.test_mode != "comparison" or not re.fullmatch(r"[0-9a-f]{40}", args.source_commit or "")
+            or app["source_commit"] != args.source_commit):
+        raise RuntimeError("Simulator requires the exact prepared source revision and paired comparison workload")
     baseline = None
     wiki_source = None
     if args.test_mode == "comparison":
@@ -2347,6 +2364,8 @@ def run_instrumented(args, authorized_start):
         nonce = uuid.uuid4().hex
         sharing_name = None
         requests = {}
+        if "reader_search_generation" in app:
+            variables["KIWIX_READER_SEARCH_GENERATION"] = app["reader_search_generation"]
         if map_rendezvous:
             variables.update(KIWIX_MAP_RENDEZVOUS="1", KIWIX_CHECKPOINT_NONCE=nonce)
         if hawaii_coexists:
@@ -2486,6 +2505,10 @@ def run_instrumented(args, authorized_start):
             "-parallel-testing-enabled", "NO", "-maximum-concurrent-test-device-destinations", "1",
             "-only-testing:KiwixPhoneWindowUI/PhoneWindowUI/" + test_name,
             "-resultBundlePath", str(output / "window.xcresult")]
+        if simulator:
+            # Keep the test's screenshots and AX attachments, not a multi-minute
+            # sysdiagnose that prevents the result bundle from being finalized.
+            argv += ["-collect-test-diagnostics", "never"]
         started = time.monotonic()
         test_budget = window.remaining() if baseline or sending else min(300, window.remaining())
         last_phase = started
@@ -2495,6 +2518,10 @@ def run_instrumented(args, authorized_start):
         ui_failure = None
         finalizing_until = None
         pending = ""
+        # A remote WebKit hierarchy alone took 16s to attach after failure.
+        # Preserve diagnostic evidence on the simulator without extending the
+        # physical owner window or admitting any further UI work.
+        failure_grace = 35 if simulator else 15
         with log.open("xb") as stream:
             if receiver_control:
                 # Even a partially successful launch may admit application work.
@@ -2526,7 +2553,7 @@ def run_instrumented(args, authorized_start):
                         if line.startswith("KIWIX_FAILURE ") and ui_failure is None:
                             ui_failure = line.split("KIWIX_FAILURE ", 1)[1]
                             status["error_stage"] = window.stage
-                            finalizing_until = time.monotonic() + min(15, window.remaining())
+                            finalizing_until = time.monotonic() + min(failure_grace, window.remaining())
                         if line.startswith("KIWIX_TIMING "):
                             label, raw = line.split("KIWIX_TIMING ", 1)[1].split()
                             status.setdefault("instrumented_observation_seconds", {})[label] = float(raw)
@@ -2541,7 +2568,7 @@ def run_instrumented(args, authorized_start):
                         if (" error:" in line or ("Test Case" in line and " failed " in line)) and ui_failure is None:
                             ui_failure = line.split(" : failed - ", 1)[-1].strip()
                             status["error_stage"] = window.stage
-                            finalizing_until = time.monotonic() + min(15, window.remaining())
+                            finalizing_until = time.monotonic() + min(failure_grace, window.remaining())
                         if (baseline or sending or map_rendezvous) and ui_failure is None and line.startswith(("KIWIX_REQUEST ", "KIWIX_CHECKPOINT ")):
                             kind = "request" if line.startswith("KIWIX_REQUEST ") else "checkpoint"
                             prefix = "KIWIX_REQUEST " if kind == "request" else "KIWIX_CHECKPOINT "
@@ -2616,7 +2643,7 @@ def run_instrumented(args, authorized_start):
                                             except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as capture_error:
                                                 status["failure_screenshot_error"] = str(capture_error)
                                         try:
-                                            finalizing_until = time.monotonic() + min(15, window.remaining())
+                                            finalizing_until = time.monotonic() + min(failure_grace, window.remaining())
                                         except TimeoutError:
                                             raise RuntimeError(ui_failure) from error
                                     last_phase = time.monotonic()
@@ -2776,7 +2803,7 @@ def run_instrumented(args, authorized_start):
                             status["phases"] = sorted(phases)
                             if phase.endswith("unexpected-state") and ui_failure is None:
                                 ui_failure = "Unexpected UI state captured; no further UI actions"
-                                finalizing_until = time.monotonic() + min(15, window.remaining())
+                                finalizing_until = time.monotonic() + min(failure_grace, window.remaining())
                             if not phase.endswith("unexpected-state"):
                                 window.completed_steps.append("ui-capture:" + phase)
                             if ui_failure is not None:
@@ -3042,6 +3069,7 @@ def main():
         child.add_argument("--device", required=True)
         child.add_argument("--platform", choices=["device", "simulator"], default="device")
         child.add_argument("--app-manifest", type=Path, required=True)
+        child.add_argument("--source-commit", help="Exact Workbench commit selected for simulator comparison")
         child.add_argument("--runner-manifest", type=Path, required=True)
         child.add_argument("--map-source", type=Path)
         child.add_argument("--map-sha256", help="Frozen Hawaii source SHA-256 from the prepared reader workload")

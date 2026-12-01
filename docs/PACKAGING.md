@@ -457,6 +457,11 @@ Owned staging sources, normally admitted fixtures and test-created reader
 tabs remain intact; no reset/deletion is performed.
 
 The paired scenario captures both Wikipedia home checkpoints before searching.
+Workbench search explicitly selects all available books and verifies that
+scope before entering the query. Its measurement starts at keyboard input for
+live search or the Search tap for submit-only readers, as determined by the
+prepared Reader source.
+Unrecognized source builds are rejected before a device window.
 It waits for the upstream native search field to become active. If its empty
 search screen offers **Animal** under **Recent Search**, it selects that entry
 and verifies the query and results; otherwise it types **Animal**.
@@ -556,12 +561,12 @@ python3 scripts/test_iphone_window_transport.py
 Run the real paired fixture workflow without contacting a phone:
 
 ```sh
-npm run iphone -- --platform simulator --mode comparison --revision c7b8cbc3f49fd5cf504813ad2a5d0dae706843be
+npm run iphone -- --platform simulator --mode comparison --revision "$(git rev-parse HEAD)"
 ```
 
-Simulator comparison accepts this exact committed reader revision. Use the
-same app revision for its physical comparison; validation of this build
-does not cover a different phone build.
+Preparation freezes the selected Workbench commit and checks it against the built app.
+Use the same commit for physical comparison; validation does not cover a different phone build.
+The upstream comparison app remains pinned independently.
 Configure an explicitly owned, already booted simulator as above; the tool
 never chooses, resets or erases another simulator. Preparation can be split
 with `--prepare-only`, followed by `--prepared` using the simulator receipt

@@ -24,6 +24,34 @@ SPEC.loader.exec_module(window_module)
 posix_host = unittest.skipUnless(os.name == "posix", "requires a POSIX host (process groups, POSIX paths)")
 
 
+class ReaderGenerationTests(unittest.TestCase):
+    def test_prepared_source_selects_the_timing_origin_not_commit_name(self):
+        path = "src/components/Reader.tsx"
+        for sha, mode in (
+            ("2cd8255a43aca3c4852960b6016a3b8562a7d321105d9b92e6514411cbe97da8", "submit"),
+            ("912643213e3678311fa2985d65aaa72b4cd074d22626b413538c22a3bcff76b5", "live"),
+            ("83f4e5386514702bf89e3083cab3c5602631d9db62b4196ecbeb81a971da3dfb", "live"),
+        ):
+            for commit in ("first", "other"):
+                with self.subTest(sha=sha, commit=commit):
+                    self.assertEqual(window_module.reader_search_generation(
+                        {"source_commit": commit, "source_files": [[path, sha]]}), mode)
+        for entries in ([], [[path, "a" * 64]], [[path, sha], [path, sha]]):
+            with self.assertRaisesRegex(RuntimeError, "Unreviewed prepared Reader"):
+                window_module.reader_search_generation({"source_files": entries})
+
+    def test_unreviewed_reader_fails_validate_only_before_artifact_or_device_access(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app, runner = root / "app.json", root / "runner.json"
+            runner.write_text("{}")
+            app.write_text(json.dumps({"schema": 1, "status": "ready", "source_commit": "release",
+                                       "source_files": [["src/components/Reader.tsx", "0" * 64]]}))
+            for mode in ("comparison", "acceptance"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(RuntimeError, "Unreviewed prepared Reader"):
+                    window_module.validate(argparse.Namespace(app_manifest=app, runner_manifest=runner, test_mode=mode))
+
+
 class TimeoutDiagnosticsTests(unittest.TestCase):
     @posix_host
     def test_timeout_retains_both_partial_streams_and_reaps_child(self):
@@ -192,6 +220,7 @@ class HawaiiFixtureTests(unittest.TestCase):
                 path = root / (name + ".json")
                 path.write_text(json.dumps({
                     "schema": 1, "status": "ready", "platform": "device", "source_commit": commit,
+                    "source_files": [["src/components/Reader.tsx", next(iter(window_module.READER_SEARCH_GENERATIONS))]],
                     "app_path": str(artifact), "artifact_sha256": window_module.tree_hash(window_module.tree(artifact)),
                     "bundle_id": bundle, "team": "test-team", "signer_sha1": "test-signer",
                 }))

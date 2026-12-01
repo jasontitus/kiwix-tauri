@@ -184,6 +184,21 @@ class PreparedAuthorizationTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "artifact platform"):
                 validate_prepared(path, "test-device", sha256(path))
 
+            # Even a ready simulator binary for the right platform is not
+            # admissible if it came from a different comparison commit.
+            artifact.write_text(json.dumps({"schema": 1, "status": "ready", "platform": "simulator",
+                                            "source_commit": "c" * 40}))
+            manifest["sha256"] = sha256(artifact)
+            for selected, accepted in (("c" * 40, True), ("b" * 40, False), ("HEAD", False)):
+                with self.subTest(simulator_revision=selected):
+                    receipt["source_commit"] = selected
+                    path.write_text(json.dumps(receipt))
+                    if accepted:
+                        validate_prepared(path, "test-device", sha256(path))
+                    else:
+                        with self.assertRaisesRegex(ValueError, "frozen comparison revision"):
+                            validate_prepared(path, "test-device", sha256(path))
+
     def test_pair_rejects_receiver_rebinding_and_changed_artifacts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
