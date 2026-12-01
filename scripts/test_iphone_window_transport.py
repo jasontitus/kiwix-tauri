@@ -166,6 +166,28 @@ class NativeSizeContractTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "Native fixture .* unavailable"):
                     window_module.admitted_native_fixtures(unavailable, map_id, map_size)
 
+    def test_native_switch_uses_pinned_resume_selection_before_leaving_reader(self):
+        wiki, hawaii = window_module.WIKI_ID, window_module.PUBLIC_HAWAII[0]
+        blank = {"bookId": None, "created": 63113904000, "lastOpened": 1}
+        animal = {"bookId": wiki, "lastOpened": 3}
+        map_tab = {"bookId": hawaii, "lastOpened": 2}
+        def guard(tabs, preferences=None):
+            window_module.require_native_resume_scope(
+                {"books": [{"id": wiki}, {"id": hawaii}], "tabs": tabs, "preferences": preferences or {}}, {wiki})
+        guard([])
+        guard([blank, map_tab, animal])
+        for unsafe in ([blank], [blank, map_tab], [blank, blank, animal],
+                       [blank, animal, dict(map_tab, lastOpened=3)],
+                       [dict(blank, created=0), animal], [dict(map_tab, lastOpened=None), animal],
+                       [dict(map_tab, bookId="missing"), animal]):
+            with self.subTest(unsafe=unsafe), self.assertRaises(RuntimeError):
+                guard(unsafe)
+        with self.assertRaisesRegex(RuntimeError, "Saved upstream navigation"):
+            guard([map_tab, animal], {"savedMenuNavigation": "x-coredata://some-store/Tab/p2"})
+        for tabs in ([blank, animal], [animal], []):
+            with self.subTest(tabs=tabs), self.assertRaisesRegex(RuntimeError, "non-reader destination"):
+                guard(tabs, {"savedMenuNavigation": "menu://opened"})
+
 
 class HawaiiFixtureTests(unittest.TestCase):
     def test_streetzim_camera_fragment_does_not_change_document_identity(self):

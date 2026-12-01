@@ -448,6 +448,13 @@ For an already imported Hawaii archive, the runner checks UUID and size,
 not the installed bytes. Ordinary UI/URL intake is used, not injected
 library records. A unique existing fixture tab can be reused through the
 normal tab UI; unrelated tabs, archives, bookmarks and settings are preserved.
+Before installing either app, a scoped comparison checks which reader tab
+upstream can resume. Leaving a tab can save its WebKit state: if the newest
+tab is outside the scope (including an empty tab), or saved menu navigation
+could override the last reader, the runner refuses to proceed. Leave a
+requested fixture active in the isolated upstream app, or use a dedicated
+empty profile when saved menu navigation is present; do not delete
+tabs or change a user's library.
 Fresh physical reader uploads use a private host snapshot verified against
 the prepared fixture's size and SHA-256 before staging.
 For a fresh Hawaii import into our app on a physical iPhone, the runner

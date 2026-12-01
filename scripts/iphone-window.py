@@ -684,6 +684,36 @@ def admitted_native_fixtures(books, map_id, map_size):
     return admitted
 
 
+def require_native_resume_scope(inventory, requested):
+    # The compact reader updates lastOpened on display and persists WebKit
+    # interactionState when leaving. A cold launch can restore a saved menu
+    # selection instead of the most recent tab. Never switch away from an
+    # unrelated reader just to reach Opened.
+    tabs = inventory["tabs"]
+    # A saved menu can supersede tab recency on cold launch. CompactView
+    # cannot render the iPad menu destinations, and a saved tab URI is not
+    # proof that it resolves in this copied persistent store.
+    if inventory.get("preferences", {}).get("savedMenuNavigation") is not None:
+        raise RuntimeError("Saved upstream navigation could restore an unrelated or non-reader destination; "
+                           "use a dedicated comparison profile")
+    # NavigationViewModel enforces exactly one Date.distantFuture empty tab.
+    empty = [tab for tab in tabs if tab["bookId"] is None]
+    if len(empty) > 1 or any(tab["created"] != 63113904000 for tab in empty):
+        raise RuntimeError("Upstream startup would normalize preexisting empty tabs; use a dedicated comparison profile")
+    if not tabs:
+        return
+    available = {book["id"] for book in inventory["books"]}
+    if any(tab["bookId"] is not None and tab["bookId"] not in available for tab in tabs):
+        raise RuntimeError("Upstream would revalidate an unrelated or missing reader tab; use a dedicated comparison profile")
+    if any(tab["bookId"] not in requested for tab in tabs):
+        if any(type(tab["lastOpened"]) not in (float, int) or not math.isfinite(tab["lastOpened"]) for tab in tabs):
+            raise RuntimeError("Cannot identify the most recent upstream reader tab; use a dedicated comparison profile")
+        latest = max(tab["lastOpened"] for tab in tabs)
+        if any(tab["lastOpened"] == latest and tab["bookId"] not in requested for tab in tabs):
+            raise RuntimeError("Upstream may resume an out-of-scope reader tab. Leave a requested fixture active in "
+                               "the isolated comparison app or use a dedicated empty profile; no tabs were changed.")
+
+
 def read_native_database(database, preferences):
     """Read only a private copied store; never open or modify a device database."""
     def blob_hash(value):
@@ -1686,7 +1716,7 @@ class SimulatorWindow(Window):
     def initialized_state(self, bundle):
         path = self.container_file(bundle, STATE.format(bundle=bundle))
         if not path.exists():
-            self.sim("initialize-current", ["launch", self.device, bundle], 10)
+            self.sim("initialize-current", ["launch", self.device, bundle], 45)
             deadline = time.monotonic() + min(15, self.remaining())
             while not path.exists():
                 self.remaining()
@@ -2160,6 +2190,26 @@ def run_instrumented(args, authorized_start):
             if lock.get("passcodeRequired") is not False or lock.get("unlockedSinceBoot") is not True:
                 raise RuntimeError("Device locked or lock state unknown; release immediately")
             status["sampler_readiness"] = window.sampler_readiness(pmd)
+        native_before = None
+        native_old_container = None
+        native_tabs = {}
+        native_fresh = {}
+        native_fixtures = [(WIKI_ID, WIKI_SIZE, "wiki")] if wiki_workload else []
+        if map_source:
+            native_fixtures.append((map_id, map_size, "map"))
+        if baseline:
+            native_apps = window.ctl("baseline-before-app", ["info", "apps", "--bundle-id",
+                baseline["bundle_id"], "--include-container-paths"], 10).get("apps")
+            if not isinstance(native_apps, list):
+                raise RuntimeError("Unexpected native app inventory")
+            if native_apps:
+                native_old_container = container_path(native_apps, baseline["bundle_id"])
+                native_before = window.native_state("baseline-before", baseline["bundle_id"])
+            inventory = native_before or {"books": [], "tabs": []}
+            # Upstream revalidates opened archives and restores its reader
+            # on launch. Refuse unsafe inputs before altering either app.
+            admitted = admitted_native_fixtures(inventory["books"], map_id, map_size)
+            require_native_resume_scope(inventory, {key for key, _, _ in native_fixtures})
         existing_apps = window.ctl("before-app", ["info", "apps", "--bundle-id", app["bundle_id"],
             "--include-container-paths"], 30).get("apps")
         if not isinstance(existing_apps, list):
@@ -2229,30 +2279,11 @@ def run_instrumented(args, authorized_start):
         status["map_admission_mode"] = "fresh" if map_fresh else "existing" if map_source else "not_requested"
         if map_source and not map_rendezvous:
             status["map_open_route"] = "library"
-        native_before = None
-        native_old_container = None
-        native_tabs = {}
-        native_fresh = {}
-        native_fixtures = [(WIKI_ID, WIKI_SIZE, "wiki")] if wiki_workload else []
-        if map_source:
-            native_fixtures.append((map_id, map_size, "map"))
         if baseline:
             status["baseline_manifest_sha256"] = digest(args.baseline_manifest)
             status["baseline_source_commit"] = baseline["source_commit"]
             status["baseline_label"] = ("Upstream 3.18.0 source build for simulator; not App Store binary"
                 if simulator else "Upstream 3.18.0 source build, developer signed; consented Apple Pay donation merchant omission; not App Store binary")
-            native_apps = window.ctl("baseline-before-app", ["info", "apps", "--bundle-id",
-                baseline["bundle_id"], "--include-container-paths"], 10).get("apps", [])
-            if native_apps:
-                native_old_container = container_path(native_apps, baseline["bundle_id"])
-                native_before = window.native_state("baseline-before", baseline["bundle_id"])
-            else:
-                if native_apps != []:
-                    raise RuntimeError("Unexpected native app inventory")
-            inventory = native_before or {"books": [], "tabs": []}
-            # Upstream revalidates all opened archives at launch and can
-            # remove missing tabs, even for a workload omitted by this scope.
-            admitted = admitted_native_fixtures(inventory["books"], map_id, map_size)
             for key, _, _ in native_fixtures:
                 native_fresh[key] = key not in admitted
                 native_tabs[key] = fixture_tab(inventory, key)
@@ -2915,7 +2946,6 @@ def run_instrumented(args, authorized_start):
         preservation(before, after, old_container, new_container, app["bundle_id"], mutable_tabs,
                      expected_sharing_name=sharing_name if sending else None, simulator_comparison=simulator,
                      allow_hawaii_title_hydration=hawaii_coexists or comparison_scope == "wikipedia")
-        status["preserved_before_books_settings_tabs"] = True
         if apple and not sending:
             publication = receiver_control.observation["publication"] if receiver_control else paired_peer.publication
             authority = dict(publication)
@@ -2940,6 +2970,7 @@ def run_instrumented(args, authorized_start):
             native_preservation(native_before, native_after, native_old_container, native_container, mutable_native)
             status["profile_counts"]["baseline"]["after"] = {"books": len(native_after["books"]), "tabs": len(native_after["tabs"])}
             status["profile_counts"]["ours"]["after"] = {"books": len(after["books"]), "tabs": len(after["tabs"])}
+        status["preserved_before_books_settings_tabs"] = True
         window.remaining()
         status["status"] = "passed"
     except BaseException as error:
