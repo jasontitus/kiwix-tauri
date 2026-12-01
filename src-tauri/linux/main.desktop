@@ -10,7 +10,7 @@ Name=Kiwix
 Terminal=false
 Type=Application
 {{#if mime_type}}
-MimeType={{mime_type}};x-scheme-handler/kiwix;
+MimeType={{mime_type}};application/x-openzim;x-scheme-handler/kiwix;
 {{else}}
 MimeType=x-scheme-handler/kiwix;
 {{/if}}
