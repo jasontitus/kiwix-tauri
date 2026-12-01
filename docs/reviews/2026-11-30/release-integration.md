@@ -24,7 +24,7 @@
 
 Two earlier Samsung runs stopped before file selection; both confirmed cleanup. A separate readiness check stopped before staging or installation because it could not confirm the Home launcher had focus. None of those attempts was counted as an import test.
 
-An unattended Android 16 emulator run used a separate instrumentation APK to send touch events inside the QA app. It verified the scrolled Animal article by its taxonomy, followed Eukaryota, found Bird by search and verified Bird again after an uninstrumented cold launch. A later revision with stricter safeguards recorded the empty-library step but did not confirm an Add files tap; it confirmed cleanup. The earlier pass does not qualify the revised runner for the Samsung. Neither instrumentation run used the handset.
+The unattended Android 16 runner subsequently passed twice on the same QA build: once without a runner-initiated scroll and once after scrolling the Animal heading offscreen. Both runs used the system picker, imported Wikipedia, verified the Animal and Eukaryote article bodies, found Bird in Wikipedia-scoped search, and verified Bird again after an uninstrumented cold launch. The scrolled run verified Animal by its taxonomy and restored the reader controls. Both confirmed cleanup. These independently reviewed emulator runs required no owner taps and do not qualify the Samsung or a later app build.
 
 The frontend suite passed 555 tests with two platform-specific skips. The full serial Rust run passed 1,533 with 25 ignored. The iPhone transport, deadline and memory host checks passed 86 tests.
 
