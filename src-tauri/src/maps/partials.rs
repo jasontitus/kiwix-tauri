@@ -471,6 +471,10 @@ pub(super) fn reclaim_owned_file(
     if FileIdentity::of(&staging.dir_metadata().map_err(|e| e.to_string())?) != saved.identity {
         return Ok(PartialRecovery::Refused("Map cleanup capability was replaced; nothing was removed".into()));
     }
+    #[cfg(unix)]
+    if !protected_map_directory(&staging)? {
+        return Ok(PartialRecovery::Refused("Map cleanup directory is not private; its entries were preserved".into()));
+    }
     // Both successful paths end by removing the (now empty) private capability;
     // that removal runs below, after this closure, so Windows can release it.
     let mut refused = false;
@@ -492,11 +496,8 @@ pub(super) fn reclaim_owned_file(
             directory.unchanged().map_err(|e| e.to_string())?;
             exclusive_move(&directory.directory, &staging)?;
         }
-        // On a filesystem without an exclusive rename the capture links the
-        // new name before it retires the old one (`publication.rs`,
-        // `exclusive_rename_fallback`). Interrupted in between, the captured
-        // entry is one of two names for the file. Retire the other one, or the
-        // unlink below would report the bytes reclaimed while they stay on disk.
+        // Older releases captured a file with hard links. A journaled capture
+        // can have two names, or three while migrating its historical flat name.
         let captured = staging.symlink_metadata(&record.name).map_err(|e| e.to_string())?;
         // Confirm the captured entry is the journaled inode before touching
         // any other name on its behalf: nothing is unlinked for an entry that
@@ -511,56 +512,76 @@ pub(super) fn reclaim_owned_file(
         let owned_link = |metadata: &cap_std::fs::Metadata| {
             metadata.is_file() && metadata.len() == saved.size && FileIdentity::of(metadata) == identity
         };
-        let private = crate::publication::rename_capture_directory(identity.device, identity.inode, record.name.as_bytes(), record.name.as_bytes());
-        if map_entry_exists(&staging, &private)? {
-            // A new fallback leaves its old name only inside this journaled
-            // cleanup capability. Never resolve a public path to unlink it.
-            let nested = staging.open_dir_nofollow(&private).map_err(|e| e.to_string())?;
+        let old = format!(".kiwix-renamed-{:x}-{:x}", identity.device, identity.inode);
+        let previous = "previous-link";
+        let matches = |dir: &Dir, name: &str, count: u64| match dir.symlink_metadata(name) {
+            Ok(meta) => Ok(owned_link(&meta) && meta.nlink() == count),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
+        // An interrupted migration may have finished taking the old public
+        // name into the nested capture without retiring either private link.
+        for (slot, count) in [(&old, 2), (&format!("{old}-1"), 3)] {
+            if !map_entry_exists(&staging, slot)? { continue; }
+            let nested = staging.open_dir_nofollow(slot).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            if !protected_map_directory(&nested)? {
+                refused = true;
+                return Err("Map rename capture is not private; its entries were preserved".into());
+            }
             let nested_id = FileIdentity::of(&nested.dir_metadata().map_err(|e| e.to_string())?);
             if map_entry_exists(&nested, "entry")? {
-                let metadata = nested.symlink_metadata("entry").map_err(|e| e.to_string())?;
-                if !owned_link(&metadata) || metadata.nlink() != 2 {
+                if !matches(&nested, "entry", count)? || !matches(&staging, &record.name, count)?
+                    || (count == 3 && !matches(&staging, previous, count)?) {
                     refused = true;
                     return Err("Rename capture holds an unconfirmed entry; it was preserved".into());
                 }
                 nested.remove_file("entry").map_err(|e| e.to_string())?;
                 sync_map_directory(&nested)?;
             }
-            remove_cleanup_capability(&staging, &private, &mut Some(nested), &nested_id)?;
+            remove_cleanup_capability(&staging, slot, &mut Some(nested), &nested_id)?;
             sync_map_directory(&staging)?;
         }
-        let twin = |name: &str| match directory.directory.symlink_metadata(name) {
-            Ok(metadata) => Ok(metadata.nlink() == 2 && owned_link(&metadata)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.to_string()),
-        };
-        if staging.symlink_metadata(&record.name).map_err(|e| e.to_string())?.nlink() == 2 {
-            if twin(&record.name)? {
-                // Still under its public name: asking for the same move again
-                // finishes it, because the destination already is this file.
-                directory.unchanged().map_err(|e| e.to_string())?;
-                exclusive_move(&directory.directory, &staging)?;
-            } else {
-                // Compatibility with the earlier flat fallback. Capture the
-                // old public name before inspecting it; it may have been reused
-                // between the first identity check and the move.
-                let old = format!(".kiwix-renamed-{:x}-{:x}", identity.device, identity.inode);
-                let slot = "previous-link";
-                if !map_entry_exists(&staging, slot)? && twin(&old)? {
+        if captured.nlink() == 3 && matches(&staging, &record.name, 3)? {
+            if !matches(&staging, previous, 3)? || !matches(&directory.directory, &old, 3)? {
+                refused = true;
+                return Err("Cannot confirm all three names of the interrupted map move; they were preserved".into());
+            }
+            // Only the private migration link is retired. After an interruption
+            // the remaining two names are exactly the earlier journal state.
+            staging.remove_file(previous).map_err(|e| e.to_string())?;
+            sync_map_directory(&staging)?;
+        }
+        if captured.nlink() >= 2 && matches(&staging, &record.name, 2)? {
+            if !map_entry_exists(&staging, previous)? {
+                for public in [record.name.as_str(), &old] {
+                    if !matches(&directory.directory, public, 2)? { continue; }
                     directory.unchanged().map_err(|e| e.to_string())?;
-                    let paths = [directory.path.join(&old), directory.path.join(&saved.name).join(slot)];
-                    let take = || capture_partial(&directory.directory, &old, &staging, slot);
+                    let paths = [directory.path.join(public), directory.path.join(&saved.name).join(previous)];
+                    let mut take = || {
+                        take_legacy_link(&directory.directory, public, &staging, previous)?;
+                        if !matches(&staging, previous, 2)? || !matches(&staging, &record.name, 2)? {
+                            refused = true;
+                            let restore = capture_partial(&staging, previous, &directory.directory, public);
+                            return Err(match restore {
+                                Ok(()) => "Map link changed during recovery; it was put back".into(),
+                                Err(err) => format!("Map link changed during recovery; it was preserved as {previous}: {err}"),
+                            });
+                        }
+                        Ok(())
+                    };
                     if let Some(store) = store { store.with_acquisition_destinations(&paths, take)?; } else { take()?; }
+                    break;
                 }
-                if map_entry_exists(&staging, slot)? {
-                    let meta = staging.symlink_metadata(slot).map_err(|e| e.to_string())?;
-                    if !owned_link(&meta) || meta.nlink() != 2 {
-                        refused = true;
-                        capture_partial(&staging, slot, &directory.directory, &old)?;
-                        return Err("Previous rename capture changed; it was preserved".into());
-                    }
-                    staging.remove_file(slot).map_err(|e| e.to_string())?;
+            }
+            if map_entry_exists(&staging, previous)? {
+                // Compare the entry actually captured, not the former public
+                // name. A raced substitute stays in the recorded capability.
+                if !matches(&staging, previous, 2)? || !matches(&staging, &record.name, 2)? {
+                    refused = true;
+                    return Err("Previous rename capture changed; it was preserved".into());
                 }
+                staging.remove_file(previous).map_err(|e| e.to_string())?;
             }
         }
         sync_map_directory(&staging)?;
@@ -797,12 +818,34 @@ pub(super) fn sync_map_directory(directory: &Dir) -> Result<(), String> {
     Ok(())
 }
 
-// Like library migration cleanup, capture and restoration use exclusive
-// renames between capabilities, never an ambient-path fallback. Where the
-// filesystem has no RENAME_NOREPLACE (NFS, FUSE) the shared primitive moves
-// the entry by an exclusive link and a captured unlink through the same two
-// capabilities; an interruption there can leave the file a second name
-// (`.kiwix-renamed-<device>-<inode>` in the source directory).
+#[cfg(unix)]
+fn protected_map_directory(dir: &Dir) -> Result<bool, String> {
+    let stat = rustix::fs::fstat(dir).map_err(|e| e.to_string())?;
+    Ok(stat.st_uid == rustix::process::geteuid().as_raw() && stat.st_mode & 0o022 == 0)
+}
+
+/// Historical link recovery only. The destination is an absent child of the
+/// retained journaled private staging directory, never a published pathname.
+/// No hard link is made. Even on a filesystem without NOREPLACE there is no
+/// interval with a third name to recover; both sides of the rename are known.
+fn take_legacy_link(source: &Dir, from: &str, staging: &Dir, slot: &str) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let from_c = std::ffi::CString::new(from).map_err(|e| e.to_string())?;
+        let slot_c = std::ffi::CString::new(slot).map_err(|e| e.to_string())?;
+        match crate::publication::rename_noreplace_at(source, &from_c, staging, &slot_c) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        if map_entry_exists(staging, slot)? { return Err("Map cleanup slot is occupied".into()); }
+        source.rename(from, staging, slot).map_err(|e| e.to_string())
+    }
+    #[cfg(windows)]
+    { capture_partial(source, from, staging, slot) }
+}
+
+// Normal capture and restoration require atomic no-replace renames between capabilities.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
 pub(super) fn capture_partial(source: &Dir, from: &str, destination: &Dir, to: &str) -> Result<(), String> {
     let from = std::ffi::CString::new(from).map_err(|e| e.to_string())?;

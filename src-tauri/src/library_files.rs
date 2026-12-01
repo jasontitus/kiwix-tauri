@@ -41,12 +41,14 @@ static EXPORT_SESSION_STARTED: LazyLock<SystemTime> = LazyLock::new(SystemTime::
 static DUPLICATE_INTAKE_HOOK: Mutex<Option<(std::thread::ThreadId, Box<dyn FnOnce() + Send>)>> =
     Mutex::new(None);
 #[cfg(test)]
+pub(crate) static EDITION_VERIFY_READ_FAILURES: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
+#[cfg(test)]
 thread_local! {
     /// Test-only: fail the Nth exclusive rename on this thread, so the
     /// staged-delete restore path can be exercised without a second volume.
     /// Per thread, so tests running in parallel cannot take each other's.
     static MOVE_FAILURE_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-    static BEFORE_DELETE_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_DELETE_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> = const { std::cell::RefCell::new(None) };
     /// Test-only: the free space this thread sees on every volume, so the
     /// space check can be exercised without filling a disk.
     static FREE_SPACE_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -81,8 +83,7 @@ const HARD_LINKED: &str = "Archive parts must be regular files without hard link
 impl FileStamp {
     fn of(metadata: &Metadata) -> Result<Self, String> {
         if !metadata.is_file() || metadata.nlink() != 1 {
-            // An exclusive move on a filesystem without RENAME_NOREPLACE that
-            // was interrupted leaves the file a second, hidden name.
+            // An interrupted move from an older release can leave a hidden second name.
             if cfg!(any(target_os = "linux", target_os = "android")) && metadata.is_file() {
                 return Err(format!("{HARD_LINKED}. If an earlier move was interrupted, also check its old and new folders, including entry inside a hidden .kiwix-renamed-… folder. Verify which name to keep before removing an extra link and trying again"));
             }
@@ -247,17 +248,21 @@ fn archive_basename(path: &Path) -> Result<String, String> {
         "This archive's file name {reason}. Kiwix can read it, but will not move, delete or share a file with such a name. Rename the file and use Locate to find it again; to remove it instead, remove the archive from the library and delete the file yourself"
     ))
 }
+fn create_private_directory(parent: &Directory, name: &str) -> std::io::Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut, reason = "the builder is only configured with a Unix mode"))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    parent.dir.create_dir_with(name, &builder)
+}
+
 fn private_child(parent: &Directory, name: &str, create: bool) -> Result<Directory, String> {
     filename(name)?;
     if create {
-        #[cfg_attr(not(unix), allow(unused_mut, reason = "the builder is only configured with a Unix mode"))]
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use cap_std::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        match parent.dir.create_dir_with(name, &builder) {
+        match create_private_directory(parent, name) {
             Ok(()) => parent.sync()?,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(err(e)),
@@ -823,6 +828,13 @@ fn deletion_staging_prefix(trash: bool) -> &'static str {
     if trash { "kiwix-deleted" } else { ".kiwix-delete" }
 }
 
+/// The persisted installation UUID identifies its possible capture on retry,
+/// without granting ownership of anything found at that name.
+pub(crate) fn edition_staging_name(installation_id: &str, trash: bool) -> Result<String, String> {
+    let id = Uuid::parse_str(installation_id).map_err(err)?;
+    Ok(format!("{}-{id}", deletion_staging_prefix(trash)))
+}
+
 /// Stage only the verified exact set in a private sibling directory. A failure
 /// before irreversible deletion restores files with exclusive renames; failures
 /// after staging report the recovery directory, never erase unknown files.
@@ -861,22 +873,58 @@ fn check_edition_parts(directory: &Directory, parts: &[(String, FileStamp)], exp
     directory.unchanged()
 }
 
-/// Advance the edition's change clock only across this particular rename.
-/// Pin the pre-rename object until its new name and its handle are both checked.
-fn move_delete_part(
-    from: &Directory, name: &str, to: &Directory, proof: Option<&mut FileIdentity>,
-) -> Result<(), String> {
-    let Some(proof) = proof else { return move_exclusive(from, name, to, name); };
-    let file = from.open_file(name)?;
-    if FileIdentity::from_handle(&file)? != *proof { return Err(ORIGINAL_CHANGED.into()); }
+/// Hash only the expected byte range, through one newly opened handle. Full
+/// identity on both sides binds the digest to a particular content clock.
+fn edition_digest(file: &File, size: u64, identity: &FileIdentity) -> Result<[u8; 32], String> {
+    if FileIdentity::from_handle(file)? != *identity { return Err(ORIGINAL_CHANGED.into()); }
+    let mut hash = Sha256::new();
+    let count = std::io::copy(&mut file.take(size), &mut crate::integrity::Sha256Writer(&mut hash)).map_err(err)?;
+    if count != size || FileIdentity::from_handle(file)? != *identity { return Err(ORIGINAL_CHANGED.into()); }
+    Ok(hash.finalize().into())
+}
+
+/// Only the pinned pre-move object can advance the clock. Read from offset
+/// zero even on recovery after a partially completed digest read.
+fn verify_moved_part(file: &File, to: &Directory, name: &str, proof: &mut FileIdentity,
+    size: u64, digest: &[u8; 32]) -> Result<(), String> {
+    use std::io::Seek;
+    let after = FileIdentity::from_handle(file)?;
+    if !after.same_after_rename(proof) { return Err(ORIGINAL_CHANGED.into()); }
+    let mut reader = file;
+    reader.rewind().map_err(err)?;
     #[cfg(test)]
-    if let Some(hook) = BEFORE_DELETE_CAPTURE.take() { hook(); }
-    move_exclusive(from, name, to, name)?;
-    let after = FileIdentity::from_handle(&file)?;
-    if !after.same_after_rename(proof) || FileIdentity::from_handle(&to.open_file(name)?)? != after {
+    {
+        let mut failure = EDITION_VERIFY_READ_FAILURES.lock().unwrap();
+        if let Some((_, count)) = failure.as_mut().filter(|(path, _)| path == &to.path.join(name)) {
+            *count -= 1;
+            if *count == 0 { *failure = None; }
+            return Err("Reading moved archive: simulated I/O error".into());
+        }
+    }
+    if edition_digest(file, size, &after)? != *digest
+        || FileIdentity::from_handle(&to.open_file(name)?)? != after {
         return Err(ORIGINAL_CHANGED.into());
     }
     *proof = after;
+    Ok(())
+}
+
+/// Advance the edition's change clock only across this particular rename.
+/// Pin the pre-rename object until its new name and its handle are both checked.
+fn move_delete_part(
+    from: &Directory, name: &str, to: &Directory, proof: Option<(&mut FileIdentity, u64, &[u8; 32])>,
+    pending: &mut Option<(String, File)>,
+) -> Result<(), String> {
+    let Some((proof, size, digest)) = proof else { return move_exclusive(from, name, to, name); };
+    let file = from.open_file(name)?;
+    if FileIdentity::from_handle(&file)? != *proof { return Err(ORIGINAL_CHANGED.into()); }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_DELETE_CAPTURE.take() { hook(&from.path.join(name)); }
+    move_exclusive(from, name, to, name)?;
+    if let Err(error) = verify_moved_part(&file, to, name, proof, size, digest) {
+        *pending = Some((name.to_owned(), file));
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -898,9 +946,12 @@ fn delete_book_impl(
     let working_directory = source.path.to_str().ok_or("Archive directory must be valid Unicode")?;
     let primary = archive_basename(path)?;
     let parts = verified_parts(&source, &primary, &book.metadata.id)?;
-    if let Some((expected, _)) = &edition {
-        check_edition_parts(&source, &parts, expected)?;
-    }
+    let digests = if let Some((expected, _)) = &edition {
+        if parts.len() != expected.0.len() { return Err(ORIGINAL_CHANGED.into()); }
+        parts.iter().zip(&expected.0).map(|((name, stamp), identity)| {
+            edition_digest(&source.open_file(name)?, stamp.size, identity)
+        }).collect::<Result<Vec<_>, _>>()?
+    } else { Vec::new() };
     if let Some(ownership) = ownership {
         for (part, _) in &parts {
             let original = source.path.join(part);
@@ -912,11 +963,18 @@ fn delete_book_impl(
             }
         }
     }
-    let name = format!("{}-{}", deletion_staging_prefix(trash), Uuid::new_v4());
+    let name = if edition.is_some() { edition_staging_name(&book.installation_id, trash)? }
+        else { format!("{}-{}", deletion_staging_prefix(trash), Uuid::new_v4()) };
+    let mut pending_capture = None;
     // Windows directory capabilities never share delete, so the staging
     // capability is released (taken) just before its directory is trashed or
     // removed. Unix keeps it for the whole operation, exactly as before.
-    let staging = private_child(&source, &name, true)?;
+    // Never adopt a pre-existing directory, even if its name and permissions
+    // match. A previous capture or a colliding user entry is not a new stage.
+    create_private_directory(&source, &name).map_err(|err| format!(
+        "Could not create archive deletion staging at {}: {err}", crate::storage::display_path(&source.path.join(&name))))?;
+    source.sync()?;
+    let staging = private_child(&source, &name, false)?;
     let staging_identity = staging.identity.clone();
     #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows releases the staging capability early"))]
     let mut staging_slot = Some(staging);
@@ -927,7 +985,8 @@ fn delete_book_impl(
             if source.stamp(name)? != *stamp {
                 return Err("Archive part changed before deletion".into());
             }
-            move_delete_part(&source, name, staging, edition.as_mut().map(|(proof, _)| &mut proof.0[index]))?;
+            move_delete_part(&source, name, staging, edition.as_mut().map(|(proof, _)|
+                (&mut proof.0[index], stamp.size, &digests[index])), &mut pending_capture)?;
             if staging.stamp(name)? != *stamp {
                 return Err("Staged archive changed identity".into());
             }
@@ -1028,9 +1087,26 @@ fn delete_book_impl(
             Ok(staging) => {
                 for (index, (part, stamp)) in parts.iter().enumerate() {
                     if staging.stamp(part).as_ref() == Ok(stamp) {
+                        if let (Some((_, file)), Some((proof, _))) =
+                            (pending_capture.as_ref().filter(|(name, _)| name == part), edition.as_mut()) {
+                            if let Err(err) = verify_moved_part(file, staging, part, &mut proof.0[index],
+                                stamp.size, &digests[index]) {
+                                restoration.push(err);
+                                continue;
+                            }
+                        }
+                        let mut pending_restore = None;
                         if let Err(error) = move_delete_part(staging, part, &source,
-                            edition.as_mut().map(|(proof, _)| &mut proof.0[index])) {
-                            restoration.push(error);
+                            edition.as_mut().map(|(proof, _)| (&mut proof.0[index], stamp.size, &digests[index])),
+                            &mut pending_restore) {
+                            // If the restore rename committed, do not strand the
+                            // transaction on a transient error reading the returned file.
+                            if let Some(((_, file), (proof, _))) = pending_restore.zip(edition.as_mut()) {
+                                if let Err(err) = verify_moved_part(&file, &source, part, &mut proof.0[index], stamp.size, &digests[index]) {
+                                    restoration.push(format!("The restore rename returned the file to {}, but Kiwix could not verify it there: {err}",
+                                        crate::storage::display_path(&source.path.join(part))));
+                                }
+                            } else { restoration.push(error); }
                         }
                     }
                 }
@@ -1042,7 +1118,7 @@ fn delete_book_impl(
         // Windows cannot remove a directory while its capability is open.
         #[cfg(windows)]
         drop(staging);
-        let _ = source.dir.remove_dir(&name);
+        let stage_absent = source.dir.remove_dir(&name).is_ok() || source.absent(&name) == Ok(true);
         // Point at the staging folder only while it can still hold something.
         if restoration.is_empty() {
             let back = parts.iter().filter(|(part, stamp)| source.stamp(part).as_ref() == Ok(stamp)).count();
@@ -1058,9 +1134,12 @@ fn delete_book_impl(
                     }
                 }
             }
-            if back == parts.len() || source.absent(&name) == Ok(true) {
+            if back == parts.len() || stage_absent {
                 return Err(settled_delete_failure(&error, back, parts.len(), trash));
             }
+        }
+        if stage_absent {
+            return Err(format!("{error}. {}", restoration.join("; ")));
         }
         return Err(format!(
             "{error}. Any retained archive parts are recoverable at {}. {}",
@@ -2783,10 +2862,7 @@ fn simulated_move_failure() -> Result<(), String> {
 }
 
 /// *Exclusive* cross-directory rename, anchored to both open directory
-/// handles. It never overwrites and never copies. Where the filesystem cannot
-/// rename exclusively (NFS, FUSE without rename2) the shared primitive moves
-/// the entry by an equally exclusive link and a captured unlink through the
-/// same two handles.
+/// handles. It never overwrites or copies; unsupported storage is refused.
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
 fn move_exclusive(
     source: &Directory,

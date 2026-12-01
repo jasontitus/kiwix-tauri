@@ -603,9 +603,8 @@ fn check_interrupted_link(private_capture: bool) {
     let manager = fixture.manager();
     let destination = fixture.root.join("output");
     let (record, captured) = captured_partial(&fixture, &manager, &destination);
-    // Where a capture on a filesystem without an exclusive rename stops when
-    // it is interrupted after linking: the old name, renamed aside, still
-    // holds the same file.
+    // An earlier release interrupted after linking could leave the old name
+    // renamed aside but still pointing to the same file.
     let identity = record.identity.clone().unwrap();
     let name = format!(".kiwix-renamed-{:x}-{:x}", identity.device, identity.inode);
     let twin = if private_capture {
@@ -677,7 +676,7 @@ fn a_leftover_name_of_a_file_that_is_not_ours_is_never_removed() {
 }
 
 #[test]
-fn a_capture_interrupted_before_the_old_name_was_retired_is_finished_by_the_same_move() {
+fn a_capture_interrupted_before_the_old_name_was_retired_recovers_both_links() {
     let fixture = Fixture::new();
     let manager = fixture.manager();
     let destination = fixture.root.join("output");
@@ -685,24 +684,69 @@ fn a_capture_interrupted_before_the_old_name_was_retired_is_finished_by_the_same
     // Interrupted right after linking: the public name is still this file.
     let public = destination.join(&record.name);
     fs::hard_link(&captured, &public).unwrap();
-    let mut finished = 0;
-    let result = reclaim_partial_with_capture(
-        &mut record,
-        |record| manager.checkpoint_partial("offline-fixture", Some(record.clone())),
-        // What the link-then-unlink move does when its destination already is
-        // the source file: it retires the source name. (This filesystem has an
-        // exclusive rename, so the real fallback is not reachable here.)
-        |from, name, to, target| {
-            let same = FileIdentity::of(&from.symlink_metadata(name).unwrap())
-                == FileIdentity::of(&to.symlink_metadata(target).unwrap());
-            assert!(same, "only asked to finish a move of the same file");
-            finished += 1;
-            from.remove_file(name).map_err(|error| error.to_string())
-        },
-    );
+    let result = reclaim_partial(&mut record,
+        |record| manager.checkpoint_partial("offline-fixture", Some(record.clone())));
     assert!(matches!(result, Ok(PartialRecovery::Reclaimed)), "{result:?}");
-    assert_eq!(finished, 1);
     assert!(entries(&destination).is_empty(), "{:?}", entries(&destination));
+}
+
+#[test]
+fn interrupted_migration_of_three_links_retires_only_the_exact_journaled_names() {
+    for third in ["flat", "nested", "unknown"] {
+        let fixture = Fixture::new();
+        let manager = fixture.manager();
+        let destination = fixture.root.join("output");
+        let (mut record, captured) = captured_partial(&fixture, &manager, &destination);
+        let stage = captured.parent().unwrap();
+        let id = record.identity.as_ref().unwrap();
+        let legacy = format!(".kiwix-renamed-{:x}-{:x}", id.device, id.inode);
+        let previous = stage.join("previous-link");
+        fs::hard_link(&captured, &previous).unwrap();
+        let link = match third {
+            "flat" => destination.join(&legacy),
+            "nested" => {
+                let slot = stage.join(format!("{legacy}-1"));
+                fs::create_dir(&slot).unwrap();
+                slot.join("entry")
+            }
+            _ => destination.join("unrelated"),
+        };
+        fs::hard_link(&captured, &link).unwrap();
+        // Replay the pre-move flat state on the backend that originally
+        // produced it, without requiring a live FUSE/NFS mount in CI.
+        #[cfg(unix)]
+        if third == "flat" { crate::publication::RENAME_FAILURE.set(Some(libc::EOPNOTSUPP)); }
+        let result = reclaim_partial(&mut record, |_| Ok(())).unwrap();
+        if third == "unknown" {
+            assert!(matches!(result, PartialRecovery::Refused(_)), "{result:?}");
+            assert_eq!(fs::read(&previous).unwrap(), b"unverified interrupted output");
+            assert_eq!(fs::read(&link).unwrap(), b"unverified interrupted output");
+        } else {
+            assert!(matches!(result, PartialRecovery::Reclaimed), "{result:?}");
+            assert!(entries(&destination).is_empty(), "{:?}", entries(&destination));
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn map_link_recovery_never_retires_names_in_a_writable_capture() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    let (mut record, captured) = captured_partial(&fixture, &manager, &destination);
+    let stage = captured.parent().unwrap();
+    let id = record.identity.as_ref().unwrap();
+    let legacy = destination.join(format!(".kiwix-renamed-{:x}-{:x}", id.device, id.inode));
+    let previous = stage.join("previous-link");
+    fs::hard_link(&captured, &previous).unwrap();
+    fs::hard_link(&captured, &legacy).unwrap();
+    fs::set_permissions(stage, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(matches!(reclaim_partial(&mut record, |_| Ok(())).unwrap(), PartialRecovery::Refused(_)));
+    for entry in [&captured, &previous, &legacy] {
+        assert_eq!(fs::read(entry).unwrap(), b"unverified interrupted output");
+    }
 }
 
 #[test]

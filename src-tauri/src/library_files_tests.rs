@@ -1362,7 +1362,7 @@ fn edition_deletion_never_authorizes_a_same_uuid_replacement_during_capture() {
     let saved = root.0.join("retained.zim");
     let other = root.0.join("replacement.zim");
     std::fs::copy(&path, &other).unwrap(); // Same UUID, size and checksum, different object.
-    BEFORE_DELETE_CAPTURE.set(Some(Box::new(move || {
+    BEFORE_DELETE_CAPTURE.set(Some(Box::new(move |_| {
         std::fs::rename(&path, &saved).unwrap();
         std::fs::rename(&other, &path).unwrap();
     })));
@@ -1373,6 +1373,77 @@ fn edition_deletion_never_authorizes_a_same_uuid_replacement_during_capture() {
     let stage = directory_names(&root.0).into_iter().find(|n| n.starts_with(".kiwix-delete-")).unwrap();
     assert_eq!(std::fs::read(root.0.join(stage).join("original.zim")).unwrap(),
         std::fs::read(root.0.join("retained.zim")).unwrap());
+}
+
+#[cfg(all(unix, desktop))]
+#[test]
+fn edition_clock_refresh_rejects_a_same_inode_rewrite_during_capture_or_restoration() {
+    use std::io::{Seek, SeekFrom};
+    for restoring in [false, true] {
+        let root = Temp::new();
+        let book = single_fixture(&root, "original.zim");
+        let expected = archive_content_identity(&book).unwrap();
+        let bytes = std::fs::read(&book.path).unwrap();
+        let changed = bytes.last().unwrap() ^ 1;
+        let rewrite = move |path: &Path| {
+            let mut file = File::options().write(true).open(path).unwrap();
+            let mtime = file.metadata().unwrap().modified().unwrap();
+            file.seek(SeekFrom::End(-1)).unwrap();
+            file.write_all(&[changed]).unwrap();
+            file.set_modified(mtime).unwrap();
+        };
+        BEFORE_DELETE_CAPTURE.set(Some(Box::new(move |path| {
+            if restoring { BEFORE_DELETE_CAPTURE.set(Some(Box::new(rewrite))); } else { rewrite(path); }
+        })));
+        let mut proof = None;
+        let error = delete_edition_original(&book, restoring, &expected, &mut proof).unwrap_err();
+        assert!(error.contains("changed since this update"), "{error}");
+        assert!(proof.is_none(), "a verified rename cannot authorize new bytes");
+        let path = if restoring {
+            let original = PathBuf::from(&book.path);
+            assert!(error.contains(&crate::storage::display_path(&original)), "{error}");
+            assert!(!error.contains("recoverable at") && !error.contains("kiwix-deleted-"), "{error}");
+            assert_eq!(directory_names(&root.0), ["original.zim"]);
+            original
+        } else {
+            let staging = directory_names(&root.0).into_iter().find(|name| name.starts_with(".kiwix-delete-")).unwrap();
+            root.0.join(staging).join("original.zim")
+        };
+        assert_eq!(std::fs::read(path).unwrap().last(), Some(&changed));
+    }
+}
+
+#[cfg(all(unix, desktop))]
+#[test]
+fn mixed_edition_restoration_names_the_returned_file_and_the_remaining_stage() {
+    use std::io::{Seek, SeekFrom};
+    let root = Temp::new();
+    let book = split_fixture(&root);
+    let original = PathBuf::from(&book.path);
+    let expected = archive_content_identity(&book).unwrap();
+    let byte = std::fs::read(&original).unwrap().last().unwrap() ^ 1;
+    // Two successful captures. The first restore moves changed bytes back;
+    // the second restore fails before rename and leaves the part in staging.
+    BEFORE_DELETE_CAPTURE.set(Some(Box::new(move |_| {
+        BEFORE_DELETE_CAPTURE.set(Some(Box::new(move |_| {
+            BEFORE_DELETE_CAPTURE.set(Some(Box::new(move |path| {
+                let mut file = File::options().write(true).open(path).unwrap();
+                let mtime = file.metadata().unwrap().modified().unwrap();
+                file.seek(SeekFrom::End(-1)).unwrap();
+                file.write_all(&[byte]).unwrap();
+                file.set_modified(mtime).unwrap();
+            })));
+        })));
+    })));
+    MOVE_FAILURE_AT.set(Some(4));
+    let mut proof = None;
+    let error = delete_edition_original(&book, true, &expected, &mut proof).unwrap_err();
+    assert!(proof.is_none());
+    assert_eq!(std::fs::read(&original).unwrap().last(), Some(&byte));
+    assert!(error.contains(&crate::storage::display_path(&original)), "{error}");
+    let stage = root.0.join(edition_staging_name(&book.installation_id, true).unwrap());
+    assert_eq!(directory_names(&stage), ["download.zimab"]);
+    assert!(error.contains(&format!("recoverable at {}", crate::storage::display_path(&stage))), "{error}");
 }
 
 #[test]
@@ -1741,9 +1812,8 @@ fn a_foreign_file_at_an_unpublished_part_name_does_not_block_abandoning() {
     assert_eq!(directory_names(&source.0), ["download.zimaa", "download.zimab"]);
 }
 
-/// Review regression (FILES-R4). An interrupted exclusive move on a
-/// filesystem without RENAME_NOREPLACE leaves the archive a hidden second
-/// name; the refusal to act on a hard-linked file must point at it.
+/// Older releases could leave a hidden second link after a crash. Keep
+/// pointing at that name instead of deleting or adopting a hard-linked file.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_hard_linked_archive_refusal_points_at_a_leftover_hidden_name() {

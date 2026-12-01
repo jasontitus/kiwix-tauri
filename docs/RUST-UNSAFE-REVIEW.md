@@ -272,6 +272,9 @@ soundness proof; no Miri, sanitizer or fuzz run was added.
      call instead of a load-time link failure; every supported deployment target provides it.
    - Error text is unchanged: `Errno`'s `Display` delegates to `std::io::Error`, and the publication
      fallback still inspects `raw_os_error`.
+   - **0.1.2 correction:** the generic publication/move primitive no longer has a link-and-unlink fallback.
+     An unsupported atomic no-replace rename now fails before creating a second name. Map recovery can
+     still retire positively identified links left by earlier versions inside a journaled private capture.
 2. **Diagnostic CPU clocks (3 blocks).** `maps::Control::chunk_sha256` (Android debug evaluation) now
    reads `cpu_time::thread_cpu_time_micros` directly instead of a module-local helper, and the ignored
    `bench_loopback_throughput` harness calls `cpu_time::process_cpu_time_micros` instead of `getrusage`

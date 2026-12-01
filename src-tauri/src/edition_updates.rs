@@ -592,22 +592,31 @@ const ORIGINAL_DISCARDED: &str = "The original of this edition was deleted, so i
 /// Observe absence through the same no-follow directory whose volume is
 /// checked. A nonempty mount point or a different disk at the same drive
 /// letter is not evidence that the original is gone.
-fn missing_on_original_volume(path: &std::path::Path, recorded_device: Option<u64>) -> Result<bool, String> {
+fn missing_on_original_volume(path: &std::path::Path, recorded_device: Option<u64>, installation_id: &str) -> Result<bool, String> {
     use cap_fs_ext::MetadataExt;
     let parent = path.parent().ok_or(ORIGINAL_UNAVAILABLE)?;
     let name = path.file_name().ok_or(ORIGINAL_UNAVAILABLE)?;
     let directory = crate::storage::open_directory_nofollow(parent).map_err(|e| format!("{ORIGINAL_UNAVAILABLE}: {e}"))?;
-    match directory.symlink_metadata(name) {
-        Ok(_) => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if directory.dir_metadata().is_ok_and(|m| m.dev() != 0 && Some(m.dev()) == recorded_device) {
-                Ok(true)
-            } else {
-                Err(ORIGINAL_UNAVAILABLE.into())
-            }
-        }
-        Err(error) => Err(format!("The original archive could not be checked, so it was not deleted: {error}")),
+    let missing = match directory.symlink_metadata(name) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => return Err(format!("The original archive could not be checked, so it was not deleted: {error}")),
+    };
+    if missing && !directory.dir_metadata().is_ok_and(|m| m.dev() != 0 && Some(m.dev()) == recorded_device) {
+        return Err(ORIGINAL_UNAVAILABLE.into());
     }
+    // A split cohort can be only partly restored. Never release it while
+    // either possible staging entry remains, regardless of the Trash setting.
+    for trash in [false, true] {
+        let stage = crate::library_files::edition_staging_name(installation_id, trash)?;
+        match directory.symlink_metadata(&stage) {
+            Ok(_) => return Err(format!("The original archive's deletion is unresolved. Check the recovery folder at {} before trying again",
+                crate::storage::display_path(&parent.join(stage)))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("{ORIGINAL_UNAVAILABLE}: {err}")),
+        }
+    }
+    Ok(missing)
 }
 
 fn remove_original(
@@ -618,7 +627,7 @@ fn remove_original(
         return Ok(DiscardedFile::External);
     }
     let expected = &transaction.original_identity;
-    if missing_on_original_volume(std::path::Path::new(&original.path), expected.0.first().map(|part| part.device))? {
+    if missing_on_original_volume(std::path::Path::new(&original.path), expected.0.first().map(|part| part.device), &original.installation_id)? {
         return Ok(DiscardedFile::Missing);
     }
     crate::library_files::delete_edition_original(original, trash, expected, restored)?;
@@ -1579,6 +1588,43 @@ mod tests {
         assert!(replacement_path.is_file());
         assert!(!reserved(&original_path));
 
+        // Inject by exact staging path so the blocking command worker runs the
+        // real service, filesystem and Store transaction on both attempts.
+        for failures in [1, 2] {
+            let (path, _, tx) = commit(&format!("capture-read-{failures}"), &library);
+            let stage = library.join(crate::library_files::edition_staging_name(&tx.original.installation_id, false).unwrap());
+            *crate::library_files::EDITION_VERIFY_READ_FAILURES.lock().unwrap() =
+                Some((stage.join(path.file_name().unwrap()), failures));
+            let err = discard(&tx.id).await.unwrap_err();
+            assert!(err.contains("simulated I/O error"), "{err}");
+            assert!(reserved(&path));
+            let durable = service.store.read().unwrap().edition_transactions.into_iter().find(|t| t.id == tx.id).unwrap();
+            assert!(!durable.original_discarded);
+            if failures == 1 {
+                assert_eq!(fs::read(&path).unwrap(), fs::read(&fixture).unwrap());
+                assert_eq!(durable.original_identity, archive_source::retain(&durable.original).unwrap().identity().unwrap());
+                // The other possible staging name is just a collision, not
+                // Kiwix's property. Refuse before adopting or removing it.
+                let collision = library.join(crate::library_files::edition_staging_name(&tx.original.installation_id, true).unwrap());
+                fs::write(&collision, b"not a recovery directory").unwrap();
+                assert!(discard(&tx.id).await.unwrap_err().contains("deletion is unresolved"));
+                assert_eq!(fs::read(&collision).unwrap(), b"not a recovery directory");
+                fs::remove_file(collision).unwrap();
+                assert_eq!(discard(&tx.id).await.unwrap()["originalFile"], "deleted");
+            } else {
+                assert!(!path.exists());
+                assert_eq!(fs::read(stage.join(path.file_name().unwrap())).unwrap(), fs::read(&fixture).unwrap());
+                service.store.update(|s| { s.settings.trash_deleted_files = true; Ok(()) }).unwrap();
+                assert!(discard(&tx.id).await.unwrap_err().contains("deletion is unresolved"));
+                assert!(reserved(&path));
+                // Only after explicit resolution of the recovery folder may
+                // absence on this volume release the reservation.
+                fs::remove_dir_all(stage).unwrap();
+                assert_eq!(discard(&tx.id).await.unwrap()["originalFile"], "missing");
+            }
+            assert!(!reserved(&path));
+        }
+
         // The decision is durable.
         service.shutdown().await.unwrap();
         drop(service);
@@ -1596,14 +1642,15 @@ mod tests {
         let device = cap_std::fs::Dir::open_ambient_dir(&folder, cap_std::ambient_authority())
             .unwrap().dir_metadata().unwrap().dev();
         let path = folder.join("original.zim");
-        assert!(missing_on_original_volume(&path, Some(device)).unwrap());
-        assert!(missing_on_original_volume(&path, Some(device + 1)).is_err());
-        assert!(missing_on_original_volume(&path, None).is_err());
+        let installation = new_installation_id();
+        assert!(missing_on_original_volume(&path, Some(device), &installation).unwrap());
+        assert!(missing_on_original_volume(&path, Some(device + 1), &installation).is_err());
+        assert!(missing_on_original_volume(&path, None, &installation).is_err());
         std::fs::write(folder.join("other.zim"), b"neighbour").unwrap();
-        assert!(missing_on_original_volume(&path, Some(device + 1)).is_err());
-        assert!(missing_on_original_volume(&path, None).is_err());
+        assert!(missing_on_original_volume(&path, Some(device + 1), &installation).is_err());
+        assert!(missing_on_original_volume(&path, None, &installation).is_err());
         std::fs::remove_dir_all(&folder).unwrap();
-        assert!(missing_on_original_volume(&path, Some(device)).is_err());
+        assert!(missing_on_original_volume(&path, Some(device), &installation).is_err());
     }
 
     #[test]

@@ -973,8 +973,7 @@ fn check_published_part(parent: &cap_std::fs::Dir, part: &JournalPart) -> Result
 
 fn publish_exclusive(source: &cap_std::fs::Dir, destination: &cap_std::fs::Dir, name: &str) -> Result<(), String> {
     validate_part_name(name)?;
-    // One exclusive-rename implementation, including its fallback for
-    // filesystems without RENAME_NOREPLACE (NFS, FUSE).
+    // Refuse storage without an atomic no-replace rename before publishing anything.
     #[cfg(unix)]
     let result = std::ffi::CString::new(name)
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Invalid library filename"))
