@@ -2574,6 +2574,7 @@
     timer: 0,
     queue: [],
     index: 0,
+    orderDirty: false,
     queued: new WeakSet(),
     backdrop: new WeakMap(),
     batch: [],
@@ -2821,13 +2822,14 @@
     // enqueued by an earlier mutation callback while its ancestor arrives later;
     // chunk-local sorting would still classify the descendant against a stale
     // backdrop. Depth is strictly smaller for every proper ancestor.
-    if (themeState.index < themeState.queue.length) {
-      const pending = themeState.queue.slice(themeState.index);
+    if (themeState.orderDirty) {
+      const pending = themeState.index ? themeState.queue.slice(themeState.index) : themeState.queue;
       const depths = new Map();
       for (const element of pending) depths.set(element, themeDepth(element));
       pending.sort((left, right) => depths.get(left) - depths.get(right));
-      themeState.queue.length = themeState.index;
-      themeState.queue.push(...pending);
+      themeState.queue = pending;
+      themeState.index = 0;
+      themeState.orderDirty = false;
     }
     // The batch is element-count bound rather than time bound: each batch pays
     // a small, fixed number of style recalculations, and 256 elements keeps a
@@ -2839,14 +2841,6 @@
       const element = themeState.queue[themeState.index++];
       themeState.queued.delete(element);
       if (themeReadCandidate(element)) batch.push(element);
-    }
-    if (batch.length > 1) {
-      // Mutation records can enqueue a descendant before its ancestor. Sort the
-      // batch ancestor-first so a child never classifies against a stale
-      // ancestor backdrop left by an earlier pass.
-      const depths = new Map();
-      for (const element of batch) depths.set(element, themeDepth(element));
-      batch.sort((left, right) => depths.get(left) - depths.get(right));
     }
     if (batch.length) {
       // Write phase 1: drop the previous pass's marks before any style read, so
@@ -2885,7 +2879,7 @@
       themeState.index = 0;
     }
   }
-  function enqueueThemeSubtree(root) {
+  function enqueueThemeSubtree(root, moved = false) {
     if (!root || root.nodeType !== Node.ELEMENT_NODE) return;
     const stack = [root];
     while (stack.length) {
@@ -2893,10 +2887,16 @@
       if (
         !element ||
         element.nodeType !== Node.ELEMENT_NODE ||
-        themeState.queued.has(element) ||
         insideThemeOpaque(element)
       )
         continue;
+      if (themeState.queued.has(element)) {
+        // An ancestor just appended by this traversal may now follow the
+        // descendant already in the queue. A move can also invalidate the
+        // old order of a queued root. Unrelated subtrees stay in DFS order.
+        if (element !== root || moved) themeState.orderDirty = true;
+        continue;
+      }
       themeState.queued.add(element);
       themeState.queue.push(element);
       const children = element.children;
@@ -2910,6 +2910,7 @@
     themeState.timer = 0;
     themeState.queue.length = 0;
     themeState.index = 0;
+    themeState.orderDirty = false;
     themeState.batch.length = 0;
     themeState.queued = new WeakSet();
     themeState.backdrop = new WeakMap();
@@ -2918,37 +2919,18 @@
     ))
       clearThemeElementMarks(element);
   }
-  function enqueueThemeTargets(targets) {
-    if (!targets.length) return;
-    if (targets.length > 1) {
-      // A class/style mutation can be observed on a descendant before its
-      // ancestor. Enqueue ancestors first so their fresh backdrop is already
-      // available when the descendant is classified.
-      const depths = new Map();
-      for (const target of targets) depths.set(target, themeDepth(target));
-      targets.sort((left, right) => depths.get(left) - depths.get(right));
-    }
-    for (const target of targets) enqueueThemeSubtree(target);
-  }
   function observeTheme() {
     if (themeState.observer || typeof MutationObserver !== "function") return;
     themeState.observer = new MutationObserver((records) => {
       if (themeState.theme === "original") return;
-      const targets = [];
       for (const record of records) {
         if (insideThemeOpaque(record.target)) continue;
         if (record.type === "childList") {
-          for (const node of record.addedNodes)
-            if (
-              node.nodeType === Node.ELEMENT_NODE &&
-              !insideThemeOpaque(node)
-            )
-              targets.push(node);
-        } else if (record.target.nodeType === Node.ELEMENT_NODE) {
-          targets.push(record.target);
+          for (const node of record.addedNodes) enqueueThemeSubtree(node, true);
+        } else {
+          enqueueThemeSubtree(record.target);
         }
       }
-      enqueueThemeTargets(targets);
     });
     themeState.observer.observe(document.documentElement, {
       subtree: true,

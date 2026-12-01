@@ -1,6 +1,13 @@
 # Changelog
 
-This changelog records source changes, not release certification. Only unsigned Windows test prereleases have been published from this independent build (v0.0.7, and v0.0.8 with x64 and ARM64 installers); none is a certified release. See [feature coverage](docs/FEATURES.md), [issue dispositions](docs/ISSUES.md), and [packaging](docs/PACKAGING.md) for boundaries.
+This changelog records source changes, not release certification. [v0.1.0](https://github.com/jasontitus/kiwix-tauri/releases/tag/v0.1.0) was published as a prerelease. [v0.1.1](https://github.com/jasontitus/kiwix-tauri/releases/tag/v0.1.1) was published, but its application still reported 0.1.0. Those tags are not evidence of production signing or upgrade compatibility. See [feature coverage](docs/FEATURES.md), [issue dispositions](docs/ISSUES.md), and [packaging](docs/PACKAGING.md) for boundaries.
+
+## Unreleased — 0.1.2
+
+- **Library storage:** An unavailable volume no longer counts as proof that an edition's original was deleted. If Trash fails, rollback and retry remain available when the original parts were verified and restored. A move will not overwrite an occupied destination; interrupted hard-link moves can leave a second link for recovery.
+- **Imports and downloads:** Reopening an archive skips the full checksum only when the app retains verification evidence for that installation and file. Mobile intake preserves unrecognized files on failure. Unsupported torrent layouts are rejected before transfer, and verification responds to cancellation between reads.
+- **Reader:** Changing the other tab while a restriction is being saved no longer applies the change to the replacement document. Cancelling a search no longer starts it again. Local reader updates preserve the visible scroll position.
+- **Crash records:** Shared redaction fixtures now cover 253 cases across Rust, Swift and Kotlin, including additional credential formats.
 
 ## Unreleased — 0.1.0 implementation
 
@@ -9,8 +16,7 @@ This changelog records source changes, not release certification. Only unsigned 
 - Address the 2026-11-27 cross-platform maintainability, reliability and usability review: 113 findings from eleven area reviews. Most are fixed, some partly, and some kept as accepted residuals. Every lane was adversarially re-reviewed until its reviewer closed it; apple and build hygiene closed on a recorded condition. Notable changes:
   - **Library files:**
     - abandoning an unfinished move proves the original is intact before the verified copy is deleted;
-    - moves on NFS/FUSE, which lack an exclusive rename, use a hard-link fallback instead of failing (Android refuses with a clear message), and an interruption between its two steps can leave a hidden `.kiwix-renamed-…` file to delete by hand;
-    - an unplugged drive or an empty mount point no longer retires a monitored folder's archives or closes an edition's original.
+    - on storage without exclusive rename, moving a file uses a hard link and private staging if supported; moving folders is refused rather than risking an overwrite.
   - **Downloads:**
     - a truncated download is no longer published as complete (ZIM header length check);
     - web seeds repair pieces in place and abandon a mirror response that delivers less than 128 KiB in 60 s;

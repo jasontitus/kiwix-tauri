@@ -594,6 +594,11 @@ fn captured_partial(fixture: &Fixture, manager: &MapManager, destination: &Path)
 
 #[tokio::test]
 async fn an_interrupted_link_then_unlink_capture_never_leaks_the_partial_under_its_other_name() {
+    check_interrupted_link(true);
+    check_interrupted_link(false);
+}
+
+fn check_interrupted_link(private_capture: bool) {
     let fixture = Fixture::new();
     let manager = fixture.manager();
     let destination = fixture.root.join("output");
@@ -602,7 +607,12 @@ async fn an_interrupted_link_then_unlink_capture_never_leaks_the_partial_under_i
     // it is interrupted after linking: the old name, renamed aside, still
     // holds the same file.
     let identity = record.identity.clone().unwrap();
-    let twin = destination.join(format!(".kiwix-renamed-{:x}-{:x}", identity.device, identity.inode));
+    let name = format!(".kiwix-renamed-{:x}-{:x}", identity.device, identity.inode);
+    let twin = if private_capture {
+        let capture = captured.parent().unwrap().join(name);
+        fs::create_dir(&capture).unwrap();
+        capture.join("entry")
+    } else { destination.join(name) }; // Older flat capture.
     fs::hard_link(&captured, &twin).unwrap();
     let bystander = destination.join(".kiwix-renamed-0-0");
     fs::write(&bystander, b"another file's leftover").unwrap();
@@ -620,6 +630,22 @@ async fn an_interrupted_link_then_unlink_capture_never_leaks_the_partial_under_i
     assert_eq!(entries(&destination), vec![".kiwix-renamed-0-0".to_owned()]);
     assert_eq!(fs::read(&bystander).unwrap(), b"another file's leftover");
     assert!(manager.status().unwrap().is_none());
+}
+
+#[test]
+fn an_unconfirmed_entry_inside_a_map_rename_capture_is_preserved() {
+    let fixture = Fixture::new();
+    let manager = fixture.manager();
+    let destination = fixture.root.join("output");
+    let (mut record, captured) = captured_partial(&fixture, &manager, &destination);
+    let identity = record.identity.as_ref().unwrap();
+    let slot = captured.parent().unwrap().join(format!(".kiwix-renamed-{:x}-{:x}", identity.device, identity.inode));
+    fs::create_dir(&slot).unwrap();
+    fs::write(slot.join("entry"), b"not an owned link").unwrap();
+    let result = reclaim_partial(&mut record, |_| Ok(()));
+    assert!(matches!(result, Ok(PartialRecovery::Refused(_))), "{result:?}");
+    assert_eq!(fs::read(slot.join("entry")).unwrap(), b"not an owned link");
+    assert_eq!(fs::read(destination.join(&record.name)).unwrap(), b"unverified interrupted output");
 }
 
 #[test]

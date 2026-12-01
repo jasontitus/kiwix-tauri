@@ -303,6 +303,15 @@ private func sourceFD(_ url: URL) throws -> Int32 {
   return fd
 }
 
+struct StagedCopyReceipt: Encodable {
+  let path: String
+  let device: UInt64
+  let inode: UInt64
+  let size: Int64
+  let changedSec: Int
+  let changedNsec: Int
+}
+
 final class ArchiveStaging {
   let url: URL
   private let fd: Int32
@@ -312,8 +321,10 @@ final class ArchiveStaging {
   private var owned: [(components: [String], directory: Bool, device: dev_t, inode: ino_t)] = []
   private var names: [String: Set<String>] = [:]
   private(set) var paths: [String] = []
+  private(set) var copies: [StagedCopyReceipt]?
 
-  init(path: String) throws {
+  init(path: String, reportCopies: Bool = false) throws {
+    copies = reportCopies ? [] : nil
     let (parentFD, name) = try openOwnedParent(path, staging: true)
     guard UUID(uuidString: name) != nil else { close(parentFD); throw MobileFailure("staging_requires_uuid") }
     let made = mkdirat(parentFD, name, S_IRWXU) == 0
@@ -375,7 +386,14 @@ final class ArchiveStaging {
     try applyOwnedBackupPolicy(file: output, path: destination.path, include: false)
     try stream(input, to: output, cancellation: cancellation) { progress(components.joined(separator: "/"), $0) }
     guard fsync(parentFD) == 0 else { throw posixFailure("sync_failed") }
-    paths.append(destination.path)
+    if copies != nil {
+      guard fstat(output, &info) == 0 else { throw posixFailure("inspect_owned_file") }
+      copies?.append(StagedCopyReceipt(path: destination.path, device: UInt64(bitPattern: Int64(info.st_dev)),
+        inode: info.st_ino, size: info.st_size, changedSec: info.st_ctimespec.tv_sec,
+        changedNsec: info.st_ctimespec.tv_nsec))
+    } else {
+      paths.append(destination.path)
+    }
   }
 
   func copyTree(_ source: URL, relative: [String] = [], cancellation: WorkCancellation, progress: (String, Int64) -> Void) throws {

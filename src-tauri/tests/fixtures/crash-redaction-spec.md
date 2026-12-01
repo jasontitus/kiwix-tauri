@@ -30,7 +30,7 @@ Nothing else is whitespace. `U+001C`–`U+001F` and `U+200B` are not. Do not use
 
 **Placeholders.** `[redacted]`, `[url]`, `[reader-url]`, `[email]`, `[path]`.
 
-**Linear time.** Each step must take time proportional to the length of its input, whatever the input. In particular, never rescan to the end of the line or of the text once per candidate: compute line ends (and, for the camelCase suffix of step 2, the end of each run of ASCII letters, digits and `_`) once, and make every other forward scan cover only text that the match then consumes.
+**Linear time.** Each step must take time proportional to its input. Compute line ends and camelCase word ends once. When two occurrences of the same keyword have a camelCase suffix ending at the same position, try that tail only once: the separator, whitespace, wrappers and value are identical.
 
 ### 1.1 `path_end(start)`
 
@@ -52,7 +52,7 @@ Each step takes the text produced by the step before it. Placeholders written by
 
 ### Step 1: bound the input
 
-Keep the first 32,768 scalars. If the text was longer and the first dropped scalar is not whitespace, the cut fell inside a run of non-whitespace: also remove every trailing non-whitespace scalar of what was kept. (Half a host name or half a path must not be judged as if it were whole.)
+Decode at most the first 32,768 scalars and one lookahead scalar; neither the work nor temporary storage may depend on the rest of the input. Keep that prefix. If the lookahead exists and is not whitespace, also remove every trailing non-whitespace scalar of what was kept. (Half a host name or half a path must not be judged as if it were whole.)
 
 ### Step 2: secrets
 
@@ -76,7 +76,7 @@ A keyword matches at `p` when all of these hold:
    4. any number of whitespace scalars.
 
    Without a separator there is still a match if the keyword is `authorization` or `bearer`, it has no camelCase suffix, the key was not quoted, and at least one whitespace scalar was skipped in 4.2.
-5. The **value**, which begins at the position `v` reached in 4, is not empty.
+5. The **value**, which begins at the position `v` reached in 4, is not empty. If `v` is on a later line than the end of 4.1 and begins a sensitive header, this key has no value: leave the next header for the scanner. A sensitive header here is a keyword followed by optional whitespace and `:` (but not `::`); a prefix of hyphen-separated ASCII words starting with a letter, such as `Set-` or `X-`, is allowed.
 
 The first keyword in the list that matches wins. If none does, copy the scalar at `p` and go on at `p + 1`.
 
@@ -85,11 +85,11 @@ The first keyword in the list that matches wins. If none does, copy the scalar a
 1. **Quoted.** First skip any number of wrappers at `v`. A wrapper is an ASCII letter, then any ASCII letters, digits or `_`, then `(`, then any number of whitespace scalars, line breaks included (for example `Some(`, `Optional(`, and the pretty-printed `Some(` followed by a new line and indentation). Call the position after them `q`; without a wrapper `q` is `v`. If one of the following is at `q`, it is the value; otherwise go to form 2.
    - `"` at `q`: the value starts after it and ends before the first `"` on the same line for which the number of `\` directly before it (counted back no further than the value's start) is even; or at the line end if there is none.
    - `\` then `"` at `q`: the value starts after the `"` and ends before the `\` of the first `\"` on the same line whose `"` has exactly one `\` directly before it (counted back no further than the value's start); or at the line end if there is none.
-   - `'` at `q`: the value starts after it and ends before the last `'` on the same line, or at the line end if there is none after `q`. If the value contains `/` or `\`, its end is the later of that and `path_end(value start)`.
+   - `'` at `q`: ignore apostrophes between two ASCII letters or digits inside the value (`O'Brien`). The first other apostrophe on this line closes the value **only** if it is the last apostrophe on this line, its next scalar is whitespace, `, ; & ) ] }` or the end, and the value contains neither `/` nor `\`. Otherwise redact the remaining input: a later apostrophe may belong to the next key, whose credential can start on a subsequent line. For example, `{'token': 'value', 'pin': 1234}` loses the remainder of this text field, not just the next key's label.
 2. **`cookie`.** For the keyword `cookie`: from `v` to the line end.
 3. **Token.** The value starts at `v`. It ends at the first whitespace scalar or one of `,` `;` `&` `)` `]` `}` at or after `q`, or at the end of the text. So wrappers and the unquoted value inside them go together (`Some(1234)`, and the pretty-printed form with the value on the next line). The token is the part from `q`.
-   - For the keyword `authorization`, if the token is not empty: skip whitespace after it, and if a non-empty token (same definition) follows, the value ends at the end of that second token.
-   - If the token (with a second one, if any) contains `/` or `\`, the value's end is the later of that and `path_end(q)`.
+   - For `authorization` with a non-empty token, skip whitespace after it. If a sensitive header follows, stop before the whitespace and let the scanner redact that header independently. Otherwise include a non-empty second token separated by whitespace (including folded credentials). If it contains `"`, `'`, `:` or `=`, or the next non-whitespace scalar after it is `:` or `=`, include the remainder of the input rather than stopping inside a field or credential.
+   - If the token (with a second one, if any) contains `/` or `\`, extend it to `path_end(q)` if that is later. For `authorization`, when this extension is needed, take the remaining input instead: stopping at a `: ` or quote could swallow the next key and reveal its value.
 
 Replace the value, and only the value, with `[redacted]`. Quotes, wrappers, the keyword and the separator stay. Go on at the end of the value.
 

@@ -35,7 +35,7 @@ internal object CrashRedaction {
 
     /** Steps 1 to 8: a message, a thread name, a location. */
     fun redact(value: String): String {
-        var text = bounded(codePoints(value))
+        var text = bounded(value)
         text = redactSecrets(text)
         text = replaceUrls(text)
         text = redactEmails(text)
@@ -46,7 +46,7 @@ internal object CrashRedaction {
 
     /** Steps 1 to 5, for the text of a stack frame: its spacing is kept. */
     fun redactLine(value: String): String {
-        var text = bounded(codePoints(value))
+        var text = bounded(value)
         text = redactSecrets(text)
         text = replaceUrls(text)
         text = redactEmails(text)
@@ -169,13 +169,19 @@ internal object CrashRedaction {
      * non-whitespace, that partial run is dropped as well: half a host name or
      * half a path must not be judged as if it were whole.
      */
-    private fun bounded(points: IntArray): IntArray {
-        if (points.size <= MAX_INPUT) return points
-        var end = MAX_INPUT
-        if (!isWhiteSpace(points[MAX_INPUT])) {
-            while (end > 0 && !isWhiteSpace(points[end - 1])) end--
+    internal fun bounded(value: CharSequence): IntArray {
+        val points = IntArray(minOf(value.length, MAX_INPUT))
+        var offset = 0
+        var count = 0
+        while (count < points.size && offset < value.length) {
+            val point = Character.codePointAt(value, offset)
+            points[count++] = point
+            offset += Character.charCount(point)
         }
-        return points.copyOf(end)
+        if (offset < value.length && !isWhiteSpace(Character.codePointAt(value, offset))) {
+            while (count > 0 && !isWhiteSpace(points[count - 1])) count--
+        }
+        return if (count == points.size) points else points.copyOf(count)
     }
 
     // ---- Step 2: secrets -------------------------------------------------
@@ -233,8 +239,10 @@ internal object CrashRedaction {
         val lines = Lines(points)
         val output = Output(points.size)
         var cursor = 0
+        // Equal camelCase word ends for the same keyword have identical tails.
+        val triedSuffix = IntArray(secretKeys.size) { -1 }
         while (cursor < points.size) {
-            val value = secretAt(points, lines, cursor)
+            val value = secretAt(points, lines, cursor, triedSuffix)
             if (value != null) {
                 // Quotes, wrappers, the keyword and the separator stay.
                 output.range(points, cursor, value.start)
@@ -249,7 +257,7 @@ internal object CrashRedaction {
     }
 
     /** The value of the secret whose keyword starts at [at], if a keyword matches there. */
-    private fun secretAt(points: IntArray, lines: Lines, at: Int): Span? {
+    private fun secretAt(points: IntArray, lines: Lines, at: Int, triedSuffix: IntArray): Span? {
         val first = points[at]
         if (!isAsciiLetter(first)) return null
         // Left side: not inside a longer word, except at a camelCase hump
@@ -258,7 +266,7 @@ internal object CrashRedaction {
         val apart = previous == -1 || !isAsciiAlphanumeric(previous)
         val hump = isAsciiUpper(first) && (isAsciiLower(previous) || isAsciiDigit(previous))
         if (!apart && !hump) return null
-        for (key in secretKeys) {
+        for ((keyIndex, key) in secretKeys.withIndex()) {
             val keyEnd = at + key.length
             if (!asciiEquals(points, at, keyEnd, key)) continue
             // Right side: the keyword ends the word, or a camelCase suffix
@@ -266,6 +274,10 @@ internal object CrashRedaction {
             val suffix = isAsciiUpper(points.at(keyEnd)) && isAsciiLower(points[keyEnd - 1])
             if (!suffix && (isAsciiAlphanumeric(points.at(keyEnd)) || points.at(keyEnd) == '_'.code)) continue
             val afterKey = if (suffix) lines.wordEnd[keyEnd] else keyEnd
+            if (suffix) {
+                if (triedSuffix[keyIndex] == afterKey) continue
+                triedSuffix[keyIndex] = afterKey
+            }
             val following = points.at(afterKey)
             // 4.1 The closing quote of a quoted key, which an outer string may
             // have escaped: `"password":`, `\"password\":`.
@@ -295,10 +307,29 @@ internal object CrashRedaction {
             } else if (suffix || quotedKey || next == gap || (key != "authorization" && key != "bearer")) {
                 continue
             }
+            if (next > lines.end[gap] && secretHeaderAt(points, next)) continue
             val value = secretValue(points, lines, next, key)
             if (value.end > value.start) return value
         }
         return null
+    }
+
+    /** A following header must match independently, including Set-Cookie and X-API-Key. */
+    private fun secretHeaderAt(points: IntArray, start: Int): Boolean {
+        var at = start
+        while (isAsciiLetter(points.at(at))) {
+            for (key in secretKeys) {
+                val end = at + key.length
+                if (asciiEquals(points, at, end, key)) {
+                    val colon = skipWhitespace(points, end)
+                    if (points.at(colon) == ':'.code && points.at(colon + 1) != ':'.code) return true
+                }
+            }
+            while (isAsciiAlphanumeric(points.at(at)) || points.at(at) == '_'.code) at++
+            if (points.at(at) != '-'.code) break
+            at++
+        }
+        return false
     }
 
     private fun secretTokenEnd(points: IntArray, from: Int): Int {
@@ -321,12 +352,21 @@ internal object CrashRedaction {
         if (key == "authorization" && end > inner) {
             val second = skipWhitespace(points, end)
             if (second > end) {
+                if (secretHeaderAt(points, second)) return Span(start, end)
                 val secondEnd = secretTokenEnd(points, second)
-                if (secondEnd > second) end = secondEnd
+                if (secondEnd > second) {
+                    val ambiguous = (second until secondEnd).any { isOneOf(points[it], "\"':=") } ||
+                        isOneOf(points.at(skipWhitespace(points, secondEnd)), ":=")
+                    if (ambiguous) return Span(start, points.size)
+                    end = secondEnd
+                }
             }
         }
         // A value with `/` or `\` is a path or a URL and may contain spaces.
-        if (hasPathSeparator(points, inner, end)) end = maxOf(end, pathEnd(points, inner))
+        if (hasPathSeparator(points, inner, end)) {
+            val path = pathEnd(points, inner)
+            if (path > end) end = if (key == "authorization") points.size else path
+        }
         return Span(start, end)
     }
 
@@ -368,12 +408,17 @@ internal object CrashRedaction {
             '\''.code -> {
                 if (escaped) return null
                 val start = quote + 1
-                val last = lines.lastApostrophe[start]
-                var end = if (last >= start) last else lines.end[start]
-                // The closing quote may be missing, and then the last `'` is an
-                // apostrophe inside a path.
-                if (hasPathSeparator(points, start, end)) end = maxOf(end, pathEnd(points, start))
-                return Span(start, end)
+                val line = lines.end[start]
+                var close = start
+                while (close < line) {
+                    if (points[close] == '\''.code && !(close > start && isAsciiAlphanumeric(points[close - 1]) &&
+                            isAsciiAlphanumeric(points.at(close + 1)))) break
+                    close++
+                }
+                val next = points.at(close + 1)
+                val clear = close == lines.lastApostrophe[start] &&
+                    (next == -1 || isWhiteSpace(next) || isOneOf(next, ",;&)]}")) && !hasPathSeparator(points, start, close)
+                return Span(start, if (clear) close else points.size)
             }
             else -> return null
         }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import puppeteer from "puppeteer-core";
 import { createServer } from "vite";
@@ -12,6 +13,7 @@ const skip = !process.env.KIWIX_TEST_CHROME && !process.env.CI && "set KIWIX_TES
 // Installed before any page script. Tests change `window.results`,
 // `window.failures` and `window.delays` to steer the service.
 function fixture() {
+  if (window !== top) return;
   const filters = { languages: [], categories: [], content: [] };
   const metadata = {
     id: "fixture-archive", title: "Example archive", description: "An offline archive", language: "eng",
@@ -71,11 +73,11 @@ function fixture() {
     if (window.delays[command]) await new Promise((resolve) => setTimeout(resolve, window.delays[command]));
     if (window.failures[command]) return Response.json({ error: window.failures[command] }, { status: 400 });
     const result = window.results[command];
-    return Response.json({ result: typeof result === "function" ? result(args) : result ?? null });
+    return Response.json({ result: typeof result === "function" ? await result(args) : result ?? null });
   };
 }
 
-async function open(t) {
+async function open(t, { article = false } = {}) {
   assert.ok(process.env.KIWIX_TEST_CHROME, "CI must set KIWIX_TEST_CHROME to a Chromium executable; this browser test may not be skipped");
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: true }, logLevel: "silent" });
   await server.listen();
@@ -84,10 +86,30 @@ async function open(t) {
   t.after(() => browser.close());
   const page = await browser.newPage();
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
+  // A distinct origin on the same loopback host; every fixture response below
+  // is intercepted, never sent to an external archive or a live service.
+  const archive = `http://127.0.0.1:${server.httpServer.address().port === 18123 ? 18124 : 18123}`;
+  const resources = new Map();
+  if (article) {
+    for (const file of ["storage-bridge.js", "reader-bridge.js"])
+      resources.set("/" + file, await readFile(new URL("../src/" + file, import.meta.url), "utf8"));
+    resources.set("/book/Example", `<!doctype html><meta charset="utf-8"><title>Example</title>
+      <script>window.__kiwixStorageBootstrap={parentOrigin:${JSON.stringify(origin)},privacyGeneration:1}</script>
+      <script src="/storage-bridge.js"></script><script src="/reader-bridge.js" data-parent-origin="${origin}"></script>
+      <h1>Example</h1><p style="height:5000px">An article long enough to scroll.</p>`);
+    resources.set(`/.kiwix/${"a".repeat(32)}/retire.html`, `<!doctype html><script>
+      parent.postMessage({type:"kiwix-storage-retired",id:new URLSearchParams(location.search).get("retire"),
+        proof:"${"b".repeat(32)}"},${JSON.stringify(origin)})</script>`);
+  }
   await page.setViewport({ width: 1280, height: 900 });
   await page.setRequestInterception(true);
   page.on("request", (request) => {
-    if (new URL(request.url()).origin === origin || request.url().startsWith("data:")) void request.continue();
+    const url = new URL(request.url());
+    if (url.origin === origin || url.protocol === "data:") void request.continue();
+    else if (url.origin === archive && resources.has(url.pathname)) void request.respond({
+      contentType: url.pathname.endsWith(".js") ? "application/javascript" : "text/html",
+      body: resources.get(url.pathname),
+    });
     else void request.abort();
   });
   const pageErrors = [];
@@ -109,7 +131,7 @@ async function open(t) {
     await until((value) => document.querySelector("main h1")?.textContent.includes(value), title);
   };
   const calls = (command) => page.evaluate((name) => window.calls.filter((call) => call.command === name), command);
-  return { page, pageErrors, until, button, pane, calls };
+  return { page, pageErrors, until, button, pane, calls, archive };
 }
 
 // How many painted surfaces carry this text, and whether a top-layer alert does.
@@ -252,6 +274,83 @@ test("Library removal, search and spelling suggestions each have one visible out
   assert.equal(await page.$eval('input[aria-label="Search articles"]', (node) => node.value), "animal");
   // The pressed correction is replaced by the new results; focus stays on the query.
   assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "Search articles");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("reader submission consumes the typing timer and Cancel does not restart it", { skip }, async (t) => {
+  const { page, pageErrors, until, button, calls } = await open(t);
+  await page.evaluate(() => { window.delays.search = 650; });
+  await page.click(".new-tab");
+  const input = ".rw-search-form input";
+  await page.waitForSelector(input);
+  await page.type(input, "first");
+  await page.keyboard.press("Enter");
+  await until(() => document.querySelector(".rw-search-content [role=status]")?.textContent === "No results");
+  assert.deepEqual((await calls("search")).map((call) => call.args.query), ["first"]);
+  assert.equal((await calls("cancel_search")).length, 0);
+  await page.click(input, { count: 3 });
+  await page.keyboard.type("second");
+  assert.equal(await page.$eval(input, (node) => node.value), "second");
+  await page.keyboard.press("Enter");
+  await until(() => window.calls.some((call) => call.command === "search" && call.args.query === "second"));
+  await button(".rw-search-form", "Cancel");
+  // Wait beyond both the cancelled request and debounce; neither may restart
+  // the query or paint results. Subsequent typing still works without Enter.
+  await new Promise((resolve) => setTimeout(resolve, 700));
+  const searches = await calls("search");
+  assert.deepEqual(searches.map((call) => call.args.query), ["first", "second"]);
+  assert.deepEqual((await calls("cancel_search")).map((call) => call.args.requestId), [searches[1].args.requestId]);
+  assert.equal(await page.$eval(".rw-search-form button[type=submit]", (node) => node.textContent), "Search");
+  await page.type(input, "s");
+  await until(() => window.calls.some((call) => call.command === "search" && call.args.query === "seconds"));
+  assert.deepEqual(pageErrors, []);
+});
+
+test("reader restriction restores published scroll and cannot retire a replacement tab", { skip }, async (t) => {
+  const { page, pageErrors, until, archive } = await open(t, { article: true });
+  await page.evaluate((origin) => {
+    window.results.open_article = ({ bookId, restricted = false }) => ({
+      bookId, title: "Example", path: "Example", origin, baseUrl: origin + "/book/",
+      url: origin + "/book/Example", mime: "text/html", restricted,
+      retirementUrl: `${origin}/.kiwix/${"a".repeat(32)}/retire.html`, retirementProof: "b".repeat(32),
+    });
+    window.results.sensor_activate = { camera: "notAsked", location: "notAsked", nativeLocation: false };
+    window.results.set_reader_restricted = ({ restricted }) => ({ restricted });
+  }, archive);
+  const openBook = async () => {
+    await page.click(".new-tab");
+    await page.waitForSelector(".rw-book-card");
+    await page.click(".rw-book-card");
+    await page.waitForSelector(".rw-archive-frame:not(.is-pending)");
+    return (await page.$(".rw-archive-frame")).contentFrame();
+  };
+  const first = await openBook();
+  await first.evaluate(() => scrollTo(0, 640));
+  await until(() => window.calls.some(({ command, args }) =>
+    command === "save_session" && args.tabs.some((tab) => tab.scroll === 640)));
+  await page.click('button[aria-label="Open in restricted mode"]');
+  await page.waitForSelector(".rw-restricted");
+  await page.waitForSelector(".rw-archive-frame:not(.is-pending)");
+  const fresh = await (await page.$(".rw-archive-frame")).contentFrame();
+  assert.notEqual(fresh, first);
+  await fresh.waitForFunction(() => scrollY === 640);
+
+  await page.evaluate(() => {
+    window.results.set_reader_restricted = ({ restricted }) => new Promise((resolve) => {
+      window.finishPolicy = () => resolve({ restricted });
+    });
+  });
+  await page.click(".rw-restricted button");
+  await until(() => typeof window.finishPolicy === "function");
+  const replacement = await openBook();
+  let retirements = 0;
+  page.on("request", (request) => { if (new URL(request.url()).pathname.endsWith("/retire.html")) retirements++; });
+  await page.evaluate(async () => {
+    window.finishPolicy();
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  assert.equal(retirements, 0);
+  assert.equal(await replacement.$eval("h1", (node) => node.textContent), "Example");
   assert.deepEqual(pageErrors, []);
 });
 

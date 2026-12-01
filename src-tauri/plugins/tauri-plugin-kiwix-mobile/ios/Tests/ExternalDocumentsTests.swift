@@ -36,6 +36,32 @@ final class ExternalDocumentsTests: XCTestCase {
     try Data(bytes).write(to: url)
   }
 
+  func testIncomingCopyReceiptNamesTheSyncedOutputNotItsOriginalOrReplacement() throws {
+    try fixture { sourceFolder, _ in
+      let source = sourceFolder.appendingPathComponent("source.zim")
+      try archive(source)
+      let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+      let root = support.appendingPathComponent(UUID().uuidString, isDirectory: true)
+      defer { try? FileManager.default.removeItem(at: root) }
+      let staging = try ArchiveStaging(path: root.path, reportCopies: true)
+      try staging.copy(source, components: ["book.zim"], cancellation: WorkCancellation(), progress: { _, _ in })
+      try staging.finish()
+      let receipt = try XCTUnwrap(staging.copies?.first)
+      let copy = root.appendingPathComponent("book.zim")
+      var info = stat()
+      XCTAssertEqual(lstat(copy.path, &info), 0)
+      XCTAssertEqual(receipt.path, copy.path)
+      XCTAssertEqual(receipt.inode, info.st_ino)
+      XCTAssertEqual(receipt.size, info.st_size)
+      XCTAssertEqual(receipt.changedNsec, info.st_ctimespec.tv_nsec)
+      try FileManager.default.moveItem(at: copy, to: root.appendingPathComponent("moved.zim"))
+      try FileManager.default.copyItem(at: source, to: copy)
+      XCTAssertEqual(lstat(copy.path, &info), 0)
+      XCTAssertNotEqual(receipt.inode, info.st_ino)
+      XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+  }
+
   func testShareCopiesCanonicalArchiveAndCleansOnlyItsScratch() throws {
     let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
     let root = support.appendingPathComponent("export-\(UUID().uuidString)", isDirectory: true)

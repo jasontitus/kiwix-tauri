@@ -17,6 +17,27 @@ fn fixture() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.zim")
 }
 
+fn native_receipt(path: &Path) -> crate::torrent::NativeCopyReceipt {
+    let path = path.canonicalize().unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let stamp = cap_std::fs::Metadata::from_file(&file).unwrap();
+    use cap_fs_ext::MetadataExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
+    crate::torrent::NativeCopyReceipt {
+        path, device: stamp.dev(), inode: stamp.ino(), size: stamp.len(),
+        #[cfg(unix)] changed_sec: file.metadata().unwrap().ctime(),
+        #[cfg(unix)] changed_nsec: Some(file.metadata().unwrap().ctime_nsec()),
+    }
+}
+
+fn native_intake(files: &[&Path]) -> (Vec<String>, IntakeAttempt) {
+    let copies: Vec<_> = files.iter().map(|path| native_receipt(path)).collect();
+    let mut attempt = IntakeAttempt::new(copies[0].path.parent().unwrap().to_owned()).unwrap();
+    attempt.capture(&copies).unwrap();
+    (copies.into_iter().map(|copy| copy.path.into_os_string().into_string().unwrap()).collect(), attempt)
+}
+
 #[tokio::test]
 async fn article_exports_require_the_selected_installation_through_publication() {
     let profile = Profile::new();
@@ -6308,8 +6329,9 @@ async fn a_cancelled_intake_stays_pending_and_does_not_orphan_its_copy() {
     let (attempt, copy) = staged("small.zim");
     // The app went to the background during verification.
     let cutover = ImportCutover::begin(service.as_ref());
+    let (paths, owned) = native_intake(&[&copy]);
     let result = service
-        .admit_intake_batch(vec![copy.to_string_lossy().into_owned()], Some("native-incoming:suspended".into()), "main")
+        .admit_intake_batch(paths, owned, Some("native-incoming:suspended".into()), "main")
         .await
         .unwrap();
     drop(cutover);
@@ -6323,8 +6345,9 @@ async fn a_cancelled_intake_stays_pending_and_does_not_orphan_its_copy() {
     assert!(!attempt.exists());
     // Offered again in the foreground, the native side copies afresh.
     let (_, retry) = staged("small.zim");
+    let (paths, owned) = native_intake(&[&retry]);
     let result = service
-        .admit_intake_batch(vec![retry.to_string_lossy().into_owned()], Some("native-incoming:suspended".into()), "main")
+        .admit_intake_batch(paths, owned, Some("native-incoming:suspended".into()), "main")
         .await
         .unwrap();
     assert_eq!(result["books"].as_array().unwrap().len(), 1, "{result}");
@@ -6406,7 +6429,7 @@ fn overlapping_cutovers_keep_imports_cancelled_until_the_last_one_ends() {
 }
 
 #[tokio::test]
-async fn opening_an_archive_already_in_the_library_does_not_verify_it_again() {
+async fn a_repeat_import_reuses_only_supported_verification_evidence() {
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();
     std::fs::create_dir_all(&profile.0).unwrap();
@@ -6418,12 +6441,17 @@ async fn opening_an_archive_already_in_the_library_does_not_verify_it_again() {
         move |_: &tokio_util::sync::CancellationToken| { verified.fetch_add(1, Ordering::SeqCst); }
     }));
     let first = service.import_paths(vec![copy.to_string_lossy().into_owned()], false).unwrap();
+    assert!(first["errors"].as_array().unwrap().is_empty(), "{first}");
+    #[cfg(unix)]
+    let expected = if Archive::open(&copy).unwrap().content_identity().unwrap().supports_import_reuse() { 1 } else { 2 };
+    #[cfg(not(unix))]
+    let expected = 2;
     assert_eq!(verified.load(Ordering::SeqCst), 1);
     let again = service.clone()
         .dispatch("import_archives", json!({"paths":[copy.to_string_lossy()]}))
         .await
         .unwrap();
-    assert_eq!(verified.load(Ordering::SeqCst), 1, "a registered archive was verified again");
+    assert_eq!(verified.load(Ordering::SeqCst), expected);
     assert!(again["errors"].as_array().unwrap().is_empty(), "{again}");
     assert_eq!(again["books"][0]["installationId"], first["books"][0]["installationId"]);
 
@@ -6431,7 +6459,72 @@ async fn opening_an_archive_already_in_the_library_does_not_verify_it_again() {
     // full, verified import.
     fixture_with_new_uuid(&copy);
     service.import_paths(vec![copy.to_string_lossy().into_owned()], false).unwrap();
-    assert_eq!(verified.load(Ordering::SeqCst), 2);
+    assert_eq!(verified.load(Ordering::SeqCst), expected + 1);
+    service.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repeat_import_after_in_place_damage_and_restored_mtime_rechecks_bytes() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let copy = profile.0.join("registered.zim");
+    std::fs::copy(fixture(), &copy).unwrap();
+    let import = || service.import_paths(vec![copy.to_str().unwrap().to_owned()], false).unwrap();
+    let first = import();
+    let id = first["books"][0]["id"].as_str().unwrap();
+    service.archive(id).unwrap().metadata().unwrap();
+    let mtime = copy.metadata().unwrap().modified().unwrap();
+    let mut bytes = std::fs::read(&copy).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&copy, bytes).unwrap();
+    std::fs::File::open(&copy).unwrap().set_modified(mtime).unwrap();
+    assert_eq!(import()["errors"][0]["error"], crate::archive::CORRUPT_ARCHIVE);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_repeat_import_after_verification_cache_eviction_runs_the_checksum() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let first = profile.0.join("first.zim");
+    std::fs::copy(fixture(), &first).unwrap();
+    let import = |path: &Path| service.import_paths(vec![path.to_str().unwrap().to_owned()], false).unwrap();
+    assert!(import(&first)["errors"].as_array().unwrap().is_empty());
+    for index in 0..ARCHIVE_CACHE_SLOTS {
+        let next = profile.0.join(format!("{index}.zim"));
+        fixture_with_new_uuid(&next);
+        assert!(import(&next)["errors"].as_array().unwrap().is_empty());
+    }
+    let checksums = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    *service.import_hook.lock().unwrap() = Some(Arc::new({
+        let checksums = checksums.clone();
+        move |_: &tokio_util::sync::CancellationToken| { checksums.fetch_add(1, Ordering::SeqCst); }
+    }));
+    assert!(import(&first)["errors"].as_array().unwrap().is_empty());
+    assert_eq!(checksums.load(Ordering::SeqCst), 1);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_repeat_import_after_restart_does_not_trust_reader_metadata() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let copy = profile.0.join("same.zim");
+    std::fs::copy(fixture(), &copy).unwrap();
+    let path = copy.to_string_lossy().into_owned();
+    let first = service.import_paths(vec![path.clone()], false).unwrap();
+    let id = first["books"][0]["id"].as_str().unwrap();
+    service.shutdown().await.unwrap();
+    drop(service);
+    let mut bytes = std::fs::read(&copy).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&copy, bytes).unwrap();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    service.archive(id).unwrap().metadata().unwrap();
+    let result = service.import_paths(vec![path], false).unwrap();
+    assert_eq!(result["errors"][0]["error"], crate::archive::CORRUPT_ARCHIVE);
+    assert_eq!(service.store.book(id).unwrap().unwrap().installation_id, first["books"][0]["installationId"]);
     service.shutdown().await.unwrap();
 }
 
@@ -6540,9 +6633,10 @@ async fn an_intake_copy_replaces_an_unusable_entry_instead_of_being_deleted() {
     let copy = profile.0.join("incoming/small.zim");
     std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
     std::fs::copy(fixture(), &copy).unwrap();
+    let (paths, attempt) = native_intake(&[&copy]);
 
     let result = service
-        .admit_intake_batch(vec![copy.to_string_lossy().into_owned()], Some("native-incoming:relink".into()), "main")
+        .admit_intake_batch(paths, attempt, Some("native-incoming:relink".into()), "main")
         .await
         .unwrap();
     assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
@@ -6558,8 +6652,9 @@ async fn an_intake_copy_replaces_an_unusable_entry_instead_of_being_deleted() {
     // A copy of an entry that still opens is a duplicate, as before.
     let second = profile.0.join("incoming/again.zim");
     std::fs::copy(fixture(), &second).unwrap();
+    let (paths, attempt) = native_intake(&[&second]);
     let result = service
-        .admit_intake_batch(vec![second.to_string_lossy().into_owned()], None, "main")
+        .admit_intake_batch(paths, attempt, None, "main")
         .await
         .unwrap();
     assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
@@ -6572,22 +6667,129 @@ async fn an_intake_copy_replaces_an_unusable_entry_instead_of_being_deleted() {
 async fn an_intake_batch_is_verified_before_admission() {
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();
-    let copy = profile.0.join("incoming/damaged.zim");
-    std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
-    let mut bytes = std::fs::read(fixture()).unwrap();
-    // The stored checksum no longer matches; the header stays readable.
-    *bytes.last_mut().unwrap() ^= 1;
-    std::fs::write(&copy, bytes).unwrap();
-    load_book(copy.to_str().unwrap(), true, false).unwrap();
-    let result = service
-        .admit_intake_batch(vec![copy.to_string_lossy().into_owned()], Some("native-incoming:damaged".into()), "main")
-        .await
-        .unwrap();
+    let staging = profile.0.join("archives/mobile-imports-v1");
+    for _ in 0..2 {
+        let root = staging.join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        let copy = root.join("damaged.zim");
+        let valid = root.join("small.zim");
+        let unknown = root.join("not-in-selection.zim");
+        let mut bytes = std::fs::read(fixture()).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&copy, bytes).unwrap();
+        std::fs::copy(fixture(), &valid).unwrap();
+        std::fs::write(&unknown, b"unrelated").unwrap();
+        let (paths, attempt) = native_intake(&[&copy, &valid]);
+        let result = service.admit_intake_batch(paths, attempt, Some("native-incoming:damaged".into()), "main").await.unwrap();
+        assert!(result["books"].as_array().unwrap().is_empty(), "{result}");
+        assert!(result["errors"][0]["error"].as_str().unwrap().contains(crate::archive::CORRUPT_ARCHIVE), "{result}");
+        assert!(!copy.exists() && !valid.exists(), "{result}");
+        assert_eq!(std::fs::read(&unknown).unwrap(), b"unrelated");
+        assert!(service.store.read().unwrap().books.is_empty());
+        assert!(!service.store.acquisition_consumed("native-incoming:damaged").unwrap());
+    }
+    service.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn intake_cleanup_preserves_replaced_aliases_and_unreported_parts() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let root = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let paths = ["a.zimaa", "a.zimab", "a.zimac", "b.zim"].map(|name|root.join(name));
+    for path in &paths { std::fs::write(path, b"original").unwrap(); }
+    let (_, attempt) = native_intake(&[&paths[0], &paths[1], &paths[3]]);
+    std::fs::rename(&paths[1], root.join("moved")).unwrap();
+    std::fs::write(&paths[1], b"replacement").unwrap();
+    std::fs::hard_link(&paths[3], root.join("alias")).unwrap();
+    assert!(attempt.discard(&service.store, None).is_err());
+    assert!(!paths[0].exists());
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"replacement");
+    for path in [&paths[2], &paths[3], &root.join("moved"), &root.join("alias")] {
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn intake_receipts_reject_native_handoff_substitution_and_outside_paths() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let root = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let first = root.join("same.zim");
+    let sibling = root.join("sibling.zim");
+    let outside = profile.0.join("source.zim");
+    for path in [&first, &sibling, &outside] { std::fs::copy(fixture(), path).unwrap(); }
+    let mut attempt = IntakeAttempt::new(root.clone()).unwrap();
+    let receipts = [native_receipt(&first), native_receipt(&outside), native_receipt(&sibling)];
+    // A readable copy of the exact same UUID is still a different object.
+    std::fs::rename(&first, root.join("original.zim")).unwrap();
+    std::fs::copy(fixture(), &first).unwrap();
+    assert!(attempt.capture(&receipts).is_err());
+    attempt.discard(&service.store, None).unwrap();
+    assert!(first.is_file() && outside.is_file() && root.join("original.zim").is_file());
+    assert!(!sibling.exists());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn intake_cannot_admit_an_unreported_split_part_or_reclaim_it_on_failure() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let root = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let primary = root.join("a.zimaa");
+    let sibling = root.join("a.zimab");
+    let bytes = std::fs::read(fixture()).unwrap();
+    let (a, b) = bytes.split_at(bytes.len() / 2);
+    std::fs::write(&primary, a).unwrap();
+    std::fs::write(&sibling, b).unwrap();
+    let (paths, attempt) = native_intake(&[&primary]);
+    let result = service.admit_intake_batch(paths, attempt, None, "test").await.unwrap();
     assert!(result["books"].as_array().unwrap().is_empty(), "{result}");
-    assert!(result["errors"][0]["error"].as_str().unwrap().contains(crate::archive::CORRUPT_ARCHIVE), "{result}");
-    assert!(service.store.read().unwrap().books.is_empty());
-    assert!(!service.store.acquisition_consumed("native-incoming:damaged").unwrap());
-    assert!(copy.is_file());
+    assert!(!result["errors"].as_array().unwrap().is_empty());
+    assert!(!primary.exists());
+    assert_eq!(std::fs::read(&sibling).unwrap(), b);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn intake_duplicate_cleanup_removes_only_the_selected_cohort_and_respects_installed_files() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let root = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&root).unwrap();
+    let [primary, part, installed] = ["a.ZIMAA", "a.zimab", "installed.zim"].map(|name| root.join(name));
+    for path in [&primary, &part] { std::fs::write(path, b"copy").unwrap(); }
+    std::fs::copy(fixture(), &installed).unwrap();
+    let (paths, attempt) = native_intake(&[&primary, &part, &installed]);
+    let result = service.import_paths(vec![paths[2].clone()], true).unwrap();
+    assert!(result["errors"].as_array().unwrap().is_empty(), "{result}");
+    attempt.discard(&service.store, Some(&paths[..1])).unwrap();
+    assert!(!primary.exists() && !part.exists());
+    let (_, attempt) = native_intake(&[&installed]);
+    assert!(attempt.discard(&service.store, None).is_err());
+    assert_eq!(std::fs::read(&installed).unwrap(), std::fs::read(fixture()).unwrap());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_manual_import_without_a_reusable_filename_still_checksums() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let path = profile.0.join("legacy-archive");
+    std::fs::copy(fixture(), &path).unwrap();
+    let import = || service.import_paths(vec![path.to_str().unwrap().to_owned()], false).unwrap();
+    let first = import();
+    assert!(first["errors"].as_array().unwrap().is_empty(), "{first}");
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    assert_eq!(import()["errors"][0]["error"], crate::archive::CORRUPT_ARCHIVE);
     service.shutdown().await.unwrap();
 }
 

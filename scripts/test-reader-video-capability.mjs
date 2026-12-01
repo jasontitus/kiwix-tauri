@@ -93,7 +93,7 @@ function element(tagName, { className = "", parent = null } = {}) {
   return node;
 }
 
-function reader({ nested = false, origin = archiveOrigin, path = "/index.html" } = {}) {
+function reader({ nested = false, origin = archiveOrigin, path = "/index.html", schedule = setTimeout } = {}) {
   const documentListeners = new Map();
   const windowListeners = new Map();
   const observers = [];
@@ -228,7 +228,7 @@ function reader({ nested = false, origin = archiveOrigin, path = "/index.html" }
       };
     },
     performance: { now: () => 0 },
-    setTimeout,
+    setTimeout: schedule,
     clearTimeout,
     queueMicrotask,
     requestAnimationFrame() {},
@@ -723,6 +723,39 @@ test("the theme scan batches style reads instead of alternating per element", as
       "borders are sampled after ink, matching the per-element scan",
     );
   }
+});
+
+test("large pending theme queues finish without variadic calls or repeated depth scans", () => {
+  const chunks = [];
+  const frame = reader({ schedule(callback, ...args) {
+    if (callback.name !== "scanThemeChunk") return setTimeout(callback, ...args);
+    chunks.push(callback);
+    return -1;
+  } });
+  frame.init();
+  const article = element("DIV", { parent: frame.body });
+  frame.body.appendChild(article);
+  // Exceed V8's maximum call arity, without allocating a styled DOM fixture
+  // for every node. Script elements still participate in subtree ordering.
+  const script = { nodeType: 1, tagName: "SCRIPT", children: [], parentElement: article, isConnected: true };
+  for (let i = 0; i < 150_000; i++) article.children.push(Object.create(script));
+  for (let i = 0; i < 768; i++) article.appendChild(element("DIV"));
+  const tail = article.children.at(-1);
+  tail.setAttribute("data-neutral", "");
+  let parentReads = 0;
+  Object.defineProperty(tail, "parentElement", { get() { parentReads++; return article; } });
+  const observer = frame.theme("dark");
+  const section = element("SECTION");
+  frame.body.appendChild(section);
+  article.remove();
+  section.appendChild(article);
+  observer.callback([{ type: "childList", target: frame.body, addedNodes: [section] }]);
+  chunks.shift()();
+  const afterOrdering = parentReads;
+  chunks.shift()();
+  assert.equal(parentReads, afterOrdering, "the next chunk does not sort untouched pending nodes");
+  while (chunks.length) chunks.shift()();
+  assert.equal(tail.dataset.kiwixSurface, "page", "the queue was not truncated before its last surface");
 });
 
 test("an inverted mutation rescan classifies an ancestor before its descendant", async () => {

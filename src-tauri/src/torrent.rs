@@ -364,6 +364,10 @@ impl CleanupEntry {
         let name = path.file_name().and_then(|name| name.to_str()).ok_or("Invalid cleanup filename")?;
         safe_relative(Path::new(name)).map_err(display)?;
         let directory = crate::storage::open_directory_nofollow(parent).map_err(display)?;
+        Self::retain_component(&directory, name, file)
+    }
+
+    fn retain_component(directory: &Dir, name: &str, file: &File) -> Result<Self, String> {
         let metadata = directory.symlink_metadata(name).map_err(display)?;
         let opened = cap_std::fs::File::from_std(file.try_clone().map_err(display)?);
         let opened = opened.metadata().map_err(display)?;
@@ -526,18 +530,88 @@ impl CleanupEntry {
     }
 }
 
+/// Native captures these fields on its exclusively created output descriptor
+/// after syncing the copy. They are never supplied by the shell or provider.
+#[cfg(any(mobile, test))]
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct NativeCopyReceipt {
+    pub(crate) path: PathBuf,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
+    #[cfg(unix)]
+    pub(crate) changed_sec: i64,
+    #[cfg(unix)]
+    pub(crate) changed_nsec: Option<i64>,
+}
+
+/// A native copy handoff uses actual local basenames, not names parsed from
+/// torrent metadata. Pin the handed-off inode before any ZIM parser runs.
+#[cfg(any(mobile, test))]
+pub(crate) struct NativeIntakeCopy {
+    proof: CleanupEntry,
+    retained: crate::publication::VerifiedFile,
+}
+
+#[cfg(any(mobile, test))]
+impl NativeIntakeCopy {
+    pub(crate) fn capture(directory: &Dir, receipt: &NativeCopyReceipt) -> Result<Self, String> {
+        let name = receipt.path.file_name().and_then(|name| name.to_str()).ok_or("Invalid staged filename")?;
+        let file = directory.open_with(name, &publication_read_options()).map_err(display)?.into_std();
+        let stamp = file.metadata().map_err(display)?;
+        let size = stamp.len();
+        let proof = CleanupEntry::retain_component(directory, name, &file)?;
+        #[cfg(unix)]
+        let change_matches = {
+            use std::os::unix::fs::MetadataExt;
+            receipt.changed_sec == stamp.ctime() && receipt.changed_nsec.is_none_or(|ns| ns == stamp.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let change_matches = true;
+        if proof.file.device != receipt.device || proof.file.inode != receipt.inode || size != receipt.size || !change_matches {
+            return Err("Native staged copy changed before handoff; unrelated file preserved".into());
+        }
+        let retained = crate::publication::VerifiedFile::new(file, size).map_err(display)?;
+        Ok(Self { proof, retained })
+    }
+
+    pub(crate) fn object(&self) -> (u64, u64) {
+        (self.proof.file.device, self.proof.file.inode)
+    }
+
+    pub(crate) fn unchanged(&self, directory: &Dir, path: &Path) -> Result<(), String> {
+        let name = path.file_name().ok_or("Invalid staged filename")?;
+        if !self.retained.matches_in_before_rename(directory, Path::new(name)).map_err(display)? {
+            return Err("Native staged copy changed; unrelated file preserved".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn discard(mut self, directory: &Dir, path: &Path) -> Result<(), String> {
+        self.unchanged(directory, path)?;
+        delete_owned_component(path, &mut self.proof, |_| Ok(()))
+    }
+}
+
 /// Journal the private capture before moving an entry. Failed checkpoints never
 /// unlink payload; failed identity checks restore foreign entries exclusively.
 pub(crate) fn delete_owned_file(
     path: &Path,
     entry: &mut CleanupEntry,
-    mut checkpoint: impl FnMut(&CleanupEntry) -> Result<(), String>,
+    checkpoint: impl FnMut(&CleanupEntry) -> Result<(), String>,
+) -> Result<(), String> {
+    safe_relative(Path::new(&entry.name)).map_err(display)?;
+    delete_owned_component(path, entry, checkpoint)
+}
+
+fn delete_owned_component(
+    path: &Path, entry: &mut CleanupEntry, mut checkpoint: impl FnMut(&CleanupEntry) -> Result<(), String>,
 ) -> Result<(), String> {
     let parent = path.parent().ok_or("Cleanup file has no parent")?;
     if path.file_name().and_then(|name| name.to_str()) != Some(entry.name.as_str()) {
         return Err("The downloaded file changed since it was saved. Remove it from the library and delete the file yourself".into());
     }
-    safe_relative(Path::new(&entry.name)).map_err(display)?;
     if let Some(capture) = &entry.capture {
         let suffix = capture.capture_name.strip_prefix(".kiwix-publish-cleanup-")
             .ok_or("Invalid download cleanup capture")?;

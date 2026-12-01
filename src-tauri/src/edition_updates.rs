@@ -562,7 +562,24 @@ impl EditionManager {
         writable(&state)?;
         let transaction = state.discardable_original(transaction_id)?.clone();
         drop(state);
-        let file = remove_original(&transaction, trash)?;
+        let mut restored = None;
+        let file = match remove_original(&transaction, trash, &mut restored) {
+            Ok(file) => file,
+            Err(error) => {
+                if let Some(identity) = restored.filter(|identity| *identity != transaction.original_identity) {
+                    store.update(|state| {
+                        writable(state)?;
+                        if state.discardable_original(transaction_id)? != &transaction {
+                            return Err("The edition transaction changed during file restoration".into());
+                        }
+                        state.edition_transactions.iter_mut().find(|saved| saved.id == transaction_id)
+                            .ok_or("Unknown edition transaction")?.original_identity = identity;
+                        Ok(())
+                    }).map_err(|e| format!("{error}. Could not save the restored original's identity: {e}"))?;
+                }
+                return Err(error);
+            }
+        };
         let transaction = store.update(|state| {
             writable(state)?;
             state.discard_edition_original(&transaction)
@@ -572,56 +589,39 @@ impl EditionManager {
 }
 const ORIGINAL_UNAVAILABLE: &str = "The drive or folder holding the original is not available. Reconnect it and try again";
 const ORIGINAL_DISCARDED: &str = "The original of this edition was deleted, so it can no longer be rolled back";
-/// Whether `parent` is the folder the original was in, rather than what is
-/// left at its path while its volume is away. A mount point stays behind as
-/// an empty directory on the parent filesystem when its drive is unmounted,
-/// so an existing directory is not enough: it must be on the device recorded
-/// for the original (a file's folder is always on the file's own filesystem),
-/// or, because device numbers can change between mounts, at least hold
-/// something.
-fn folder_held_original(parent: &std::path::Path, recorded_device: Option<u64>) -> bool {
+/// Observe absence through the same no-follow directory whose volume is
+/// checked. A nonempty mount point or a different disk at the same drive
+/// letter is not evidence that the original is gone.
+fn missing_on_original_volume(path: &std::path::Path, recorded_device: Option<u64>) -> Result<bool, String> {
     use cap_fs_ext::MetadataExt;
-    let Ok(directory) = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority()) else {
-        return false;
-    };
-    directory.dir_metadata().is_ok_and(|metadata| Some(metadata.dev()) == recorded_device)
-        || directory.entries().is_ok_and(|mut entries| entries.next().is_some())
+    let parent = path.parent().ok_or(ORIGINAL_UNAVAILABLE)?;
+    let name = path.file_name().ok_or(ORIGINAL_UNAVAILABLE)?;
+    let directory = crate::storage::open_directory_nofollow(parent).map_err(|e| format!("{ORIGINAL_UNAVAILABLE}: {e}"))?;
+    match directory.symlink_metadata(name) {
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if directory.dir_metadata().is_ok_and(|m| m.dev() != 0 && Some(m.dev()) == recorded_device) {
+                Ok(true)
+            } else {
+                Err(ORIGINAL_UNAVAILABLE.into())
+            }
+        }
+        Err(error) => Err(format!("The original archive could not be checked, so it was not deleted: {error}")),
+    }
 }
-/// Re-retain and identity-check the original as rollback does, then delete it
-/// through the library's own deletion path: the exact part cohort the archive
-/// declares, staged by exclusive rename, never a path sweep. Unlike rollback
-/// this does not checksum the content; a damaged original stays deletable.
-fn remove_original(transaction: &EditionTransaction, trash: bool) -> Result<DiscardedFile, String> {
+
+fn remove_original(
+    transaction: &EditionTransaction, trash: bool, restored: &mut Option<ContentIdentity>,
+) -> Result<DiscardedFile, String> {
     let original = &transaction.original;
     if original.source_reference.is_some() {
         return Ok(DiscardedFile::External);
     }
-    // Only a name that is absent from the folder that held it counts as gone.
-    // A folder that cannot be reached (an unplugged or unmounted drive) says
-    // nothing about the file, and closing the record then would give up the
-    // rollback without freeing anything. Any other failure is reported too,
-    // so an unreadable folder is never mistaken for a deleted file.
-    match std::fs::symlink_metadata(&original.path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // The device recorded for the original's first part.
-            let recorded = serde_json::to_value(&transaction.original_identity).ok()
-                .and_then(|identity| identity.get(0)?.get("device")?.as_u64());
-            let folder = std::path::Path::new(&original.path).parent()
-                .is_some_and(|parent| folder_held_original(parent, recorded));
-            return if folder { Ok(DiscardedFile::Missing) } else { Err(ORIGINAL_UNAVAILABLE.into()) };
-        }
-        Err(error) => return Err(format!("The original archive could not be checked, so it was not deleted: {error}")),
-        Ok(_) => {}
+    let expected = &transaction.original_identity;
+    if missing_on_original_volume(std::path::Path::new(&original.path), expected.0.first().map(|part| part.device))? {
+        return Ok(DiscardedFile::Missing);
     }
-    let source = archive_source::retain(original)
-        .map_err(|error| format!("The original archive could not be checked, so it was not deleted: {error}"))?;
-    if source.identity()? != transaction.original_identity {
-        return Err("The retained original archive changed since this update, so Kiwix did not delete it. Delete the file yourself if you no longer need it, then choose this again".into());
-    }
-    source.unchanged()?;
-    // Windows cannot move a file out from under these handles.
-    drop(source);
-    crate::library_files::delete_book(original, trash)?;
+    crate::library_files::delete_edition_original(original, trash, expected, restored)?;
     Ok(if trash { DiscardedFile::Trashed } else { DiscardedFile::Deleted })
 }
 fn authorize(decision: &Decision, epoch: u64, window: &str) -> Result<(), String> {
@@ -1470,6 +1470,15 @@ mod tests {
         assert_eq!(fs::read(&original_path).unwrap(), fs::read(&fixture).unwrap());
         assert!(!service.store.read().unwrap().edition_transactions[0].original_discarded);
         assert!(reserved(&original_path));
+        // Rollback preparation re-verifies the exact restored original. Do
+        // not just assert that its bytes and its reservation still exist.
+        service.store.update(|state| { state.books.push(transaction.replacement.clone()); Ok(()) }).unwrap();
+        EditionManager::default().prepare_rollback(&service.store, &transaction.id,
+            &transaction.replacement.installation_id, generation, "main").unwrap();
+        service.store.update(|state| {
+            state.books.retain(|book| book.installation_id != transaction.replacement.installation_id);
+            Ok(())
+        }).unwrap();
         service.store.update(|state| { state.settings.trash_deleted_files = false; Ok(()) }).unwrap();
 
         // An original that changed since the update is not the one retained.
@@ -1492,6 +1501,9 @@ mod tests {
 
         // The ordinary case, on a second untouched transaction.
         let (second_original, second_replacement, second) = commit("second", &library);
+        service.store.update(|state| { state.settings.trash_deleted_files = true; Ok(()) }).unwrap();
+        assert!(discard(&second.id).await.unwrap_err().contains("Moving archive to Trash"));
+        service.store.update(|state| { state.settings.trash_deleted_files = false; Ok(()) }).unwrap();
         let reply = discard(&second.id).await.unwrap();
         assert_eq!(reply["originalFile"], "deleted", "{reply}");
         assert_eq!(reply["transaction"]["id"], second.id.as_str());
@@ -1530,10 +1542,9 @@ mod tests {
         assert!(reserved(&original_path));
 
         // An original at the root of a mount point whose drive is unmounted:
-        // the path's folder exists, but it is the empty directory left on
-        // another filesystem. Modelled by an original alone in its folder
-        // whose recorded device is changed to one the folder is not on (a
-        // real unmounted mount point cannot be made here), then removed.
+        // the path's folder now contains an unrelated file on a different
+        // filesystem. Model it by changing the recorded device instead of
+        // unmounting a real drive.
         let lonely = root.join("mount-point");
         fs::create_dir(&lonely).unwrap();
         let (third_original, _, third) = commit("third", &lonely);
@@ -1550,10 +1561,11 @@ mod tests {
         }).unwrap();
         record(&elsewhere);
         fs::remove_file(&third_original).unwrap();
+        fs::write(lonely.join("unrelated.zim"), b"another drive's archive").unwrap();
         let error = discard(&third.id).await.unwrap_err();
         assert!(error.contains("is not available. Reconnect it"), "{error}");
         assert!(reserved(&third_original));
-        // The same empty folder on the recorded device did hold the file.
+        // A missing primary on the recorded volume can release the reservation.
         record(&recorded);
         let reply = discard(&third.id).await.unwrap();
         assert_eq!(reply["originalFile"], "missing", "{reply}");
@@ -1579,22 +1591,19 @@ mod tests {
     #[test]
     fn only_the_folder_that_held_the_original_makes_it_missing() {
         use cap_fs_ext::MetadataExt;
-        let folder = std::env::temp_dir().join(format!("kiwix-edition-folder-{}", new_id()));
+        let folder = std::env::temp_dir().canonicalize().unwrap().join(format!("kiwix-edition-folder-{}", new_id()));
         std::fs::create_dir(&folder).unwrap();
         let device = cap_std::fs::Dir::open_ambient_dir(&folder, cap_std::ambient_authority())
             .unwrap().dir_metadata().unwrap().dev();
-        // Empty: only the recorded device says this is the original's folder.
-        assert!(folder_held_original(&folder, Some(device)));
-        assert!(!folder_held_original(&folder, Some(device + 1)));
-        assert!(!folder_held_original(&folder, None));
-        // Device numbers can change between mounts; a folder that holds
-        // something is not an unmounted mount point.
+        let path = folder.join("original.zim");
+        assert!(missing_on_original_volume(&path, Some(device)).unwrap());
+        assert!(missing_on_original_volume(&path, Some(device + 1)).is_err());
+        assert!(missing_on_original_volume(&path, None).is_err());
         std::fs::write(folder.join("other.zim"), b"neighbour").unwrap();
-        assert!(folder_held_original(&folder, Some(device + 1)));
-        assert!(folder_held_original(&folder, None));
-        // No folder at all.
+        assert!(missing_on_original_volume(&path, Some(device + 1)).is_err());
+        assert!(missing_on_original_volume(&path, None).is_err());
         std::fs::remove_dir_all(&folder).unwrap();
-        assert!(!folder_held_original(&folder, Some(device)));
+        assert!(missing_on_original_volume(&path, Some(device)).is_err());
     }
 
     #[test]

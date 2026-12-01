@@ -63,12 +63,100 @@ mod agent_connector;
 #[path = "photo_capture.rs"]
 pub(crate) mod photo_capture;
 
+#[cfg(mobile)]
+const ARCHIVE_CACHE_SLOTS: usize = 4;
+#[cfg(not(mobile))]
+const ARCHIVE_CACHE_SLOTS: usize = 16;
+
 #[derive(Clone)]
 struct CachedArchive {
     id: String,
     installation_id: String,
     path: String,
     archive: Arc<OnceLock<Result<Archive, String>>>,
+}
+
+/// Only the native command receives this fresh, private directory. Retain its
+/// capability across the handoff, then identify exactly the files it returned
+/// (including split parts), never a glob, provider URI, or UUID read from disk.
+#[cfg(any(mobile, test))]
+struct IntakeAttempt {
+    root: PathBuf,
+    dir: cap_std::fs::Dir,
+    copies: Vec<(PathBuf, crate::torrent::NativeIntakeCopy)>,
+}
+
+#[cfg(any(mobile, test))]
+impl IntakeAttempt {
+    fn new(root: PathBuf) -> Result<Self, String> {
+        let dir = crate::storage::open_directory_nofollow(&root).map_err(|e| e.to_string())?;
+        Ok(Self { root, dir, copies: Vec::new() })
+    }
+
+    fn same_directory(&self) -> Result<(), String> {
+        use cap_fs_ext::MetadataExt;
+        let current = crate::storage::open_directory_nofollow(&self.root)
+            .and_then(|dir| dir.dir_metadata()).map_err(|e| e.to_string())?;
+        let held = self.dir.dir_metadata().map_err(|e| e.to_string())?;
+        if (held.dev(), held.ino()) != (current.dev(), current.ino()) {
+            return Err("Native staging directory changed; unrelated files preserved".into());
+        }
+        Ok(())
+    }
+
+    fn capture(&mut self, receipts: &[crate::torrent::NativeCopyReceipt]) -> Result<(), String> {
+        self.same_directory()?;
+        let mut error = None;
+        for receipt in receipts {
+            let result = if receipt.path.parent() == Some(&self.root) {
+                crate::torrent::NativeIntakeCopy::capture(&self.dir, receipt)
+            } else { Err("Native copy is outside its intake attempt".into()) };
+            match result {
+                Ok(copy) => self.copies.push((receipt.path.clone(), copy)),
+                Err(reason) => { error.get_or_insert(reason); }
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
+
+    fn unchanged(&self) -> Result<(), String> {
+        self.same_directory()?;
+        self.copies.iter().try_for_each(|(path, copy)| copy.unchanged(&self.dir, path))
+    }
+
+    /// A failed pre-admission batch has no newly installed members. After
+    /// successful admission, restrict cleanup to the explicit duplicate set.
+    fn discard(self, store: &Store, duplicates: Option<&[String]>) -> Result<(), String> {
+        self.same_directory()?;
+        fn primary(path: &str) -> String {
+            let bytes = path.as_bytes();
+            if bytes.len() >= 6 && bytes[bytes.len()-6..bytes.len()-2].eq_ignore_ascii_case(b".zim")
+                && bytes[bytes.len()-2..].iter().all(u8::is_ascii_alphabetic) {
+                let mut primary = path[..path.len()-2].to_ascii_lowercase();
+                primary.push_str("aa");
+                primary
+            } else { path.to_owned() }
+        }
+        let duplicates = duplicates.map(|paths| paths.iter().map(|path| primary(path)).collect::<HashSet<_>>());
+        let (paths, copies): (Vec<_>, Vec<_>) = self.copies.into_iter().filter(|(path, _)| {
+            duplicates.as_ref().is_none_or(|set| !set.is_empty() && path.to_str().is_some_and(|path| set.contains(&primary(path))))
+        }).unzip();
+        if !paths.is_empty() {
+            store.with_acquisition_destinations(&paths, || {
+                let mut first_error = None;
+                for (path, copy) in paths.iter().zip(copies) {
+                    if let Err(error) = copy.discard(&self.dir, path) { first_error.get_or_insert(error); }
+                }
+                first_error.map_or(Ok(()), Err)
+            })?;
+        }
+        // An unknown entry (or an admitted sibling) keeps this directory.
+        match self.dir.remove_open_dir() {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 struct MonitoredImportClaims {
@@ -109,6 +197,11 @@ type ImportHook = Arc<dyn Fn(&tokio_util::sync::CancellationToken) + Send + Sync
 struct ImportCancel {
     token: tokio_util::sync::CancellationToken,
     cutovers: usize,
+    // Unix ctime detects in-place rewrites even when mtime is restored.
+    // Windows creation/mtime are not a change clock; without a retained
+    // deny-write handle, repeat import must checksum again.
+    #[cfg(unix)]
+    verified: VecDeque<(String, crate::integrity::ContentIdentity)>,
 }
 
 /// Cancels manual and monitored imports for a cutover (a policy change, or a
@@ -123,6 +216,8 @@ impl<'a> ImportCutover<'a> {
         let mut state = service.import_cancel.lock().unwrap_or_else(|error| error.into_inner());
         state.cutovers += 1;
         state.token.cancel();
+        #[cfg(unix)]
+        state.verified.clear();
         Self(service)
     }
 }
@@ -892,7 +987,11 @@ impl Service {
                 "http://127.0.0.1:1420".into(),
             ])),
             imports: Mutex::new(Arc::new(ImportManager::new()?)),
-            import_cancel: Mutex::new(ImportCancel { token: tokio_util::sync::CancellationToken::new(), cutovers: 0 }),
+            import_cancel: Mutex::new(ImportCancel {
+                token: tokio_util::sync::CancellationToken::new(), cutovers: 0,
+                #[cfg(unix)]
+                verified: VecDeque::new(),
+            }),
             #[cfg(test)]
             import_hook: Mutex::new(None),
             spelling,
@@ -1698,10 +1797,6 @@ impl Service {
                 cache.push_back(item);
                 slot
             } else {
-                #[cfg(mobile)]
-                const ARCHIVE_CACHE_SLOTS: usize = 4;
-                #[cfg(not(mobile))]
-                const ARCHIVE_CACHE_SLOTS: usize = 16;
                 let slot = Arc::new(OnceLock::new());
                 if cache.len() >= ARCHIVE_CACHE_SLOTS {
                     cache.pop_front();
@@ -1801,9 +1896,9 @@ impl Service {
     fn cancel_imports(&self) {
         self.import_cancel.lock().unwrap_or_else(|error| error.into_inner()).token.cancel();
     }
-    /// An already-registered, present file at this exact path: opening it
-    /// again must not re-run a whole-archive checksum. The reader still checks
-    /// the archive's identity when it opens the file.
+    /// Reuse only an installation and byte identity actually verified by this
+    /// import session. Reader-cache hits are not evidence of a checksum.
+    #[cfg(unix)]
     fn registered_at_path(&self, path: &str, managed: bool) -> Result<Option<Book>, String> {
         let Ok(canonical) = std::fs::canonicalize(path) else { return Ok(None) };
         if !canonical.is_file() {
@@ -1826,15 +1921,11 @@ impl Service {
         if !book.available || (managed && !book.managed) {
             return Ok(None);
         }
-        let Ok(archive) = self.archive_for_book(book.clone()) else { return Ok(None) };
-        // A cached handle survives a rename over its path with its own size
-        // and mtime, so the open alone does not prove this is still the file
-        // that was verified: compare the handle with what the path names now.
         let current = crate::library_files::archive_content_identity(&book);
-        if !current.is_ok_and(|current| archive.content_identity().is_ok_and(|held| held == current)) {
-            return Ok(None);
-        }
-        Ok(Some(book))
+        let state = self.import_cancel.lock().map_err(|_| "Import state unavailable")?;
+        Ok(current.ok().filter(|identity| !state.token.is_cancelled() && state.verified.iter()
+            .any(|(installation, verified)| installation == &book.installation_id && verified == identity))
+            .map(|_| book))
     }
     pub fn import_paths(&self, paths: Vec<String>, managed: bool) -> Result<Value, String> {
         self.writable()?;
@@ -1847,6 +1938,7 @@ impl Service {
             let result = (|| {
                 #[cfg(mobile)]
                 crate::library_files::mobile_import_paths(self.store.data_dir(), std::iter::once(path.as_str()))?;
+                #[cfg(unix)]
                 if let Some(book) = self.registered_at_path(&path, managed)? {
                     return Ok(book);
                 }
@@ -1858,14 +1950,22 @@ impl Service {
                 // A manually chosen file is admitted only after the same
                 // integrity check as a download. A corrupt copy must fail here,
                 // not when the reader opens it.
-                let book = crate::imports::load_book_cancellable(&path, managed, true, &cancel)?;
+                let (book, _identity) = crate::imports::load_book_cancellable(&path, managed, &cancel)?;
                 if cancel.is_cancelled() {
                     return Err(crate::imports::IMPORT_CANCELLED.to_owned());
                 }
                 self.register_books(std::slice::from_ref(&book), None)?;
-                self.store
-                    .book(&book.metadata.id)?
-                    .ok_or_else(|| "Imported archive disappeared".to_string())
+                let installed = self.store.book(&book.metadata.id)?.ok_or("Imported archive disappeared")?;
+                #[cfg(unix)]
+                if let Some(identity) = _identity.filter(|id| installed.path == book.path && id.supports_import_reuse() && !cancel.is_cancelled()) {
+                    let mut state = self.import_cancel.lock().map_err(|_| "Import state unavailable")?;
+                    if !cancel.is_cancelled() {
+                        state.verified.retain(|(installation, _)| installation != &installed.installation_id);
+                        if state.verified.len() >= ARCHIVE_CACHE_SLOTS { state.verified.pop_front(); }
+                        state.verified.push_back((installed.installation_id.clone(), identity));
+                    }
+                }
+                Ok(installed)
             })();
             match result {
                 Ok(book) => books.push(book),
@@ -1996,7 +2096,7 @@ impl Service {
                 crate::library_files::mobile_import_paths(self.store.data_dir(), std::iter::once(path.as_str()))?;
                 // Verify before admission: a monitored folder is just another
                 // way for an unverified file to become a library entry.
-                let book = crate::imports::load_book_cancellable(&path, false, true, &cancel)?;
+                let (book, _) = crate::imports::load_book_cancellable(&path, false, &cancel)?;
                 if cancel.is_cancelled() {
                     return Err(crate::imports::IMPORT_CANCELLED.to_owned());
                 }
@@ -2501,17 +2601,17 @@ impl Service {
     /// library entry can no longer be opened replaces that entry, as Locate
     /// would, before the batch resolves against the library. Only then is a
     /// copy of a still-usable entry a duplicate that may be removed. A failure
-    /// returns the batch's errors and the native request stays pending. Copies
-    /// stay, except that a verification cancelled by a cutover or Quit
-    /// (`IMPORT_CANCELLED`) removes this attempt's own staged copies, which
-    /// nothing references yet; a retry copies again. It is not all-or-nothing: an entry
+    /// returns the batch's errors and the native request stays pending. Before
+    /// admission, cancellation and checksum failure both reclaim the native
+    /// attempt's proven copies; a retry copies again. It is not all-or-nothing: an entry
     /// relinked before a later relink or the admission failed stays relinked
     /// (to its verified copy), and a retry resolves that copy as already
     /// installed.
     #[cfg(any(mobile, test))]
-    pub(super) async fn admit_intake_batch(
+    async fn admit_intake_batch(
         self: &Arc<Self>,
         paths: Vec<String>,
+        attempt: IntakeAttempt,
         receipt: Option<String>,
         label: &str,
     ) -> Result<Value, String> {
@@ -2520,34 +2620,37 @@ impl Service {
             let cancel = service.import_cancellation()?;
             let mut books = Vec::with_capacity(paths.len());
             let mut errors = Vec::new();
+            // A name-based archive loader can discover split parts not supplied
+            // by native. Never admit (and later manage) an unowned sibling, or
+            // silently abandon a copied part outside the verified archive.
+            let mut unused: HashSet<_> = attempt.copies.iter().map(|(_, copy)| copy.object()).collect();
             for path in paths {
-                match crate::imports::load_book_cancellable(&path, true, true, &cancel) {
-                    Ok(book) => books.push(book),
+                match crate::imports::load_book_cancellable(&path, true, &cancel) {
+                    Ok((book, Some(identity))) if identity.0.iter().all(|part| unused.remove(&(part.device, part.inode))) => books.push(book),
+                    Ok(_) => errors.push(json!({"path":path,"error":"Could not verify the exact native archive copy and all its parts"})),
                     Err(error) => errors.push(json!({"path":path,"error":error})),
                 }
+            }
+            if errors.is_empty() && !unused.is_empty() {
+                errors.push(json!({"path":attempt.root,"error":"Native selection contains parts outside its verified archives"}));
             }
             if errors.is_empty() && cancel.is_cancelled() {
                 errors.extend(books.iter().map(|book| json!({"path":book.path,"error":crate::imports::IMPORT_CANCELLED})));
             }
-            // Cancelled (the app went to the background, Quit, a privacy
-            // switch): nothing of this attempt was admitted or relinked, and
-            // the request stays pending, so a retry copies afresh. This
-            // attempt's copies would otherwise be orphaned at full size.
-            if errors.iter().any(|error| error["error"] == crate::imports::IMPORT_CANCELLED) {
-                let staged = errors.iter().filter_map(|error| error["path"].as_str().map(str::to_owned))
-                    .chain(books.iter().map(|book| book.path.clone()))
-                    .collect::<HashSet<_>>();
-                for path in staged {
-                    service.discard_cancelled_staged_copy(&path);
-                }
+            if errors.is_empty() {
+                if let Err(error) = attempt.unchanged() { errors.push(json!({"path":attempt.root,"error":error})); }
             }
             if !errors.is_empty() {
+                let root = attempt.root.clone();
+                if let Err(error) = attempt.discard(&service.store, None) {
+                    errors.push(json!({"path":root,"error":error}));
+                }
                 return Ok(Err(errors));
             }
             let replacements = service.intake_replacements(&books)?;
-            Ok(Ok((books, replacements)))
+            Ok(Ok((books, replacements, attempt)))
         }).await?;
-        let (books, replacements) = match verified {
+        let (books, replacements, attempt) = match verified {
             Ok(verified) => verified,
             Err(errors) => return Ok(json!({"books":[],"errors":errors})),
         };
@@ -2570,17 +2673,13 @@ impl Service {
         }
         let service = self.clone();
         blocking(move || {
-            let identities = books.iter().map(|book| (book.path.clone(), book.metadata.id.clone())).collect::<HashMap<_, _>>();
             let paths = books.iter().map(|book| book.path.clone()).collect::<Vec<_>>();
             let (books, duplicates) = match service.admit_incoming_books(books, receipt.as_deref()) {
                 Ok(result) => result,
                 Err(error) => return Ok(json!({"books":[],"errors":paths.into_iter().map(|path| json!({"path":path,"error":&error})).collect::<Vec<_>>()})),
             };
-            for path in duplicates {
-                let Some(uuid) = identities.get(&path) else { continue };
-                if let Err(error) = crate::library_files::remove_duplicate_intake_copy(&path, uuid) {
-                    eprintln!("Kiwix mobile intake: removing a duplicate copy failed: {error}");
-                }
+            if let Err(error) = attempt.discard(&service.store, Some(&duplicates)) {
+                eprintln!("Kiwix mobile intake: removing duplicate staged copies failed: {error}");
             }
             Ok(json!({"books":books.iter().map(Book::shell_value).collect::<Vec<_>>(),"errors":[]}))
         }).await

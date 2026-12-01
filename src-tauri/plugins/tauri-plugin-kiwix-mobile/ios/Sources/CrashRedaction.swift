@@ -224,8 +224,10 @@ enum CrashRedaction {
     var output = Text()
     output.reserveCapacity(chars.count)
     var cursor = 0
+    // Equal camelCase word ends for the same keyword have identical tails.
+    var triedSuffix = [Int](repeating: -1, count: secretKeys.count)
     while cursor < chars.count {
-      if let value = secretAt(chars, lines, cursor) {
+      if let value = secretAt(chars, lines, cursor, &triedSuffix) {
         output.append(contentsOf: chars[cursor..<value.lowerBound])
         output.append(contentsOf: redactedMark)
         cursor = value.upperBound
@@ -238,7 +240,7 @@ enum CrashRedaction {
   }
 
   /// The value range of a secret whose keyword starts at `at`, if any.
-  private static func secretAt(_ chars: Text, _ lines: Lines, _ at: Int) -> Range<Int>? {
+  private static func secretAt(_ chars: Text, _ lines: Lines, _ at: Int, _ triedSuffix: inout [Int]) -> Range<Int>? {
     let first = chars[at]
     guard isASCIILetter(first) else { return nil }
     // Left side: not inside a longer word, except at a camelCase hump
@@ -248,7 +250,7 @@ enum CrashRedaction {
       let hump = isASCIIUppercase(first) && (isASCIILowercase(previous) || isASCIIDigit(previous))
       guard !isASCIIAlphanumeric(previous) || hump else { return nil }
     }
-    for key in secretKeys {
+    for (keyIndex, key) in secretKeys.enumerated() {
       let keyEnd = at + key.scalars.count
       if keyEnd > chars.count { continue }
       var matches = true
@@ -265,6 +267,10 @@ enum CrashRedaction {
         if !suffix, isASCIIAlphanumeric(chars[keyEnd]) || chars[keyEnd] == "_" { continue }
       }
       let afterKey = suffix ? lines.wordEnd[keyEnd] : keyEnd
+      if suffix {
+        if triedSuffix[keyIndex] == afterKey { continue }
+        triedSuffix[keyIndex] = afterKey
+      }
       // A quoted key ends with its quote, which an outer string may have
       // escaped: `"password":`, `\"password\":`, `("authorization", …)`.
       var next = afterKey
@@ -296,10 +302,29 @@ enum CrashRedaction {
       } else if suffix || quotedKey || next == gap || !(key.name == "authorization" || key.name == "bearer") {
         continue
       }
+      if next > lines.end[gap], secretHeaderAt(chars, next) { continue }
       let value = secretValue(chars, lines, next, key: key.name)
       if value.upperBound > value.lowerBound { return value }
     }
     return nil
+  }
+
+  /// A following header must match independently, including Set-Cookie and X-API-Key.
+  private static func secretHeaderAt(_ chars: Text, _ start: Int) -> Bool {
+    var at = start
+    while at < chars.count, isASCIILetter(chars[at]) {
+      for key in secretKeys where at + key.scalars.count <= chars.count {
+        let end = at + key.scalars.count
+        if key.scalars.indices.allSatisfy({ lowercasedASCII(chars[at + $0]) == key.scalars[$0] }) {
+          let colon = skipWhitespace(chars, from: end)
+          if scalar(chars, colon) == ":", scalar(chars, colon + 1) != ":" { return true }
+        }
+      }
+      while at < chars.count, isASCIIAlphanumeric(chars[at]) || chars[at] == "_" { at += 1 }
+      if scalar(chars, at) != "-" { break }
+      at += 1
+    }
+    return false
   }
 
   /// The range of the secret value that begins at `start`: quoted (possibly
@@ -329,12 +354,21 @@ enum CrashRedaction {
       // `Basic dXNlcjpwYXNz`, `Bearer …`: the scheme and the credential.
       let second = skipWhitespace(chars, from: end)
       if second > end {
+        if secretHeaderAt(chars, second) { return start..<end }
         let secondEnd = tokenEnd(second)
-        if secondEnd > second { end = secondEnd }
+        if secondEnd > second {
+          let following = scalar(chars, skipWhitespace(chars, from: secondEnd))
+          let ambiguous = chars[second..<secondEnd].contains { $0 == "\"" || $0 == "'" || $0 == ":" || $0 == "=" }
+          if ambiguous || following == ":" || following == "=" { return start..<chars.count }
+          end = secondEnd
+        }
       }
     }
     // A value with a separator is a path or a URL and may contain spaces.
-    if hasPathSeparator(chars, inner..<end) { end = max(end, pathEnd(chars, inner)) }
+    if hasPathSeparator(chars, inner..<end) {
+      let path = pathEnd(chars, inner)
+      if path > end { end = key == "authorization" ? chars.count : path }
+    }
     return start..<end
   }
 
@@ -375,14 +409,19 @@ enum CrashRedaction {
       return start..<(close < line && escaped ? close - 1 : close)
     }
     if scalar(chars, quote) == "'", !escaped {
-      // Up to the last `'` on the line, because a value may contain an
-      // apostrophe; else the rest of the line.
       let start = quote + 1
-      var end = lines.lastApostrophe[start] >= start ? lines.lastApostrophe[start] : lines.end[start]
-      // The closing quote may be missing, and then the last `'` is an
-      // apostrophe inside a path.
-      if hasPathSeparator(chars, start..<end) { end = max(end, pathEnd(chars, start)) }
-      return start..<end
+      let line = lines.end[start]
+      var close = start
+      while close < line {
+        if chars[close] == "'", !(close > start && isASCIIAlphanumeric(chars[close - 1])
+            && scalar(chars, close + 1).map(isASCIIAlphanumeric) == true) { break }
+        close += 1
+      }
+      let delimiter = scalar(chars, close + 1).map {
+        isWhitespace($0) || $0 == "," || $0 == ";" || $0 == "&" || $0 == ")" || $0 == "]" || $0 == "}"
+      } ?? true
+      let clear = close == lines.lastApostrophe[start] && delimiter && !hasPathSeparator(chars, start..<close)
+      return start..<(clear ? close : chars.count)
     }
     return nil
   }

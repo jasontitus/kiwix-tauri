@@ -47,7 +47,7 @@ function reader({ registered = true } = {}) {
   let fail;
   const retirement = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
   const context = vm.createContext({
-    tabRef: ref(tab), latest: ref({ privacyGeneration: 7 }), alive: ref(true),
+    tabRef: ref(tab), latest: ref({ privacyGeneration: 7, interactive: true }), alive: ref(true),
     frameRef: ref({ contentWindow: sourceWindow }), resolvedKey: ref("resolved"),
     activeFrame: ref(session), openSequence: ref(0),
     frame: session, restricted: false, restrictedBusy: false,
@@ -104,6 +104,32 @@ test("toggling restricted mode retires the document and reopens it in a new fram
     assert.equal(names.includes("quarantine"), false);
     assert.deepEqual(r.errors, []);
     assert.equal(r.context.restrictedBusy, false);
+  }
+});
+
+test("a delayed policy write has no authority over a replacement reader", async () => {
+  for (const overtake of [
+    (ctx) => { ctx.alive.current = false; },
+    (ctx) => { ctx.latest.current.suspended = true; },
+    (ctx) => { ctx.latest.current.interactive = false; },
+    (ctx) => { ctx.latest.current.privacyGeneration++; },
+    (ctx) => { ctx.tabRef.current = { ...ctx.tabRef.current, id: "replacement-tab" }; },
+    (ctx) => { ctx.tabRef.current = { ...ctx.tabRef.current, path: "B" }; },
+    (ctx) => { ctx.openSequence.current++; },
+    (ctx) => { ctx.activeFrame.current = { ...ctx.activeFrame.current, sessionId: "replacement" }; },
+    (ctx) => { ctx.frameRef.current = { contentWindow: {} }; },
+  ]) {
+    const r = reader();
+    let complete;
+    r.context.setReaderRestricted = () => new Promise((resolve) => { complete = resolve; });
+    const done = r.context.toggleRestricted();
+    assert.equal(typeof complete, "function", "the initiating document started the native write");
+    overtake(r.context);
+    complete(true);
+    r.finish();
+    await done;
+    assert.deepEqual(r.events, [], "neither the tab nor the window-wide storage registry was touched");
+    assert.deepEqual(r.errors, []);
   }
 });
 

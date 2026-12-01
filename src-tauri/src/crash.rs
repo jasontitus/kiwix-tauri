@@ -706,8 +706,11 @@ fn redact_secret_values(scalars: &[char]) -> Vec<char> {
     let lines = Lines::new(scalars);
     let mut output = Vec::with_capacity(scalars.len());
     let mut cursor = 0;
+    // All candidates for the same keyword with the same camelCase word end
+    // see exactly the same quote, wrappers, whitespace, separator and value.
+    let mut tried_suffix = [usize::MAX; SECRET_KEYS.len()];
     while cursor < scalars.len() {
-        if let Some((start, end)) = secret_at(scalars, &lines, cursor) {
+        if let Some((start, end)) = secret_at(scalars, &lines, cursor, &mut tried_suffix) {
             output.extend_from_slice(&scalars[cursor..start]);
             output.extend("[redacted]".chars());
             cursor = end;
@@ -720,7 +723,9 @@ fn redact_secret_values(scalars: &[char]) -> Vec<char> {
 }
 
 /// The value range of a secret whose keyword starts at `at`, if any.
-fn secret_at(scalars: &[char], lines: &Lines, at: usize) -> Option<(usize, usize)> {
+fn secret_at(
+    scalars: &[char], lines: &Lines, at: usize, tried_suffix: &mut [usize; SECRET_KEYS.len()],
+) -> Option<(usize, usize)> {
     let first = scalars[at];
     if !first.is_ascii_alphabetic() {
         return None;
@@ -734,7 +739,7 @@ fn secret_at(scalars: &[char], lines: &Lines, at: usize) -> Option<(usize, usize
     if !(apart || hump) {
         return None;
     }
-    for key in SECRET_KEYS {
+    for (key_index, key) in SECRET_KEYS.iter().copied().enumerate() {
         let after_key = at + key.len();
         if !matches_ascii_word(scalars, at, key) {
             continue;
@@ -751,6 +756,12 @@ fn secret_at(scalars: &[char], lines: &Lines, at: usize) -> Option<(usize, usize
             continue;
         }
         let after_key = if suffix { lines.word_end[after_key] } else { after_key };
+        if suffix {
+            if tried_suffix[key_index] == after_key {
+                continue;
+            }
+            tried_suffix[key_index] = after_key;
+        }
         // A quoted key ends with its quote, which an outer string may have
         // escaped: `"password":`, `\"password\":`, `("authorization", …)`.
         let mut next = after_key;
@@ -777,12 +788,35 @@ fn secret_at(scalars: &[char], lines: &Lines, at: usize) -> Option<(usize, usize
         } else if suffix || quoted_key || next == gap || !matches!(key, "authorization" | "bearer") {
             continue;
         }
+        if next > lines.end[gap] && secret_header_at(scalars, next) {
+            continue; // No value on this line. Let the following header match itself.
+        }
         let (start, end) = secret_value(scalars, lines, next, key);
         if end > start {
             return Some((start, end));
         }
     }
     None
+}
+
+/// A header whose value the scanner must handle independently, including
+/// prefixed labels such as `Set-Cookie` and `X-API-Key`.
+fn secret_header_at(scalars: &[char], mut at: usize) -> bool {
+    while scalars.get(at).is_some_and(char::is_ascii_alphabetic) {
+        if SECRET_KEYS.iter().any(|key| {
+            if !matches_ascii_word(scalars, at, key) { return false; }
+            let colon = find_from(scalars, at + key.len(), |c| !c.is_whitespace());
+            scalars.get(colon) == Some(&':') && scalars.get(colon + 1) != Some(&':')
+        }) {
+            return true;
+        }
+        let end = find_from(scalars, at, |c| !(c.is_ascii_alphanumeric() || c == '_'));
+        if scalars.get(end) != Some(&'-') {
+            break;
+        }
+        at = end + 1;
+    }
+    false
 }
 
 /// The range of the secret value that begins at `start`. The forms are tried
@@ -795,9 +829,8 @@ fn secret_at(scalars: &[char], lines: &Lines, at: usize) -> Option<(usize, usize
 ///    * `\"…\"` (the quote itself escaped by one backslash, as inside an
 ///      outer string): up to the next `"` with exactly one backslash before
 ///      it, a line break or the end.
-///    * `'…'`: up to the last `'` on the line, or to the end of the line when
-///      there is none, because a value may itself contain an apostrophe. If it
-///      contains `/` or `\` it takes at least what `path_end` takes.
+///    * `'…'`: only resume after an unambiguous closing quote. If another
+///      quote or a path separator makes the boundary unclear, drop the remainder.
 ///
 ///    The quotes stay.
 /// 2. After `cookie`: the rest of the line, because one header carries several
@@ -826,12 +859,27 @@ fn secret_value(scalars: &[char], lines: &Lines, start: usize, key: &str) -> (us
     let mut end = token_end(inner);
     if key == "authorization" && end > inner {
         let second = find_from(scalars, end, |scalar| !scalar.is_whitespace());
-        if second > end && token_end(second) > second {
-            end = token_end(second);
+        if second > end {
+            if secret_header_at(scalars, second) {
+                return (start, end);
+            }
+            let second_end = token_end(second);
+            if second_end > second {
+                // A quoted credential or a field assignment must not be split
+                // in the middle, leaving its remaining words in the report.
+                let following = find_from(scalars, second_end, |c| !c.is_whitespace());
+                let ambiguous = scalars[second..second_end].iter().any(|c| matches!(c, '"' | '\'' | ':' | '='))
+                    || matches!(scalars.get(following), Some(':' | '='));
+                if ambiguous { return (start, scalars.len()); }
+                end = second_end;
+            }
         }
     }
     if has_path_separator(&scalars[inner..end]) {
-        end = end.max(path_end(scalars, inner));
+        let path = path_end(scalars, inner);
+        if path > end {
+            end = if key == "authorization" { scalars.len() } else { path };
+        }
     }
     (start, end)
 }
@@ -871,15 +919,15 @@ fn quoted_value(scalars: &[char], lines: &Lines, open: usize) -> Option<(usize, 
         }
         Some('\'') if !escaped => {
             let start = quote + 1;
-            let mut end = match lines.last_apostrophe[start] {
-                Some(close) if close >= start => close,
-                _ => lines.end[start],
-            };
-            // The closing quote may be missing, and then the last `'` is an
-            // apostrophe inside a path.
-            if has_path_separator(&scalars[start..end]) {
-                end = end.max(path_end(scalars, start));
-            }
+            let line = lines.end[start];
+            let close = (start..line).find(|&i| scalars[i] == '\'' && !(i > start
+                && scalars[i - 1].is_ascii_alphanumeric()
+                && scalars.get(i + 1).is_some_and(char::is_ascii_alphanumeric)));
+            let end = close.filter(|&i| {
+                Some(i) == lines.last_apostrophe[start]
+                    && scalars.get(i + 1).is_none_or(|c| c.is_whitespace() || matches!(c, ',' | ';' | '&' | ')' | ']' | '}'))
+                    && !has_path_separator(&scalars[start..i])
+            }).unwrap_or(scalars.len());
             Some((start, end))
         }
         _ => None,
@@ -1233,7 +1281,7 @@ mod tests {
         }
         let cases: Vec<Case> =
             serde_json::from_str(include_str!("../tests/fixtures/crash-redaction-cases.json")).unwrap();
-        assert!(cases.len() >= 238, "the shared fixture lost cases: {}", cases.len());
+        assert!(cases.len() >= 253, "the shared fixture lost cases: {}", cases.len());
         let differing: Vec<String> = cases
             .iter()
             .filter_map(|case| {
@@ -1365,19 +1413,24 @@ mod tests {
                 .min()
                 .unwrap()
         };
-        for unit in [
-            "a://b<", "file:x<", "zz://q`", "password=\"\" ", "data:x\n", "/a: ", " \\a", "a:", "'password'", "token='x ", "C:\\a\" ", "a@b-", "a.b@", "Pin", "~a", "pin=a( ", "'pin')",
-        ] {
-            let small = fastest(&repeated(unit, MAX_REDACTION_INPUT_CHARS));
-            let large = fastest(&repeated(unit, MAX_REDACTION_INPUT_CHARS * 4));
-            // Four times the input takes about four times as long when linear
-            // and sixteen times when quadratic. The floor absorbs timer noise.
+        let check = |unit: &str, small: Vec<char>, large: Vec<char>| {
+            let small = fastest(&small);
+            let large = fastest(&large);
+            // Four times the input distinguishes linear from quadratic work.
+            // The floor absorbs timer noise.
             let allowed = small.max(std::time::Duration::from_millis(5)) * 10;
             assert!(large <= allowed, "{unit:?}: {small:?} for the bound, {large:?} for four times as much");
             // Generous for a shared, unoptimised test build; the quadratic
             // version needed 400 ms to 1 s here.
             assert!(small < std::time::Duration::from_millis(300), "{unit:?}: {small:?}");
+        };
+        for unit in [
+            "a://b<", "file:x<", "zz://q`", "password=\"\" ", "data:x\n", "/a: ", " \\a", "a:", "'password'", "token='x ", "C:\\a\" ", "a@b-", "a.b@", "Pin", "~a", "pin=a( ", "'pin')",
+        ] {
+            check(unit, repeated(unit, MAX_REDACTION_INPUT_CHARS), repeated(unit, MAX_REDACTION_INPUT_CHARS * 4));
         }
+        let rejected = |n: usize| format!("{}{}error", "Pin".repeat(n), " ".repeat(n * 3)).chars().collect();
+        check("rejected camelCase", rejected(5_000), rejected(20_000));
     }
 
     #[test]

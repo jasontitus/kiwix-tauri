@@ -8,6 +8,7 @@
 #![cfg_attr(unix, forbid(unsafe_code))]
 use crate::{
     archive::Archive,
+    integrity::{ContentIdentity, FileIdentity},
     store::{Book, Store},
 };
 use cap_fs_ext::{DirExt, FollowSymlinks, MetadataExt, OpenOptionsFollowExt};
@@ -45,6 +46,7 @@ thread_local! {
     /// staged-delete restore path can be exercised without a second volume.
     /// Per thread, so tests running in parallel cannot take each other's.
     static MOVE_FAILURE_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static BEFORE_DELETE_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     /// Test-only: the free space this thread sees on every volume, so the
     /// space check can be exercised without filling a disk.
     static FREE_SPACE_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
@@ -82,7 +84,7 @@ impl FileStamp {
             // An exclusive move on a filesystem without RENAME_NOREPLACE that
             // was interrupted leaves the file a second, hidden name.
             if cfg!(any(target_os = "linux", target_os = "android")) && metadata.is_file() {
-                return Err(format!("{HARD_LINKED}. If an earlier move or delete of this archive was interrupted, a hidden second name for the file (.kiwix-renamed-…) may be left in the archive's folder, or in the folder it was last moved from; delete that hidden entry and try again"));
+                return Err(format!("{HARD_LINKED}. If an earlier move was interrupted, also check its old and new folders, including entry inside a hidden .kiwix-renamed-… folder. Verify which name to keep before removing an extra link and trying again"));
             }
             return Err(HARD_LINKED.into());
         }
@@ -825,7 +827,7 @@ fn deletion_staging_prefix(trash: bool) -> &'static str {
 /// before irreversible deletion restores files with exclusive renames; failures
 /// after staging report the recovery directory, never erase unknown files.
 pub fn delete_book(book: &Book, trash: bool) -> Result<(), String> {
-    delete_book_impl(book, trash, None)
+    delete_book_impl(book, trash, None, None)
 }
 
 /// Acquisition cleanup must prove ownership of the exact captured files, not
@@ -835,13 +837,54 @@ pub(crate) fn delete_book_with_ownership(
     trash: bool,
     ownership: &[(PathBuf, crate::torrent::CleanupEntry)],
 ) -> Result<(), String> {
-    delete_book_impl(book, trash, Some(ownership))
+    delete_book_impl(book, trash, Some(ownership), None)
+}
+
+const ORIGINAL_CHANGED: &str = "The retained original archive changed since this update, so Kiwix did not delete it. Delete the file yourself if you no longer need it, then choose this again";
+
+pub(crate) fn delete_edition_original(
+    book: &Book, trash: bool, expected: &ContentIdentity, restored: &mut Option<ContentIdentity>,
+) -> Result<(), String> {
+    *restored = None;
+    delete_book_impl(book, trash, None, Some((expected.clone(), restored)))
+}
+
+fn check_edition_parts(directory: &Directory, parts: &[(String, FileStamp)], expected: &ContentIdentity) -> Result<(), String> {
+    if parts.len() != expected.0.len() {
+        return Err(ORIGINAL_CHANGED.into());
+    }
+    for ((name, _), part) in parts.iter().zip(&expected.0) {
+        if &FileIdentity::from_handle(&directory.open_file(name)?)? != part {
+            return Err(ORIGINAL_CHANGED.into());
+        }
+    }
+    directory.unchanged()
+}
+
+/// Advance the edition's change clock only across this particular rename.
+/// Pin the pre-rename object until its new name and its handle are both checked.
+fn move_delete_part(
+    from: &Directory, name: &str, to: &Directory, proof: Option<&mut FileIdentity>,
+) -> Result<(), String> {
+    let Some(proof) = proof else { return move_exclusive(from, name, to, name); };
+    let file = from.open_file(name)?;
+    if FileIdentity::from_handle(&file)? != *proof { return Err(ORIGINAL_CHANGED.into()); }
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_DELETE_CAPTURE.take() { hook(); }
+    move_exclusive(from, name, to, name)?;
+    let after = FileIdentity::from_handle(&file)?;
+    if !after.same_after_rename(proof) || FileIdentity::from_handle(&to.open_file(name)?)? != after {
+        return Err(ORIGINAL_CHANGED.into());
+    }
+    *proof = after;
+    Ok(())
 }
 
 fn delete_book_impl(
     book: &Book,
     trash: bool,
     ownership: Option<&[(PathBuf, crate::torrent::CleanupEntry)]>,
+    mut edition: Option<(ContentIdentity, &mut Option<ContentIdentity>)>,
 ) -> Result<(), String> {
     #[cfg(mobile)]
     if trash {
@@ -855,6 +898,9 @@ fn delete_book_impl(
     let working_directory = source.path.to_str().ok_or("Archive directory must be valid Unicode")?;
     let primary = archive_basename(path)?;
     let parts = verified_parts(&source, &primary, &book.metadata.id)?;
+    if let Some((expected, _)) = &edition {
+        check_edition_parts(&source, &parts, expected)?;
+    }
     if let Some(ownership) = ownership {
         for (part, _) in &parts {
             let original = source.path.join(part);
@@ -876,19 +922,21 @@ fn delete_book_impl(
     let mut staging_slot = Some(staging);
     let result = (|| {
         let staging = staging_slot.as_ref().ok_or("Deletion staging capability unavailable")?;
-        for (name, stamp) in &parts {
+        for (index, (name, stamp)) in parts.iter().enumerate() {
             source.unchanged()?;
             if source.stamp(name)? != *stamp {
                 return Err("Archive part changed before deletion".into());
             }
-            move_exclusive(&source, name, staging, name)?;
+            move_delete_part(&source, name, staging, edition.as_mut().map(|(proof, _)| &mut proof.0[index]))?;
             if staging.stamp(name)? != *stamp {
                 return Err("Staged archive changed identity".into());
             }
         }
         source.sync()?;
         staging.sync()?;
-        verified_parts(staging, &primary, &book.metadata.id)?;
+        if verified_parts(staging, &primary, &book.metadata.id)? != parts {
+            return Err("Staged archive changed identity".into());
+        }
         if let Some(ownership) = ownership {
             for (part, _) in &parts {
                 let original = source.path.join(part);
@@ -915,6 +963,9 @@ fn delete_book_impl(
         }
         staging.unchanged()?;
         source.unchanged()?;
+        if let Some((expected, _)) = &edition {
+            check_edition_parts(staging, &parts, expected)?;
+        }
         if trash {
             // Tests must never fill the developer's real Trash / Recycle Bin;
             // a test that reaches here should turn `trash_deleted_files` off.
@@ -945,9 +996,14 @@ fn delete_book_impl(
                 trash::delete(&path).map_err(|e| format!("Moving archive to Trash: {e}"))?;
             }
         } else {
-            for (name, stamp) in &parts {
+            for (index, (name, stamp)) in parts.iter().enumerate() {
                 if staging.stamp(name)? != *stamp {
                     return Err("Staged archive part changed; deletion stopped".into());
+                }
+                if let Some((expected, _)) = &edition {
+                    if FileIdentity::from_handle(&staging.open_file(name)?)? != expected.0[index] {
+                        return Err(ORIGINAL_CHANGED.into());
+                    }
                 }
                 staging.dir.remove_file(name).map_err(err)?;
             }
@@ -970,9 +1026,10 @@ fn delete_book_impl(
         let mut restoration = Vec::new();
         match &staging {
             Ok(staging) => {
-                for (part, stamp) in &parts {
+                for (index, (part, stamp)) in parts.iter().enumerate() {
                     if staging.stamp(part).as_ref() == Ok(stamp) {
-                        if let Err(error) = move_exclusive(staging, part, &source, part) {
+                        if let Err(error) = move_delete_part(staging, part, &source,
+                            edition.as_mut().map(|(proof, _)| &mut proof.0[index])) {
                             restoration.push(error);
                         }
                     }
@@ -981,7 +1038,7 @@ fn delete_book_impl(
             Err(error) if source.absent(&name) != Ok(true) => restoration.push(error.clone()),
             Err(_) => {}
         }
-        let _ = source.sync();
+        let synced = source.sync().is_ok();
         // Windows cannot remove a directory while its capability is open.
         #[cfg(windows)]
         drop(staging);
@@ -989,6 +1046,18 @@ fn delete_book_impl(
         // Point at the staging folder only while it can still hold something.
         if restoration.is_empty() {
             let back = parts.iter().filter(|(part, stamp)| source.stamp(part).as_ref() == Ok(stamp)).count();
+            // Return only the clocks observed on our own renames. Reopening a
+            // book here and accepting its current identity would authorize a
+            // same-UUID replacement or a rewrite that restored its mtime.
+            if back == parts.len() && synced {
+                if let Some((proof, restored)) = edition {
+                    if verified_parts(&source, &primary, &book.metadata.id).as_ref() == Ok(&parts)
+                        && check_edition_parts(&source, &parts, &proof).is_ok()
+                    {
+                        *restored = Some(proof);
+                    }
+                }
+            }
             if back == parts.len() || source.absent(&name) == Ok(true) {
                 return Err(settled_delete_failure(&error, back, parts.len(), trash));
             }

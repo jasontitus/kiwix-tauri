@@ -288,6 +288,34 @@
     "expected": "password='[redacted]' user=bob"
   },
   {
+    "input": "{'token': 'first', 'pin': 1234}",
+    "expected": "{'token': '[redacted]"
+  },
+  {
+    "input": "password='old' password=O'Brien42",
+    "expected": "password='[redacted]"
+  },
+  {
+    "input": "pin='O'Brien42' status=failed",
+    "expected": "pin='[redacted]' status=failed"
+  },
+  {
+    "input": "token='O'Brien42\nnext",
+    "expected": "token='[redacted]"
+  },
+  {
+    "input": "token='dogs' private notes' failed\nnext",
+    "expected": "token='[redacted]"
+  },
+  {
+    "input": "password='/vault/file' pin: 1234\nnext",
+    "expected": "password='[redacted]"
+  },
+  {
+    "input": "{'token': 'first', 'pin':\n  1234}",
+    "expected": "{'token': '[redacted]"
+  },
+  {
     "input": "token=\"abc def\" next",
     "expected": "token=\"[redacted]\" next"
   },
@@ -314,6 +342,38 @@
   {
     "input": "Authorization: Basic dXNlcjpwYXNz next",
     "expected": "Authorization: [redacted] next"
+  },
+  {
+    "input": "Authorization: abc123\nCookie: sid=private123",
+    "expected": "Authorization: [redacted] Cookie: [redacted]"
+  },
+  {
+    "input": "Authorization: abc123\r\nSet-Cookie: sid=private; other=value\r\nX-API-Key: key",
+    "expected": "Authorization: [redacted] Set-Cookie: [redacted] X-API-Key: [redacted]"
+  },
+  {
+    "input": "Authorization:\r\nCookie : sid=private; another=value\nnext",
+    "expected": "Authorization: Cookie : [redacted] next"
+  },
+  {
+    "input": "Authorization: Basic\n Cookie:sid=private; another=value\nnext",
+    "expected": "Authorization: [redacted] Cookie:[redacted] next"
+  },
+  {
+    "input": "Authorization: abc123 Cookie: sid=private; another=value",
+    "expected": "Authorization: [redacted] Cookie: [redacted]"
+  },
+  {
+    "input": "Authorization: abc123 password = 'two words'\nnext",
+    "expected": "Authorization: [redacted]"
+  },
+  {
+    "input": "Authorization: Bearer \"two words\"\nnext",
+    "expected": "Authorization: [redacted]"
+  },
+  {
+    "input": "Authorization: abc123 password =\n 'two words'",
+    "expected": "Authorization: [redacted]"
   },
   {
     "input": "bearer abc.def.ghi",

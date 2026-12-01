@@ -1878,7 +1878,9 @@ impl TorrentManager {
         let mut expected = HashMap::new();
         let mut total = 0u64;
         let mut space_files = Vec::new();
-        for details in listed.info.iter_file_details() {
+        let lengths = listed.info.lengths();
+        for file in listed.info.iter_file_details_ext() {
+            let details = file.details;
             if details.attrs().symlink || details.symlink_path.is_some() {
                 return Err("Torrent symlink entries are not permitted".into());
             }
@@ -1890,6 +1892,9 @@ impl TorrentManager {
             // Torrent totals can exceed FAT's limit when each real output fits.
             // Check staging and the separate publication volume per file before
             // the engine can create, resize or write any torrent payload.
+            if details.attrs().padding && is_zim(&path) {
+                return Err("Torrent marks an archive as padding instead of payload".into());
+            }
             if !details.attrs().padding {
                 space_files.push(SpaceFile { path: path.clone(), size: details.len });
                 let staging_file = record.staging.join(&path);
@@ -1901,6 +1906,8 @@ impl TorrentManager {
                 )
                 .map_err(|e| format!("Cannot stage {}: {e}", path.display()))?;
                 if is_zim(&path) {
+                    check_archive_piece_layout(file.offset, details.len, &file.pieces,
+                        u64::from(lengths.default_piece_length()), lengths.total_length()).map_err(display)?;
                     crate::storage::check_file_size(&record.directory, details.len)
                         .map_err(|e| format!("Cannot publish {}: {e}", path.display()))?;
                 }

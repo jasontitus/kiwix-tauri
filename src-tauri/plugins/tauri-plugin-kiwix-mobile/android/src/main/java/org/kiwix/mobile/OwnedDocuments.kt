@@ -167,6 +167,7 @@ internal class OwnedDocuments(
     private val context: Context,
     destination: String,
     private val cancellation: CancellationSignal,
+    private val onCopied: ((File, android.system.StructStat) -> Unit)? = null,
     private val progress: (Long, String) -> Unit
 ) {
     val root = ownedPath(context, destination)
@@ -307,6 +308,7 @@ internal class OwnedDocuments(
                         try { output.fd.sync() } catch (error: IOException) {
                             throw NativeDocumentError("STAGING_DURABILITY_ERROR", error)
                         }
+                        onCopied?.invoke(target, Os.fstat(fd))
                     }
                 } finally { Os.close(fd) }
             }
@@ -315,7 +317,7 @@ internal class OwnedDocuments(
             reportedBytes = bytes
             progress(bytes, target.path)
         }
-        paths.add(target.path)
+        if (onCopied == null) paths.add(target.path)
     }
 
     private fun finish() {

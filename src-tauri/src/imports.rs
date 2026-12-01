@@ -48,16 +48,29 @@ pub(crate) fn load_book(path: &str, managed: bool, verify: bool) -> Result<Book,
     load_book_inner(path, managed, verify, None)
 }
 
-/// `load_book` whose verification stops at the next bounded read once `cancel`
-/// fires. The caller decides what a cancelled error means: this returns the
-/// reader's own error text, never a claim that the file is damaged.
+/// Verify the retained files, returning the identity that bounded that checksum.
+/// A later metadata-only open of the same UUID is not verification evidence.
 pub(crate) fn load_book_cancellable(
     path: &str,
     managed: bool,
-    verify: bool,
     cancel: &CancellationToken,
-) -> Result<Book, String> {
-    load_book_inner(path, managed, verify, Some(cancel)).map_err(|error| {
+) -> Result<(Book, Option<crate::integrity::ContentIdentity>), String> {
+    (|| {
+        let (canonical, archive) = open_archive(path)?;
+        let before = archive.content_identity().ok();
+        check_archive(&archive, Some(cancel))?;
+        let book = book_metadata(canonical, &archive, managed, Some(cancel))?;
+        // A valid legacy path or filesystem may not support receipt evidence.
+        // Admission still requires the checksum above; only reuse is optional.
+        let identity = match (before, archive.content_identity().ok(), crate::library_files::archive_content_identity(&book).ok()) {
+            (Some(before), Some(after), current) if before != after || current.as_ref().is_some_and(|current| current != &before) => {
+                return Err("Archive changed during verification; retry the import".into());
+            }
+            (Some(before), Some(_), Some(_)) => Some(before),
+            _ => None,
+        };
+        Ok((book, identity))
+    })().map_err(|error| {
         if cancel.is_cancelled() { IMPORT_CANCELLED.to_owned() } else { error }
     })
 }
@@ -68,6 +81,12 @@ pub(crate) const IMPORT_CANCELLED: &str =
     "Import cancelled because Kiwix closed, moved to the background, or switched privacy mode. Add the archive again to import it.";
 
 fn load_book_inner(path: &str, managed: bool, verify: bool, cancel: Option<&CancellationToken>) -> Result<Book, String> {
+    let (canonical, archive) = open_archive(path)?;
+    if verify { check_archive(&archive, cancel)?; }
+    book_metadata(canonical, &archive, managed, cancel)
+}
+
+fn open_archive(path: &str) -> Result<(std::path::PathBuf, Archive), String> {
     let canonical = std::fs::canonicalize(path).map_err(|failure| {
         crate::archive::archive_open_error(
             std::path::Path::new(path),
@@ -75,17 +94,18 @@ fn load_book_inner(path: &str, managed: bool, verify: bool, cancel: Option<&Canc
         )
     })?;
     let archive = Archive::open(&canonical)?;
-    if verify {
-        let intact = match cancel {
-            Some(token) => archive.check_integrity_cancellable(token, |_, _| {}),
-            None => archive.check_integrity(),
-        }.map_err(crate::archive::integrity_failure)?;
-        if !intact {
-            // One sentence for both downloaded and manually chosen archives:
-            // the failure must say the file was refused, not that it was added.
-            return Err(crate::archive::CORRUPT_ARCHIVE.into());
-        }
-    }
+    Ok((canonical, archive))
+}
+
+fn check_archive(archive: &Archive, cancel: Option<&CancellationToken>) -> Result<(), String> {
+    let intact = match cancel {
+        Some(token) => archive.check_integrity_cancellable(token, |_, _| {}),
+        None => archive.check_integrity(),
+    }.map_err(crate::archive::integrity_failure)?;
+    if intact { Ok(()) } else { Err(crate::archive::CORRUPT_ARCHIVE.into()) }
+}
+
+fn book_metadata(canonical: std::path::PathBuf, archive: &Archive, managed: bool, cancel: Option<&CancellationToken>) -> Result<Book, String> {
     Ok(Book {
         metadata: match cancel {
             Some(token) => archive.metadata_cancellable(token)?,

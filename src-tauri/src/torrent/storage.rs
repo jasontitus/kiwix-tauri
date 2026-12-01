@@ -42,6 +42,25 @@ pub(super) struct PieceReceipt {
     pieces: Vec<[u8; 20]>,
 }
 
+/// An independently verifiable file starts at a piece boundary and either
+/// ends at one or owns the final short piece. Used at listing and engine init.
+pub(super) fn check_archive_piece_layout(
+    offset: u64, size: u64, pieces: &std::ops::Range<u32>, piece_length: u64, total: u64,
+) -> anyhow::Result<()> {
+    let end = offset.checked_add(size).context("Torrent archive size overflow")?;
+    if piece_length == 0 || size == 0 || end > total {
+        bail!("Torrent archive has no verifiable pieces");
+    }
+    if !offset.is_multiple_of(piece_length)
+        || (!end.is_multiple_of(piece_length) && end != total)
+        || u64::from(pieces.start) != offset / piece_length
+        || pieces.len() as u64 != size.div_ceil(piece_length)
+    {
+        bail!("This torrent stores its archives in pieces shared with other files, so Kiwix cannot verify them. Download the archive directly instead");
+    }
+    Ok(())
+}
+
 impl PieceReceipt {
     fn for_file(
         metadata: &TorrentMetadata,
@@ -49,20 +68,7 @@ impl PieceReceipt {
     ) -> anyhow::Result<Self> {
         let lengths = metadata.lengths();
         let piece_length = u64::from(lengths.default_piece_length());
-        let end = info
-            .offset_in_torrent
-            .checked_add(info.len)
-            .context("Torrent archive size overflow")?;
-        if piece_length == 0 || info.len == 0 || end > lengths.total_length() {
-            bail!("Torrent archive has no verifiable pieces");
-        }
-        if !info.offset_in_torrent.is_multiple_of(piece_length)
-            || (!end.is_multiple_of(piece_length) && end != lengths.total_length())
-            || u64::from(info.piece_range.start) != info.offset_in_torrent / piece_length
-            || info.piece_range.len() as u64 != info.len.div_ceil(piece_length)
-        {
-            bail!("This torrent stores its archives in pieces shared with other files, so Kiwix cannot verify them. Download the archive directly instead");
-        }
+        check_archive_piece_layout(info.offset_in_torrent, info.len, &info.piece_range, piece_length, lengths.total_length())?;
         let hashes = metadata.info.info().pieces.as_ref();
         let start = info.piece_range.start as usize;
         let count = info.piece_range.len();

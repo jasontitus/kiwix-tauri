@@ -1331,7 +1331,10 @@ fn a_failed_trash_names_a_recovery_folder_only_while_one_exists() {
     let book = split_fixture(&root);
     // The Trash is refused under test after both parts were staged, so the
     // delete restores them. Nothing is retained anywhere else.
-    let error = delete_book(&book, true).unwrap_err();
+    let expected = archive_content_identity(&book).unwrap();
+    let mut restored = None;
+    let error = delete_edition_original(&book, true, &expected, &mut restored).unwrap_err();
+    assert_eq!(restored.as_ref(), Some(&archive_content_identity(&book).unwrap()));
     assert!(error.contains("Moving archive to Trash"), "{error}");
     assert!(error.contains("The archive was left where it is"), "{error}");
     assert!(!error.contains("recoverable at"), "{error}");
@@ -1339,13 +1342,37 @@ fn a_failed_trash_names_a_recovery_folder_only_while_one_exists() {
     assert!(Archive::open(Path::new(&book.path)).unwrap().check_integrity().unwrap());
     // When a part cannot be put back, the folder that still holds it is named.
     MOVE_FAILURE_AT.set(Some(3));
-    let error = delete_book(&book, true).unwrap_err();
+    let expected = restored.clone().unwrap();
+    let error = delete_edition_original(&book, true, &expected, &mut restored).unwrap_err();
+    assert!(restored.is_none(), "an incomplete cohort must not renew the transaction");
     assert!(error.contains("recoverable at"), "{error}");
     let names = directory_names(&root.0);
     let staging = names.iter().find(|name| name.starts_with("kiwix-deleted-")).expect("visible staging folder");
     assert!(error.contains(staging.as_str()), "{error}");
     assert_eq!(directory_names(&root.0.join(staging)), ["download.zimaa"]);
     assert_eq!(names.len(), 2, "{names:?}");
+}
+
+#[test]
+fn edition_deletion_never_authorizes_a_same_uuid_replacement_during_capture() {
+    let root = Temp::new();
+    let book = single_fixture(&root, "original.zim");
+    let expected = archive_content_identity(&book).unwrap();
+    let path = PathBuf::from(&book.path);
+    let saved = root.0.join("retained.zim");
+    let other = root.0.join("replacement.zim");
+    std::fs::copy(&path, &other).unwrap(); // Same UUID, size and checksum, different object.
+    BEFORE_DELETE_CAPTURE.set(Some(Box::new(move || {
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+    })));
+    let mut proof = None;
+    let error = delete_edition_original(&book, false, &expected, &mut proof).unwrap_err();
+    assert!(proof.is_none());
+    assert!(error.contains("recoverable at"), "{error}");
+    let stage = directory_names(&root.0).into_iter().find(|n| n.starts_with(".kiwix-delete-")).unwrap();
+    assert_eq!(std::fs::read(root.0.join(stage).join("original.zim")).unwrap(),
+        std::fs::read(root.0.join("retained.zim")).unwrap());
 }
 
 #[test]
@@ -1722,14 +1749,17 @@ fn a_foreign_file_at_an_unpublished_part_name_does_not_block_abandoning() {
 fn a_hard_linked_archive_refusal_points_at_a_leftover_hidden_name() {
     let root = Temp::new();
     let book = single_fixture(&root, "book.zim");
-    std::fs::hard_link(&book.path, root.0.join(".kiwix-renamed-1-2")).unwrap();
+    let slot = root.0.join(".kiwix-renamed-1-2");
+    std::fs::create_dir(&slot).unwrap();
+    std::fs::hard_link(&book.path, slot.join("entry")).unwrap();
     for error in [delete_book(&book, false).unwrap_err(), archive_files(&book).unwrap_err()] {
         assert!(error.contains("without hard links"), "{error}");
         assert!(error.contains(".kiwix-renamed-"), "{error}");
     }
     assert_eq!(directory_names(&root.0), [".kiwix-renamed-1-2", "book.zim"]);
     // Removing the hidden entry is all it takes.
-    std::fs::remove_file(root.0.join(".kiwix-renamed-1-2")).unwrap();
+    std::fs::remove_file(slot.join("entry")).unwrap();
+    std::fs::remove_dir(slot).unwrap();
     delete_book(&book, false).unwrap();
     assert!(directory_names(&root.0).is_empty());
 }

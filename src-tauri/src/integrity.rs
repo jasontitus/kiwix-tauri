@@ -27,16 +27,24 @@ impl std::io::Write for Sha256Writer<'_> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileIdentity {
-    device: u64,
-    inode: u64,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
     size: u64,
     modified_ns: String,
     changed: String,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct ContentIdentity(Vec<FileIdentity>);
+pub struct ContentIdentity(pub(crate) Vec<FileIdentity>);
 impl ContentIdentity {
+    /// A whole-second or absent Unix change clock cannot rule out an in-place
+    /// rewrite and restored mtime between two manual imports.
+    #[cfg(unix)]
+    pub(crate) fn supports_import_reuse(&self) -> bool {
+        !self.0.is_empty() && self.0.iter().all(|file| file.inode != 0
+            && file.changed.split_once(':').is_some_and(|(_, nanos)| nanos != "0"))
+    }
+
     pub(crate) fn from_files(files: &[(String, std::fs::File)]) -> Result<Self, String> {
         Self::from_handles(files.iter().map(|(_, file)| file))
     }
@@ -44,32 +52,36 @@ impl ContentIdentity {
     pub(crate) fn from_handles<'a>(
         files: impl ExactSizeIterator<Item = &'a std::fs::File>,
     ) -> Result<Self, String> {
+        files.map(FileIdentity::from_handle).collect::<Result<_, _>>().map(Self)
+    }
+}
+impl FileIdentity {
+    pub(crate) fn from_handle(file: &std::fs::File) -> Result<Self, String> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let mut parts = Vec::with_capacity(files.len());
-        for file in files {
-            let metadata = file.metadata().map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            let (device, inode) = (metadata.dev(), metadata.ino());
-            #[cfg(not(unix))]
-            let (device, inode) = {
-                use cap_fs_ext::MetadataExt;
-                let capability = cap_std::fs::Metadata::from_file(file).map_err(|e| e.to_string())?;
-                (capability.dev(), capability.ino())
-            };
-            let modified = metadata.modified().map_err(|e| e.to_string())?
-                .duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
-            #[cfg(unix)]
-            let changed = {
-                format!("{}:{}", metadata.ctime(), metadata.ctime_nsec())
-            };
-            #[cfg(not(unix))]
-            let changed = metadata.created().map_err(|e| e.to_string())?
-                .duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos().to_string();
-            parts.push(FileIdentity { device, inode,
-                size: metadata.len(), modified_ns: modified.to_string(), changed });
-        }
-        Ok(Self(parts))
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        let (device, inode) = (metadata.dev(), metadata.ino());
+        #[cfg(not(unix))]
+        let (device, inode) = {
+            use cap_fs_ext::MetadataExt;
+            let capability = cap_std::fs::Metadata::from_file(file).map_err(|e| e.to_string())?;
+            (capability.dev(), capability.ino())
+        };
+        let modified = metadata.modified().map_err(|e| e.to_string())?
+            .duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos();
+        #[cfg(unix)]
+        let changed = format!("{}:{}", metadata.ctime(), metadata.ctime_nsec());
+        #[cfg(not(unix))]
+        let changed = metadata.created().map_err(|e| e.to_string())?
+            .duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_nanos().to_string();
+        Ok(Self { device, inode, size: metadata.len(), modified_ns: modified.to_string(), changed })
+    }
+
+    /// Only the Unix change clock may advance across our own verified rename.
+    pub(crate) fn same_after_rename(&self, before: &Self) -> bool {
+        self.device == before.device && self.inode == before.inode && self.size == before.size
+            && self.modified_ns == before.modified_ns && (cfg!(unix) || self.changed == before.changed)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

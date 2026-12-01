@@ -99,7 +99,7 @@ final class CrashCapturePolicyTests: XCTestCase {
       #endif
     }
     let cases = try JSONDecoder().decode([Case].self, from: data)
-    XCTAssertGreaterThanOrEqual(cases.count, 238, "The shared fixture lost cases")
+    XCTAssertGreaterThanOrEqual(cases.count, 253, "The shared fixture lost cases")
     for item in cases {
       let actual = CrashIntake.redact(item.input)
       // Compared as scalars: `String ==` treats canonically equivalent text
@@ -192,11 +192,9 @@ final class CrashCapturePolicyTests: XCTestCase {
       "a@", "@a.", "x@y.zz ", "@.-", "~a", "tokenAb ", "passwordHash", "1://a ",
       "pin=Some( ", "pin=a(\n", "\"pin\")", "'pin'))))",
     ]
-    for unit in units {
-      // Whole units only, so the bound does not drop a partial one.
-      let length = unit.unicodeScalars.count
-      let quarter = fastest(String(repeating: unit, count: CrashRedaction.maxInput / 4 / length))
-      let full = fastest(String(repeating: unit, count: CrashRedaction.maxInput / length))
+    func check(_ unit: String, _ small: String, _ large: String) {
+      let quarter = fastest(small)
+      let full = fastest(large)
       // Four times the input takes about four times as long when linear and
       // sixteen times when quadratic. The floor absorbs timer noise.
       XCTAssertLessThanOrEqual(full, max(quarter, 0.005) * 10,
@@ -204,6 +202,15 @@ final class CrashCapturePolicyTests: XCTestCase {
       // Generous for an unoptimized build on a busy machine.
       XCTAssertLessThan(full, 2, unit.debugDescription)
     }
+    for unit in units {
+      let length = unit.unicodeScalars.count
+      check(unit, String(repeating: unit, count: CrashRedaction.maxInput / 4 / length),
+        String(repeating: unit, count: CrashRedaction.maxInput / length))
+    }
+    func rejected(_ n: Int) -> String {
+      String(repeating: "Pin", count: n) + String(repeating: " ", count: n * 3) + "error"
+    }
+    check("rejected camelCase", rejected(1_250), rejected(5_000))
   }
 
   /// A frame keeps its spacing and its symbol: steps 1 to 5 only.

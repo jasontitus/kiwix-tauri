@@ -29,7 +29,7 @@ class CrashRedactionTest {
     @Test
     fun redactionMatchesTheCanonicalCasesSharedWithRustAndSwift() {
         val cases = ObjectMapper().readTree(fixture())
-        assertTrue("the shared fixture lost cases: ${cases.size()}", cases.isArray && cases.size() >= 238)
+        assertTrue("the shared fixture lost cases: ${cases.size()}", cases.isArray && cases.size() >= 253)
         val differing = ArrayList<String>()
         for (case in cases) {
             val names = case.fieldNames().asSequence().toList().sorted()
@@ -83,6 +83,18 @@ class CrashRedactionTest {
         // What lies beyond the bound is never read, so it cannot be kept either.
         assertEquals("x ".repeat(limit / 2),
             CrashRedaction.redactLine("x ".repeat(limit / 2) + "/storage/emulated/0/My Books/a.zim"))
+    }
+
+    @Test
+    fun boundedDecoderReadsAtMostOneLookaheadCodePoint() {
+        val prefix = "\uD83D\uDE00".repeat(CrashRedaction.MAX_INPUT + 1)
+        val text = object : CharSequence {
+            override val length = prefix.length * 4
+            // Access to any UTF-16 unit beyond the lookahead pair fails.
+            override fun get(index: Int) = prefix[index]
+            override fun subSequence(startIndex: Int, endIndex: Int): CharSequence = error("Unexpected slice")
+        }
+        assertTrue(CrashRedaction.bounded(text).isEmpty())
     }
 
     @Test
@@ -170,9 +182,9 @@ class CrashRedactionTest {
         }
         // Let the JIT compile the steps before anything is measured.
         for (unit in units) repeat(3) { CrashRedaction.unboundedStepsForTiming(repeated(unit, CrashRedaction.MAX_INPUT)) }
-        for (unit in units) {
-            val small = fastest(repeated(unit, CrashRedaction.MAX_INPUT))
-            val large = fastest(repeated(unit, CrashRedaction.MAX_INPUT * 4))
+        fun check(unit: String, smallText: String, largeText: String) {
+            val small = fastest(smallText)
+            val large = fastest(largeText)
             // Four times the input takes about four times as long when linear and
             // sixteen times when quadratic. The floor absorbs timer noise.
             val allowed = maxOf(small, 5_000_000L) * 10
@@ -181,6 +193,9 @@ class CrashRedactionTest {
             // Generous for a shared machine; a quadratic step needs far longer.
             assertTrue("$unit: ${small / 1_000_000} ms at the bound", small < 300_000_000L)
         }
+        for (unit in units) check(unit, repeated(unit, CrashRedaction.MAX_INPUT), repeated(unit, CrashRedaction.MAX_INPUT * 4))
+        fun rejected(n: Int) = "Pin".repeat(n) + " ".repeat(n * 3) + "error"
+        check("rejected camelCase", rejected(5_000), rejected(20_000))
     }
 
     @Test

@@ -1089,11 +1089,26 @@ impl Service {
         }
         Ok(true)
     }
-    async fn mobile_import_batch(self: &Arc<Self>,paths:Vec<String>,receipt:Option<String>,label:&str)->Result<Value,String> {
-        self.normal_writable()?;
-        let paths=crate::library_files::mobile_primary_archives(paths)?;
-        if paths.is_empty() {return Err("Incoming batch contains no complete archive".into());}
-        let result=self.admit_intake_batch(paths,receipt,label).await?;
+    async fn mobile_import_batch(self: &Arc<Self>, mut attempt: IntakeAttempt, copies: Vec<crate::torrent::NativeCopyReceipt>,
+        receipt: Option<String>, label: &str) -> Result<Value, String> {
+        let store = self.store.clone();
+        let (attempt, paths) = blocking(move || {
+            let selection = attempt.capture(&copies).and_then(|()| copies.into_iter()
+                .map(|copy| copy.path.into_os_string().into_string().map_err(|_| "Invalid native staging path".to_owned()))
+                .collect::<Result<Vec<_>, _>>()).and_then(|paths| {
+                crate::library_files::mobile_import_paths(&attempt.root, paths.iter().map(String::as_str))?;
+                crate::library_files::mobile_primary_archives(paths)
+            })
+                .and_then(|paths| if paths.is_empty() { Err("Incoming batch contains no complete archive".into()) } else { Ok(paths) });
+            match selection {
+                Ok(paths) => Ok((attempt, paths)),
+                Err(error) => match attempt.discard(&store, None) {
+                    Ok(()) => Err(error),
+                    Err(cleanup) => Err(format!("{error}; removing staged copies: {cleanup}")),
+                }
+            }
+        }).await?;
+        let result=self.admit_intake_batch(paths,attempt,receipt,label).await?;
         if result.get("errors").and_then(Value::as_array).is_some_and(|errors|errors.is_empty()) {
             let service=self.clone();
             blocking(move || service.mobile_apply_archive_backup()).await?;
@@ -1304,21 +1319,26 @@ impl Service {
                     return Ok(json!({"books":[],"errors":[]}));
                 }
                 let root = self.mobile_staging()?;
+                let attempt = IntakeAttempt::new(root.clone())?;
                 let response = match self.mobile_documents("copyIncomingArchives",json!({"uris":uris,"destinationDirectory":root,"labels":self.mobile_labels("Import a managed copy")?})).await {
                     Ok(response) => response,
                     Err(error) => {
                         // As above: only this attempt's empty directory is removed.
-                        let _ = std::fs::remove_dir(&root);
+                        let _ = attempt.dir.remove_open_dir();
                         if error.contains("ACTIVITY_RECREATED") {
                             self.note_startup_warning(crate::user_error::plain(&error));
                         }
                         return Err(error);
                     }
                 };
-                if response.get("cancelled").and_then(Value::as_bool).ok_or("Native import did not return cancellation state")? { return Ok(json!({"books":[],"errors":[]})); }
-                let paths = strings(&response,"paths")?;
-                crate::library_files::mobile_import_paths(&root,paths.iter().map(String::as_str))?;
-                let result = self.mobile_import_batch(paths,receipt,label).await?;
+                if response.get("cancelled").and_then(Value::as_bool).ok_or("Native import did not return cancellation state")? {
+                    let _ = attempt.dir.remove_open_dir();
+                    return Ok(json!({"books":[],"errors":[]}));
+                }
+                #[derive(serde::Deserialize)]
+                struct CopyReply { copies: Vec<crate::torrent::NativeCopyReceipt> }
+                let reply: CopyReply = serde_json::from_value(response).map_err(|e| format!("Invalid native copy handoff: {e}"))?;
+                let result = self.mobile_import_batch(attempt,reply.copies,receipt,label).await?;
                 if result.get("errors").and_then(Value::as_array).is_none_or(|errors|!errors.is_empty()) {
                     return Ok(result);
                 }

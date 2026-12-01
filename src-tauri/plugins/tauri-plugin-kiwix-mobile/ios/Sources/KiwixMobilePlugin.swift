@@ -56,6 +56,7 @@ private struct ImportReply: Encodable {
   let paths: [String]
   let cancelled: Bool
   let directory: String?
+  var copies: [StagedCopyReceipt]? = nil
 }
 private struct TextReply: Encodable { let text: String?; let cancelled: Bool }
 private struct CancelReply: Encodable { let cancelled: Bool }
@@ -739,7 +740,7 @@ final class KiwixMobilePlugin: Plugin, UIDocumentPickerDelegate, UIAdaptivePrese
       guard let (current, _) = self.start(invoke, kind: .archives(pick)) else { return }
       current.working = true
       self.showProgress(current)
-      self.worker.async { self.processSelection(current, urls: urls) }
+      self.worker.async { self.processSelection(current, urls: urls, reportCopies: true) }
     }
   }
   @objc public func pickLibraryDirectoryCopy(_ invoke: Invoke) throws {
@@ -860,14 +861,14 @@ final class KiwixMobilePlugin: Plugin, UIDocumentPickerDelegate, UIAdaptivePrese
     }
   }
 
-  private func processSelection(_ current: DocumentOperation, urls: [URL]) {
+  private func processSelection(_ current: DocumentOperation, urls: [URL], reportCopies: Bool = false) {
     var staging: ArchiveStaging?
     var committed = false
     do {
       try current.cancellation.check()
       switch current.kind {
       case .archives(let args), .directory(let args):
-        let destination = try ArchiveStaging(path: args.destinationDirectory)
+        let destination = try ArchiveStaging(path: args.destinationDirectory, reportCopies: reportCopies)
         staging = destination
         let update = progressCallback(current)
         var folder = false
@@ -890,7 +891,8 @@ final class KiwixMobilePlugin: Plugin, UIDocumentPickerDelegate, UIAdaptivePrese
         try current.cancellation.check()
         try destination.finish()
         committed = true
-        let reply = ImportReply(paths: destination.paths, cancelled: false, directory: folder ? destination.url.path : nil)
+        let reply = ImportReply(paths: destination.paths, cancelled: false,
+          directory: folder ? destination.url.path : nil, copies: destination.copies)
         DispatchQueue.main.async {
           // Once fsync succeeds this is an owned publication candidate; a late
           // scene cancellation must not silently discard it.

@@ -793,9 +793,11 @@ export default function Reader(props: ReaderProps) {
   useLocale();
   const { tab, books, bookmarks, settings } = props;
   const latest = useRef(props);
-  latest.current = props;
   const tabRef = useRef(tab);
-  tabRef.current = tab;
+  // A scroll-only publish updates the root session without rendering it. A
+  // reader-local render must not roll the live tab back to that same old prop.
+  if (tab !== latest.current.tab) tabRef.current = tab;
+  latest.current = props;
   const alive = useRef(true);
   const frameRef = useRef<HTMLIFrameElement>(null);
   const workspaceRef = useRef<HTMLDivElement>(null);
@@ -1162,6 +1164,7 @@ export default function Reader(props: ReaderProps) {
   const [snippetSaving, setSnippetSaving] = useState(false);
   const snippetPreference = useRef(settings.showSearchSnippets);
   const stopSearch = useCallback(() => {
+    window.clearTimeout(searchDebounce.current);
     searchSequence.current++;
     void searchRequest.current?.cancel().catch((value) =>
       latest.current.onError(value, ERROR_SITES["reader.search-cancel"]),
@@ -4493,6 +4496,7 @@ export default function Reader(props: ReaderProps) {
     }
   };
   const runSearch = async (offset = 0, requestedQuery = query) => {
+    window.clearTimeout(searchDebounce.current);
     if (latest.current.suspended || !alive.current || snippetSaving) return;
     const request = searchRequest.current;
     const privacy = capturePrivacyContext();
@@ -4541,6 +4545,9 @@ export default function Reader(props: ReaderProps) {
   // keystrokes; an unchanged completed query is not searched twice.
   useEffect(() => {
     if (panel !== "search" && tab.bookId) return;
+    // Recent queries and spelling corrections change the field and submit in
+    // one action. That edit must not arm a second search behind the first.
+    if (searchBusy) return;
     const trimmed = query.trim();
     if (!trimmed) return;
     window.clearTimeout(searchDebounce.current);
@@ -5013,16 +5020,29 @@ export default function Reader(props: ReaderProps) {
   const restricted = frame?.location.restricted === true;
   const toggleRestricted = async () => {
     const current = tabRef.current;
-    if (!current.bookId || !frame || restrictedBusy) return;
+    const source = frameRef.current?.contentWindow;
+    const sequence = openSequence.current;
+    if (!current.bookId || !frame || !source || restrictedBusy) return;
+    // Retirement is window-wide. A policy write may finish after another
+    // reader registered its own document, even in the same browsing context.
+    const ownsDocument = () => alive.current && !latest.current.suspended && latest.current.interactive &&
+      frameRef.current?.contentWindow === source && openSequence.current === sequence &&
+      activeFrame.current?.sessionId === frame.sessionId &&
+      activeFrame.current.frameId === frame.frameId &&
+      latest.current.privacyGeneration === frame.privacyGeneration &&
+      tabRef.current.id === current.id && tabRef.current.bookId === current.bookId &&
+      tabRef.current.path === current.path;
+    if (!ownsDocument()) return;
     setRestrictedBusy(true);
     try {
       const next = await setReaderRestricted(current.bookId, !restricted);
+      if (!ownsDocument()) return;
       publishTab({ ...tabRef.current, restricted: next });
       // The policy is the Content-Security-Policy of a newly served document.
       // The banner follows the frame, so it changes only with that document.
       await reopenFreshDocument();
     } catch (value) {
-      if (alive.current) report(value);
+      if (ownsDocument()) report(value);
     } finally {
       if (alive.current) setRestrictedBusy(false);
     }
@@ -5429,7 +5449,12 @@ export default function Reader(props: ReaderProps) {
             maxLength={1000}
           />
           {searchBusy ? (
-            <button type="button" onClick={invalidateSearch}>
+            <button type="button" onClick={(event) => {
+              // React reuses this node as the submit button after cancellation.
+              // Don't let the same click perform its new default action.
+              event.preventDefault();
+              invalidateSearch();
+            }}>
               {t("Cancel")}
             </button>
           ) : (

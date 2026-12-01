@@ -36,7 +36,10 @@ type Stream = {
   source: WindowProxy;
   binding: RegisteredBinding;
   documentId: string;
-  sequence: number;
+  /** Includes accepted batches still waiting for root capacity. */
+  producerSequence: number;
+  /** Already reflected in credit snapshots; only a native commit advances it. */
+  committedSequence: number;
   available: number;
   closed: boolean;
   hiding: boolean;
@@ -47,7 +50,6 @@ type Stream = {
   /** Capacity-blocked batches retained for ordered retry, not yet charged. */
   blocked: number;
   blockedBytes: number;
-  blockedSequence: number;
 };
 type QueuedBatch = { stream: Stream; batch: StorageBatch; bytes: number };
 type BlockedBatch = QueuedBatch;
@@ -298,7 +300,6 @@ function drainBlocked(): void {
     blockedBytes -= item.bytes;
     item.stream.blocked -= 1;
     item.stream.blockedBytes -= item.bytes;
-    item.stream.sequence = item.batch.sequence;
     item.stream.queued += 1;
     item.stream.queuedBytes += item.bytes;
     inFlightBytes += item.bytes;
@@ -483,6 +484,7 @@ function pump(): Promise<void> {
       if (result.status !== "committed")
         throw new Error("Invalid native storage acknowledgement");
       dequeue();
+      item.stream.committedSequence = item.batch.sequence;
       item.stream.queued -= 1;
       item.stream.queuedBytes -= item.bytes;
       inFlightBytes -= item.bytes;
@@ -614,7 +616,7 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     let stream = documentStream;
     if (
       stream &&
-      (stream.binding !== binding || message.sequence !== stream.sequence)
+      (stream.binding !== binding || message.sequence !== stream.producerSequence)
     )
       return;
     // Successor identity is independent of admission capacity: even an idle
@@ -629,7 +631,8 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
         source,
         binding,
         documentId: message.documentId,
-        sequence: message.sequence,
+        producerSequence: message.sequence,
+        committedSequence: message.sequence,
         available: SOURCE_CREDIT,
         closed: false,
         hiding: false,
@@ -638,7 +641,6 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
         queuedBytes: 0,
         blocked: 0,
         blockedBytes: 0,
-        blockedSequence: message.sequence,
       };
       streams.add(stream);
     } else if (stream.closed && !stream.failed) {
@@ -654,16 +656,10 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     binding.ready = true;
     // This watermark prevents queued pre-BFCache acknowledgements from adding
     // credit a second time after the restored document receives its snapshot.
-    let outstanding: QueuedBatch | undefined;
-    for (let index = queueHead; index < queue.length; index++)
-      if (queue[index].stream === stream) {
-        outstanding = queue[index];
-        break;
-      }
     send(stream, {
       type: "kiwix-storage-credit",
       bytes: stream.available,
-      sequence: outstanding ? outstanding.batch.sequence - 1 : stream.sequence,
+      sequence: stream.committedSequence,
     });
     for (const drain of drains.values()) {
       if (drain.source !== source || drain.binding !== binding) continue;
@@ -680,7 +676,7 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     typeof message.sequence === "number" &&
     Number.isSafeInteger(message.sequence) &&
     message.sequence >= 0 &&
-    message.sequence <= documentStream.sequence
+    message.sequence <= documentStream.producerSequence
   ) {
     // Advisory only: archive pagehide handlers and their microtasks may still
     // write. A same-origin successor ready and root fence establish completion.
@@ -723,11 +719,9 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
       return;
     }
     const { batch, bytes } = admitted;
-    const next = batch.sequence === stream.sequence + 1 && !stream.blocked;
-    const continuation = batch.sequence === stream.blockedSequence + 1;
     if (
       stream.closed ||
-      (!next && !continuation) ||
+      batch.sequence !== stream.producerSequence + 1 ||
       bytes > stream.available
     ) {
       failStream(
@@ -739,8 +733,7 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
       return;
     }
     stream.available -= bytes;
-    if (next && inFlightBytes + bytes <= ROOT_CREDIT) {
-      stream.sequence = batch.sequence;
+    if (!stream.blocked && inFlightBytes + bytes <= ROOT_CREDIT) {
       stream.queued += 1;
       stream.queuedBytes += bytes;
       inFlightBytes += bytes;
@@ -760,10 +753,10 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
       // admission order and retry as commits release root capacity.
       stream.blocked += 1;
       stream.blockedBytes += bytes;
-      stream.blockedSequence = batch.sequence;
       blockedBytes += bytes;
       blockedQueue.push({ stream, batch, bytes });
     }
+    stream.producerSequence = batch.sequence;
     void pump().catch(() => undefined);
   }
 });

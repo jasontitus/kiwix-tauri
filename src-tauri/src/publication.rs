@@ -617,7 +617,7 @@ fn native_rename_noreplace(
 }
 
 /// `linkat` without `AT_SYMLINK_FOLLOW`: a symlink source is linked itself.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 fn native_link(
     source_dir: std::os::fd::BorrowedFd<'_>,
     source: &std::ffi::CStr,
@@ -630,7 +630,7 @@ fn native_link(
 
 /// Only these mean "this filesystem cannot do an exclusive rename". Every
 /// other failure, `EEXIST` above all, is the answer and is returned as it is.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 fn exclusive_rename_unsupported(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -642,7 +642,7 @@ fn exclusive_rename_unsupported(error: &io::Error) -> bool {
 /// filesystem without `RENAME_NOREPLACE` or without hard links; `after_link`
 /// exercises the gap between publishing the new name and retiring the old one.
 /// Production monomorphizes the native calls and the empty closure in.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 fn rename_noreplace_with(
     source_dir: std::os::fd::BorrowedFd<'_>,
     source: &std::ffi::CStr,
@@ -661,7 +661,7 @@ fn rename_noreplace_with(
     exclusive_rename_fallback(source_dir, source, destination_dir, destination, link, after_link)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 fn entry_identity(
     directory: std::os::fd::BorrowedFd<'_>,
     name: &std::ffi::CStr,
@@ -676,27 +676,13 @@ fn entry_identity(
 /// Every step goes through the two retained directory descriptors and never
 /// follows a symlink in the final component.
 ///
-/// A directory is moved onto an exclusively created (`mkdir`) placeholder:
-/// `rename(2)` replaces a directory only while it is empty, so nothing but an
-/// empty directory can ever be displaced.
-///
-/// Anything else is published with `link(2)`, which is atomic and fails with
-/// `EEXIST` rather than replace. The old name is then retired without ever
-/// unlinking a checked public pathname: it is first captured by a rename to a
-/// private name in the same directory (`.kiwix-renamed-<device>-<inode>` of
-/// the published file), and only the captured entry is inspected. It is unlinked only while it is the same inode the destination
-/// name holds, so the file stays reachable there; a different entry (the
-/// source name was reused after the link) is put back under its old name.
-///
-/// A filesystem with neither exclusive rename nor hard links is refused: an
-/// `O_EXCL` placeholder followed by a plain rename could replace a file that
-/// took the placeholder's name in between.
-///
-/// A crash between the link and the unlink leaves two names for one file
-/// (the source name or the private `.kiwix-renamed-*` name); no step can leave
-/// fewer names than it found. Asking for the same move again finishes it: a
-/// destination that already is the source's inode is not a collision.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// A file is published by an exclusive hard link. Its old name is retired by
+/// capturing it into a newly created, owner-only directory on the destination
+/// side. No ordinary rename ever targets a name in the shared namespace.
+/// If capture is interrupted, the second link is `entry` in that directory.
+/// A directory itself cannot be hard-linked, and replacing even an empty
+/// directory that raced a placeholder would violate the no-overwrite contract.
+#[cfg(any(target_os = "linux", target_os = "android", all(test, unix)))]
 fn exclusive_rename_fallback(
     source_dir: std::os::fd::BorrowedFd<'_>,
     source: &std::ffi::CStr,
@@ -705,19 +691,17 @@ fn exclusive_rename_fallback(
     link: impl FnOnce(std::os::fd::BorrowedFd<'_>, &std::ffi::CStr, std::os::fd::BorrowedFd<'_>, &std::ffi::CStr) -> io::Result<()>,
     after_link: impl FnOnce(),
 ) -> io::Result<()> {
-    use rustix::fs::{AtFlags, FileType};
-    let (kind, device, inode) = entry_identity(source_dir, source)?;
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
+    use std::os::fd::AsFd;
+    let original @ (kind, device, inode) = entry_identity(source_dir, source)?;
     if kind == FileType::Directory {
-        rustix::fs::mkdirat(destination_dir, destination, rustix::fs::Mode::from_raw_mode(0o700))?;
-        return rustix::fs::renameat(source_dir, source, destination_dir, destination).map_err(|error| {
-            // Only an empty directory can be removed here; one that gained
-            // entries in the meantime is no longer the placeholder and stays.
-            let _ = rustix::fs::unlinkat(destination_dir, destination, AtFlags::REMOVEDIR);
-            if error == rustix::io::Errno::NOTEMPTY {
-                return io::Error::from_raw_os_error(libc::EEXIST);
-            }
-            io::Error::from(error)
-        });
+        return match entry_identity(destination_dir, destination) {
+            Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+                io::ErrorKind::Unsupported, "This storage cannot move a folder without risking overwriting another folder. Use a drive that supports exclusive rename",
+            )),
+            Err(error) => Err(error),
+        };
     }
     if let Err(error) = link(source_dir, source, destination_dir, destination) {
         let unsupported = match error.raw_os_error() {
@@ -747,78 +731,84 @@ fn exclusive_rename_fallback(
         }
     }
     after_link();
-    // What the link published. A destination that already changed again is
-    // not evidence about the source name, so nothing is removed then.
-    let (_, linked_device, linked_inode) = entry_identity(destination_dir, destination).map_err(|error| {
-        io::Error::other(format!(
-            "The moved file's new name changed before its old name could be removed; the old name was kept: {error}"
-        ))
-    })?;
-    // Named after the published file, so a leftover can be recognized. The
-    // private name must never be one of the two names being worked on.
-    let mut private = format!(".kiwix-renamed-{linked_device:x}-{linked_inode:x}");
-    if [source, destination].iter().any(|name| name.to_bytes() == private.as_bytes()) {
-        private.push_str("-1");
+    if entry_identity(destination_dir, destination)? != original {
+        return Err(publication_changed());
     }
-    let captured = std::ffi::CString::new(private.clone())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Publication path contains NUL"))?;
-    match entry_identity(source_dir, captured.as_c_str()) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        // A second name an interrupted earlier move left for this same file,
-        // which stays reachable through the destination.
-        Ok((_, leftover_device, leftover_inode)) if (leftover_device, leftover_inode) == (linked_device, linked_inode) => {
-            rustix::fs::unlinkat(source_dir, captured.as_c_str(), AtFlags::empty())?;
-        }
-        Ok(_) => return Err(io::Error::new(io::ErrorKind::AlreadyExists, format!("{private} is in use by another file; the old name was kept"))),
+    // If another writer has already retired the source, the move is done.
+    // A later race at capture is handled by inspecting the captured object.
+    match entry_identity(source_dir, source) {
+        Ok(found) if found != original => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
+        _ => {}
     }
-    // Capture whatever the source name holds now, atomically.
-    match rustix::fs::renameat(source_dir, source, source_dir, captured.as_c_str()) {
-        Ok(()) => {}
-        // The old name is already gone; the destination holds the file.
-        Err(rustix::io::Errno::NOENT) => return Ok(()),
-        Err(error) => {
-            return Err(io::Error::other(format!(
-                "The file was published under its new name but its old name could not be removed: {error}"
-            )))
+    if source == destination {
+        let from = rustix::fs::fstat(source_dir)?;
+        let to = rustix::fs::fstat(destination_dir)?;
+        if (from.st_dev, from.st_ino) == (to.st_dev, to.st_ino) {
+            return Err(io::Error::from_raw_os_error(libc::EEXIST));
         }
     }
-    let (captured_kind, captured_device, captured_inode) = entry_identity(source_dir, captured.as_c_str())?;
-    // Read the destination again now that the old name is captured: the
-    // captured name is removed only while the destination name holds that
-    // same file at this moment (which also covers a source and destination
-    // that were one and the same entry).
-    let published = entry_identity(destination_dir, destination)
-        .ok()
-        .map(|(_, device, inode)| (device, inode));
-    if published == Some((captured_device, captured_inode)) {
-        return rustix::fs::unlinkat(source_dir, captured.as_c_str(), AtFlags::empty()).map_err(|error| {
-            io::Error::other(format!(
-                "The file was published under its new name; removing its old name, kept as {private}, failed: {error}"
-            ))
-        });
+    let private = rename_capture_directory(device, inode, source.to_bytes(), destination.to_bytes());
+    let slot = std::ffi::CString::new(private.as_bytes()).expect("generated ASCII basename");
+    let slot = slot.as_c_str();
+    // Never adopt a pre-existing entry. In particular a concurrent file at
+    // this public name gets EEXIST from mkdir, not displaced by renameat.
+    rustix::fs::mkdirat(destination_dir, slot, Mode::from_raw_mode(0o700)).map_err(|e|
+        io::Error::other(format!("The destination was linked but its private rename folder could not be created: {e}. Both names were preserved")))?;
+    let capture = rustix::fs::openat(destination_dir, slot,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY, Mode::empty())?;
+    let held = rustix::fs::fstat(&capture)?;
+    if held.st_mode & 0o077 != 0 || held.st_uid != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Rename capture directory is not private"));
     }
-    // The source name was reused after the link (or the destination changed).
-    // The captured entry is not the published file: put it back, exclusively.
-    let restored = if captured_kind == FileType::Directory {
-        // A directory can only displace an empty directory.
-        rustix::fs::renameat(source_dir, captured.as_c_str(), source_dir, source)
-    } else {
-        rustix::fs::linkat(source_dir, captured.as_c_str(), source_dir, source, AtFlags::empty())
-            .and_then(|()| rustix::fs::unlinkat(source_dir, captured.as_c_str(), AtFlags::empty()))
-    };
-    if let Err(error) = restored {
-        return Err(io::Error::other(format!(
-            "An entry that replaced the moved file's old name was preserved as {private}: {error}"
-        )));
+    let capture = capture.as_fd();
+    let entry = c"entry";
+    // Even a prepopulated substitute for the newly created directory must
+    // not let its existing child be overwritten.
+    match entry_identity(capture, entry) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => return Err(io::Error::from_raw_os_error(libc::EEXIST)),
     }
-    if published == Some((device, inode)) {
-        // The original file moved; its old name now belongs to a newer entry.
-        return Ok(());
+    let result = (|| -> io::Result<()> {
+        match rustix::fs::renameat(source_dir, source, capture, entry) {
+            Err(rustix::io::Errno::NOENT) => return if entry_identity(destination_dir, destination)? == original {
+                Ok(())
+            } else { Err(publication_changed()) },
+            result => result?,
+        }
+        let captured = entry_identity(capture, entry)?;
+        let published = entry_identity(destination_dir, destination).ok();
+        if captured == original && published == Some(original) {
+            rustix::fs::unlinkat(capture, entry, AtFlags::empty())?;
+            return Ok(());
+        }
+        // Put a raced entry back exclusively; never replace a newly occupied
+        // source. If restoration cannot be made exclusive, leave it recoverable.
+        if captured.0 == FileType::Directory {
+            return Err(io::Error::other(format!("A replacement folder was preserved at {private}/entry")));
+        }
+        rustix::fs::linkat(capture, entry, source_dir, source, AtFlags::empty()).map_err(|e|
+            io::Error::other(format!("A replacement entry was preserved at {private}/entry: {e}")))?;
+        rustix::fs::unlinkat(capture, entry, AtFlags::empty())?;
+        if published == Some(original) { Ok(()) } else { Err(publication_changed()) }
+    })();
+    let current = rustix::fs::statat(destination_dir, slot, AtFlags::SYMLINK_NOFOLLOW)?;
+    if (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino) {
+        return Err(publication_changed());
     }
-    Err(io::Error::other(
-        "The file changed while it was being moved; both names were kept",
-    ))
+    // A nonempty capture is deliberate recovery evidence; never recurse.
+    let cleanup = rustix::fs::unlinkat(destination_dir, slot, AtFlags::REMOVEDIR);
+    result.and_then(|()| cleanup.map_err(io::Error::from))
+}
+
+/// The map journal can identify an interrupted capture inside its own recorded
+/// destination directory; it never needs to scan for private-looking names.
+pub(crate) fn rename_capture_directory(device: u64, inode: u64, source: &[u8], destination: &[u8]) -> String {
+    let mut name = format!(".kiwix-renamed-{device:x}-{inode:x}");
+    while name.as_bytes() == source || name.as_bytes() == destination { name.push_str("-1"); }
+    name
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
@@ -1446,7 +1436,7 @@ mod tests {
     /// A filesystem whose rename rejects `RENAME_NOREPLACE` with `errno`, as
     /// NFS and FUSE servers without rename2 do. Real NFS/FUSE mounts are not
     /// available to the test suite.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     fn rename_without_flag(
         errno: i32,
         from: &Dir,
@@ -1467,7 +1457,7 @@ mod tests {
         )
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     fn fallback_root() -> (std::path::PathBuf, Dir) {
         let root = std::env::temp_dir().join(format!("kiwix-publication-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -1475,7 +1465,7 @@ mod tests {
         (root, directory)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     fn names(root: &Path) -> Vec<String> {
         let mut names: Vec<_> = std::fs::read_dir(root).unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
@@ -1483,7 +1473,7 @@ mod tests {
         names
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn unsupported_exclusive_rename_falls_back_to_an_exclusive_move() {
         for errno in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
@@ -1507,7 +1497,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn fallback_preserves_an_existing_destination_as_already_exists() {
         let (root, directory) = fallback_root();
@@ -1530,7 +1520,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn fallback_is_taken_only_when_the_filesystem_lacks_the_flag() {
         use std::os::fd::AsFd;
@@ -1557,7 +1547,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn fallback_never_unlinks_a_source_name_that_was_reused_after_the_link() {
         // (how the old name was reused, whether the original keeps another name)
@@ -1607,7 +1597,7 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn fallback_keeps_the_source_when_the_destination_changes_after_the_link() {
         for replaced in [false, true] {
@@ -1635,9 +1625,9 @@ mod tests {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
-    fn fallback_moves_a_directory_only_onto_its_own_exclusive_placeholder() {
+    fn fallback_refuses_directory_moves_without_displacing_an_existing_entry() {
         let (root, directory) = fallback_root();
         directory.create_dir("staging").unwrap();
         directory.write("staging/book.zim", b"archive").unwrap();
@@ -1653,11 +1643,11 @@ mod tests {
         assert_eq!(directory.read("full/user.txt").unwrap(), b"user data");
         assert_eq!(directory.read("file").unwrap(), b"user file");
         assert_eq!(names(&root), ["empty", "file", "full", "staging"]);
-        rename_without_flag(libc::EINVAL, &directory, c"staging", &directory, c"complete", || {}).unwrap();
-        let published = directory.symlink_metadata("complete").unwrap();
-        assert_eq!((published.dev(), published.ino()), (original.dev(), original.ino()));
-        assert_eq!(directory.read("complete/book.zim").unwrap(), b"archive");
-        assert_eq!(names(&root), ["complete", "empty", "file", "full"]);
+        let error = rename_without_flag(libc::EINVAL, &directory, c"staging", &directory, c"complete", || {}).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert_eq!(directory.symlink_metadata("staging").unwrap().ino(), original.ino());
+        assert_eq!(directory.read("staging/book.zim").unwrap(), b"archive");
+        assert_eq!(names(&root), ["empty", "file", "full", "staging"]);
         drop(directory);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1666,7 +1656,7 @@ mod tests {
     /// and a second request after a run that stopped right after its link,
     /// both find the destination already holding the source's own inode.
     /// That is the move half done, not a collision: it is finished.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn fallback_finishes_a_move_whose_link_already_exists() {
         use std::os::fd::AsFd;
@@ -1701,45 +1691,43 @@ mod tests {
         }
     }
 
-    /// A run that stopped between capturing the old name and unlinking it
-    /// leaves `.kiwix-renamed-<device>-<inode>` beside the published file. The
-    /// name identifies the file, and the next move of that file removes it.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    /// A writer can claim the capture basename just after the link. Neither
+    /// a regular file, a symlink nor a prepopulated directory can be adopted.
+    #[cfg(unix)]
     #[test]
-    fn fallback_capture_name_is_recognizable_and_a_leftover_is_cleared() {
-        let (root, directory) = fallback_root();
-        directory.write("book.zim", b"verified archive").unwrap();
-        let original = directory.symlink_metadata("book.zim").unwrap();
-        let private = format!(".kiwix-renamed-{:x}-{:x}", original.dev(), original.ino());
-        let mut seen = None;
-        rename_without_flag(libc::EINVAL, &directory, c"book.zim", &directory, c"moved.zim", || {
-            // Stop the world right after the link: the old name is still there.
-            seen = Some(names(&root));
-        })
-        .unwrap();
-        assert_eq!(seen.unwrap(), ["book.zim", "moved.zim"]);
-        assert_eq!(names(&root), ["moved.zim"]);
-        // The interrupted state: published file plus its hidden second name.
-        directory.hard_link("moved.zim", &directory, &private).unwrap();
-        assert_eq!(directory.symlink_metadata("moved.zim").unwrap().nlink(), 2);
-        rename_without_flag(libc::EINVAL, &directory, c"moved.zim", &directory, c"again.zim", || {}).unwrap();
-        assert_eq!(names(&root), ["again.zim"]);
-        assert_eq!(directory.symlink_metadata("again.zim").unwrap().nlink(), 1);
-        // A different file that happens to sit under that name is not removed.
-        directory.write(&private, b"somebody else's file").unwrap();
-        let error = rename_without_flag(libc::EINVAL, &directory, c"again.zim", &directory, c"third.zim", || {}).unwrap_err();
-        assert!(error.to_string().contains("in use by another file"), "{error}");
-        assert_eq!(directory.read(&private).unwrap(), b"somebody else's file");
-        assert_eq!(directory.read("again.zim").unwrap(), b"verified archive");
-        assert_eq!(directory.read("third.zim").unwrap(), b"verified archive");
-        drop(directory);
-        std::fs::remove_dir_all(root).unwrap();
+    fn fallback_never_overwrites_a_racing_capture_entry() {
+        for case in ["file", "symlink", "directory"] {
+            let (root, directory) = fallback_root();
+            directory.write("book.zim", b"verified archive").unwrap();
+            let original = directory.symlink_metadata("book.zim").unwrap();
+            let private = rename_capture_directory(original.dev(), original.ino(), b"book.zim", b"moved.zim");
+            let error = rename_without_flag(libc::EINVAL, &directory, c"book.zim", &directory, c"moved.zim", || {
+                match case {
+                    "file" => directory.write(&private, b"another file").unwrap(),
+                    "symlink" => std::os::unix::fs::symlink("book.zim", root.join(&private)).unwrap(),
+                    _ => {
+                        directory.create_dir(&private).unwrap();
+                        directory.write(format!("{private}/entry"), b"another file").unwrap();
+                    }
+                }
+            }).unwrap_err();
+            assert!(error.to_string().contains("Both names were preserved"), "{error}");
+            assert_eq!(directory.read("book.zim").unwrap(), b"verified archive");
+            assert_eq!(directory.read("moved.zim").unwrap(), b"verified archive");
+            match case {
+                "file" => assert_eq!(directory.read(&private).unwrap(), b"another file"),
+                "symlink" => assert_eq!(directory.read_link(&private).unwrap(), Path::new("book.zim")),
+                _ => assert_eq!(directory.read(format!("{private}/entry")).unwrap(), b"another file"),
+            }
+            drop(directory);
+            std::fs::remove_dir_all(root).unwrap();
+        }
     }
 
     /// No name is ever removed unless the same file is, at that moment, under
     /// the destination name: a source and destination that are one entry (or
     /// that use the private capture name themselves) lose nothing.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn fallback_never_removes_the_only_name_of_a_file() {
         let (root, directory) = fallback_root();
@@ -1764,7 +1752,7 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(unix)]
     #[test]
     fn fallback_refuses_a_filesystem_without_hard_links_instead_of_risking_an_overwrite() {
         use std::os::fd::AsFd;

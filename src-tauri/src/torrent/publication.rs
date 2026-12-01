@@ -278,7 +278,7 @@ pub(super) fn publish_archives(
             // Hash the copied bytes too. A writer can modify the temporary
             // after the source digest pass; the output identity alone would
             // bind those foreign bytes.
-            if output_digest(verified_output.file(), retained.size)? != sha256 {
+            if output_digest(verified_output.file(), retained.size, stop)? != sha256 {
                 return Err(format!(
                     "Torrent publication output changed while copying: {}",
                     path.display()
@@ -718,23 +718,39 @@ pub(super) fn publication_digest(
     Ok(hasher.finalize().into())
 }
 
-fn output_digest(file: &File, size: u64) -> Result<[u8; 32], String> {
-    let mut file = file.try_clone().map_err(display)?;
-    use std::io::{Read, Seek, SeekFrom};
+fn output_digest(file: &File, size: u64, stop: &CancellationToken) -> Result<[u8; 32], String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = file;
+    if stop.is_cancelled() { return Err("Torrent publication cancelled".into()); }
     file.seek(SeekFrom::Start(0)).map_err(display)?;
-    let mut remaining = size;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 128 * 1024];
-    while remaining != 0 {
-        let limit = remaining.saturating_add(1).min(buffer.len() as u64) as usize;
-        let n = file.read(&mut buffer[..limit]).map_err(display)?;
-        if n == 0 || n as u64 > remaining {
-            return Err("Torrent publication output changed while copying".into());
-        }
-        remaining -= n as u64;
-        hasher.update(&buffer[..n]);
+    publication_digest(&mut file, &mut std::io::sink(), size, stop)
+}
+
+#[cfg(test)]
+#[test]
+fn output_verification_honors_the_publication_stop() {
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(b"copied").unwrap();
+    let stop = CancellationToken::new();
+    assert_eq!(output_digest(&file, 6, &stop).unwrap(), <[u8; 32]>::from(Sha256::digest(b"copied")));
+    stop.cancel();
+    assert_eq!(output_digest(&file, 6, &stop).unwrap_err(), "Torrent publication cancelled");
+
+    // Interrupt the shared read loop after it has actually consumed a buffer.
+    let stop = CancellationToken::new();
+    let mut reads = 0;
+    struct Interrupt<F>(F);
+    impl<F: FnMut(&mut [u8]) -> std::io::Result<usize>> Read for Interrupt<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { (self.0)(buf) }
     }
-    Ok(hasher.finalize().into())
+    let mut source = Interrupt(|buf: &mut [u8]| {
+        reads += 1;
+        stop.cancel();
+        buf[0] = 1;
+        Ok(1)
+    });
+    assert_eq!(publication_digest(&mut source, &mut std::io::sink(), 2, &stop).unwrap_err(), "Torrent publication cancelled");
+    assert_eq!(reads, 1);
 }
 
 pub(super) fn publication_read_options() -> cap_std::fs::OpenOptions {

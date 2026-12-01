@@ -1,6 +1,6 @@
 [package]
 name = "kiwix-workbench"
-version = "0.1.0"
+version = "0.1.2"
 # Application crate: never published, so vendored path dependencies are fine.
 publish = false
 description = "Offline knowledge library and reader"

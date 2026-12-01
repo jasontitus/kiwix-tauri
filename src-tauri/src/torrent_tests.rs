@@ -79,6 +79,24 @@ impl Profile {
 
 const TEST_METADATA: &[u8] = b"d4:infod6:lengthi4e4:name11:archive.zim12:piece lengthi4e6:pieces20:12345678901234567890ee";
 
+#[tokio::test(flavor = "current_thread")]
+async fn shared_archive_boundary_fails_listing_before_any_staging() {
+    let profile = Profile::new();
+    let record = profile.record();
+    let id = record.job.id.clone();
+    crate::fs_ext::create_private_dir_all(&record.staging).unwrap();
+    profile.save(vec![record.clone()]);
+    let manager = TorrentManager::new(profile.0.clone(), false, profile.1.clone()).unwrap();
+    // The last archive byte shares a four-byte piece with the sidecar.
+    let metadata = b"d4:infod5:filesld6:lengthi3e4:pathl8:book.zimeed6:lengthi1e4:pathl1:xeee4:name3:set12:piece lengthi4e6:pieces20:12345678901234567890ee";
+    manager.publish_metadata(&id, metadata).unwrap();
+    let error = manager.run(&id, &CancellationToken::new()).await.unwrap_err();
+    assert!(error.contains("pieces shared"), "{error}");
+    assert!(manager.record(&id).unwrap().space_files.is_empty());
+    assert_eq!(fs::read_dir(record.staging).unwrap().count(), 0);
+    manager.shutdown().await.unwrap();
+}
+
 #[cfg(unix)]
 #[test]
 fn aliased_profile_allows_owned_metadata_but_not_descendant_symlinks() {

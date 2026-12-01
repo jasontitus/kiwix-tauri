@@ -2419,11 +2419,16 @@ class KiwixMobilePlugin(initialActivity: Activity) : Plugin(initialActivity) {
                 try {
                     showCopyDialog(op)
                     launchWorker(op) {
+                        val copies = org.json.JSONArray()
                         val staging = OwnedDocuments(applicationContext,
-                            args.getString("destinationDirectory"), op.cancellation) { bytes, path -> progress(op, bytes, path) }
+                            args.getString("destinationDirectory"), op.cancellation, { file, stat ->
+                                copies.put(JSONObject().put("path", file.path).put("device", stat.st_dev)
+                                    .put("inode", stat.st_ino).put("size", stat.st_size).put("changedSec", stat.st_ctime)
+                                    .apply { if (android.os.Build.VERSION.SDK_INT >= 27) put("changedNsec", stat.st_ctim.tv_nsec) })
+                            }) { bytes, path -> progress(op, bytes, path) }
                         op.staging = staging
                         staging.pick(uris)
-                        JSObject().put("paths", JSArray.from(staging.paths.toTypedArray())).put("cancelled", false)
+                        JSObject().put("copies", copies).put("cancelled", false)
                     }
                 } catch (error: Exception) { fail(op, error) }
             } catch (error: Exception) { reject(invoke, error) }

@@ -315,6 +315,65 @@ test("a BFCache restore reopens a stream that navigation closed, with its queued
   assert.equal(ack.sequence, 1);
 });
 
+test("pagehide and BFCache use the producer watermark even behind root backpressure", async () => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let slow = false;
+  const root = storage({ api: async () => {
+    if (slow) await gate;
+    return { status: "committed" };
+  } });
+  function writer(index) {
+    const producer = frame();
+    const node = { isConnected: true, contentWindow: producer.source, addEventListener() {}, removeEventListener() {} };
+    root.registerReaderStorage(producer.source, binding(), node);
+    const id = documentId(index);
+    ready(root, producer, id);
+    const post = (data) => root.window.dispatchEvent({ type: "message", source: producer.source,
+      origin: archiveOrigin, data: { ...data, privacyGeneration: 0 } });
+    return {
+      ...producer, id,
+      write(sequence, value) {
+        const batch = { id: batchId(index * 10 + sequence), sequence, documentId: id,
+          operations: [{ kind: "local-set", key: "key", value }] };
+        post({ type: "kiwix-storage-batch", batch });
+        return batchBytes(batch);
+      },
+      hide(sequence) { post({ type: "kiwix-storage-hiding", documentId: id, sequence }); },
+    };
+  }
+  const restored = writer(30);
+  const outgoing = writer(31);
+  restored.write(1, "already committed");
+  await turn();
+  assert.equal(restored.messages.at(-1).sequence, 1);
+  slow = true;
+  const large = "x".repeat(1024 * 1024);
+  for (let i = 0; i < 16; i++) writer(i).write(1, large);
+  const charged = restored.write(2, large) + restored.write(3, "also blocked");
+  outgoing.write(1, large);
+  restored.hide(3);
+  outgoing.hide(1);
+  ready(root, restored, documentId(32));
+  ready(root, outgoing, documentId(33));
+  await turn();
+  outgoing.write(2, "after successor");
+  assert.ok(outgoing.messages.some((m) => m.type === "kiwix-storage-failed" && m.documentId === outgoing.id),
+    "the successor fenced the blocked outgoing writer");
+  restored.messages.length = 0;
+  ready(root, restored, restored.id, 1);
+  assert.deepEqual(restored.messages, [], "a stale ready cannot take back the binding");
+  ready(root, restored, restored.id, 3);
+  assert.deepEqual(restored.messages.map((m) => [m.type, m.sequence, m.bytes]),
+    [["kiwix-storage-credit", 1, 2 * 1024 * 1024 - charged]]);
+  release();
+  await turn();
+  assert.deepEqual(restored.messages.filter((m) => m.type === "kiwix-storage-ack").map((m) => m.sequence), [2, 3]);
+  ready(root, restored, restored.id, 3);
+  assert.equal(restored.messages.at(-1).bytes, 2 * 1024 * 1024);
+  assert.equal(restored.messages.at(-1).sequence, 3);
+});
+
 test("a BFCache resume without a close keeps the outstanding batch charged", async () => {
   let releaseWrite;
   const writeGate = new Promise((resolve) => { releaseWrite = resolve; });

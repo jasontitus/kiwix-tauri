@@ -46,8 +46,8 @@ targets:
       path: DownloadActivity/Info.plist
       properties:
         CFBundleDisplayName: Kiwix
-        CFBundleShortVersionString: 0.1.0
-        CFBundleVersion: "0.1.0"
+        CFBundleShortVersionString: 0.1.2
+        CFBundleVersion: "0.1.2"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
@@ -133,8 +133,8 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 0.1.0
-        CFBundleVersion: "0.1.0"
+        CFBundleShortVersionString: 0.1.2
+        CFBundleVersion: "0.1.2"
     entitlements:
       path: kiwix-workbench_iOS/kiwix-workbench_iOS.entitlements
       properties:
