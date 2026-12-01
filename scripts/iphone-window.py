@@ -1822,6 +1822,17 @@ def fixture_tab(state, book_id, *, allow_ambiguous=False):
     raise RuntimeError("Fixture tab titles are ambiguous; cannot select an exact existing tab through ordinary UI")
 
 
+def wiki_back_returns_home(tab, main_path):
+    """Only the next Back entry on the selected Wikipedia tab authorizes a tap."""
+    if not tab or tab.get("bookId") != WIKI_ID or not isinstance(main_path, str) or not main_path:
+        return False
+    history = tab.get("back")
+    if not isinstance(history, list) or not history or not isinstance(history[-1], dict):
+        return False
+    previous = history[-1]
+    return previous.get("bookId") == WIKI_ID and previous.get("path") == main_path
+
+
 def hawaii_tab_route(state, map_id, *, allow_archive_link):
     # Resolve after launch hydration. A unique title locates a tab already
     # bound to the pinned UUID, not merely a card for the same map region.
@@ -2438,6 +2449,8 @@ def run_instrumented(args, authorized_start):
             if wiki_workload:
                 selected = next((tab for tab in before["tabs"] if wiki_tab and tab["id"] == wiki_tab["id"]), None)
                 variables["KIWIX_OURS_WIKI_AT_HOME"] = "1" if selected is None or unquote(selected.get("path", "")) in ("", wiki_book["mainPath"]) else "0"
+                if selected and wiki_back_returns_home(selected, wiki_book["mainPath"]):
+                    variables["KIWIX_OURS_WIKI_BACK_HOME"] = "1"
                 if wiki_fresh:
                     requests["ours/wiki-file"] = (app["bundle_id"], wiki_source, "Documents/" + wiki_name,
                         Path(data_container + "/Documents/" + wiki_name).as_uri())

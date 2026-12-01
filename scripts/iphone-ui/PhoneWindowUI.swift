@@ -727,12 +727,31 @@ final class PhoneWindowUI: XCTestCase {
         try openOurWikiHome()
     }
 
+    private func followVerifiedWikiBack() throws {
+        logLine("KIWIX_STAGE \(scoped("verified reader Back to Wikipedia home"))")
+        let back = app.webViews.buttons.matching(identifier: "Back")
+        let shellTabs = app.buttons.matching(identifier: "Open reader tabs")
+        let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            back.count == 1 && back.firstMatch.isHittable &&
+                shellTabs.count == 1 && shellTabs.firstMatch.isHittable
+        }, object: nil)
+        guard XCTWaiter.wait(for: [visible], timeout: min(30, try budget())) == .completed else {
+            try reject("Missing unique Back button in the selected Wikipedia reader")
+        }
+        _ = try budget()
+        back.firstMatch.tap()
+    }
+
     private func openOurWikiHome() throws {
         if let title = environment["KIWIX_WIKI_TAB_TITLE"] {
             try selectFixtureTab(title)
             if environment["KIWIX_OURS_WIKI_AT_HOME"] != "1" {
-                try readerNavigationControl().tap()
-                try tap(button("Archive home"))
+                if environment["KIWIX_OURS_WIKI_BACK_HOME"] == "1" {
+                    try followVerifiedWikiBack()
+                } else {
+                    try readerNavigationControl().tap()
+                    try tap(button("Archive home"))
+                }
             }
         } else {
             try scrollToButton(environment["KIWIX_WIKI_OPEN_LABEL"] ?? "Open Wikipedia 100").tap()

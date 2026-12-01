@@ -435,6 +435,22 @@ class HawaiiFixtureTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "needs 1 free tab slot"):
                     window_module.require_reader_tab_capacity(legacy, 1)
 
+    def test_only_immediate_same_wikipedia_home_authorizes_back(self):
+        wiki = window_module.WIKI_ID
+        home = {"bookId": wiki, "path": "index"}
+        tab = {"id": "selected", "bookId": wiki, "path": "Animal", "back": [home]}
+        self.assertTrue(window_module.wiki_back_returns_home(tab, "index"))
+        for candidate, path in (
+                (None, "index"), (tab, ""), (tab, None),
+                ({**tab, "bookId": "other"}, "index"),
+                ({**tab, "back": [], "forward": [home]}, "index"),
+                ({**tab, "back": [home, {"bookId": wiki, "path": "Bird"}]}, "index"),
+                ({**tab, "back": [{"bookId": "other", "path": "index"}]}, "index"),
+                ({**tab, "back": [{"bookId": wiki, "path": "index#article"}]}, "index"),
+                ({**tab, "back": [None]}, "index")):
+            with self.subTest(tab=candidate, path=path):
+                self.assertFalse(window_module.wiki_back_returns_home(candidate, path))
+
     def test_coexisting_editions_reuse_the_pinned_tab_at_full_capacity(self):
         public = window_module.PUBLIC_HAWAII[0]
         original = window_module.MAP_ID

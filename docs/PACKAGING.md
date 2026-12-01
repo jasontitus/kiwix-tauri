@@ -464,6 +464,9 @@ Owned staging sources, normally admitted fixtures and test-created reader
 tabs remain intact; no reset/deletion is performed.
 
 The paired scenario captures both Wikipedia home checkpoints before searching.
+When the selected Workbench tab's next **Back** entry is the pinned Wikipedia
+home in that same book, the runner uses Back and verifies the home grid.
+Other retained histories continue through **Reader navigation → Archive home**.
 Workbench search explicitly selects all available books and verifies that
 scope before entering the query. Its measurement starts at keyboard input for
 live search or the Search tap for submit-only readers, as determined by the
