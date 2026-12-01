@@ -10,6 +10,20 @@
 | Crash records | Ambiguous header boundaries could expose part of a credential to the local crash record. Rust, Swift, and Kotlin share the redaction cases. | The iOS Simulator executed all 30 external-document and 7 crash-policy Swift XCTests with zero failures. This does not establish erasure of historical `state.skipped-*` recovery copies. |
 | Build and release | The v0.1.1 tag and its reported app version differed. The new candidate uses 0.1.2. Signed packaging checks and Windows build cleanup were reviewed separately from app behavior. | The preliminary NUC AppImage and macOS package reported 0.1.2; both opened the real Wikipedia **Animal** article and followed its **Eukaryote** link. Linux used the native GUI; macOS exercised the packaged headless backend in Chrome. Neither proves production signing, updater compatibility, or handset behavior. |
 
+## Qualification results
+
+| Target | Observed | Limit |
+|---|---|---|
+| Physical iPhone 13 Pro | In separate Wikipedia and Hawaii sessions, Workbench and the pinned public Kiwix baseline both opened the real Wikipedia home, found **Animal** by search, rendered its introduction, and opened, zoomed and panned the offline Hawaii map. Four Wikipedia and two map sampling checkpoints were accepted. Both sessions confirmed cleanup. | These were retained archives in separate comparison profiles, not fresh installs with empty libraries. Three footprint samples per checkpoint in one session per workload do not establish a performance ranking. |
+| iPhone simulator | Both retained workflows passed with the same test source as the handset. One earlier run correctly failed preservation after an interrupted install left a stale archive path; the failed run was not counted. | Simulator memory is not device memory. |
+| Android | The signed 0.1.2 QA APK on an API 35 emulator imported Wikipedia through Android’s file picker, opened Animal and its Eukaryote link, found Bird by search, and restored the reading position after a cold start in Persian. | No physical Android handset was visible to ADB. |
+| Linux | The 0.1.2 x86-64 AppImage built on the Ubuntu 24.04 NUC. The native GTK/WebKit reader opened Animal and followed Eukaryote. Storage tests exercised an ext4/tmpfs boundary. | The AppImage was exercised under Xvfb with extraction, not through a desktop FUSE mount. |
+| macOS | The packaged app passed deep signature verification. LaunchServices opened Animal and then Eukaryote in the same window; the packaged backend also served a clickable article link to Chromium. | The console was locked. Neither check proves a human-style hyperlink tap in the native reader. |
+
+The frontend suite passed 555 tests with two platform-specific skips. The full serial Rust run passed 1,533 with 25 ignored. The iPhone transport, deadline and memory host checks passed 86 tests.
+
+Two physical search failures were in the test driver. First, WebKit exposed both a search-scope disclosure and a wrapper repeating its label. The driver now requires agreement and rejects competing scopes. Second, the recorded tap landed inside the native keyboard accessory’s bounds and the search drawer stayed open, even though XCTest reported the title hittable. The driver now uses the form toolbar’s Done button, verifies the keyboard and toolbar have withdrawn, then reacquires the exact Wikipedia 100 result. Neither fix relaxes the article-body assertion. Both changes and both passing simulator workflows were independently reviewed.
+
 ## Publication boundary
 
 A release requires the [signed build workflow](../../../.github/workflows/build.yml), its `desktop-release` environment, the trusted updater identity, and a registered trusted Windows signer. Omitting Windows from manual application tests does not omit its signed artifact from that workflow. Do not change the updater trust root, move an existing tag, or substitute unsigned test packages to make this candidate publishable.

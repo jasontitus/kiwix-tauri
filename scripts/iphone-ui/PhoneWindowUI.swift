@@ -172,6 +172,7 @@ final class PhoneWindowUI: XCTestCase {
 
     private func one(_ query: XCUIElementQuery, _ description: String,
                      timeout: TimeInterval = 30,
+                     select: @escaping ([XCUIElement]) -> XCUIElement? = { $0.count == 1 ? $0[0] : nil },
                      accepting: @escaping (XCUIElement) -> Bool = { _ in true }) throws -> XCUIElement {
         logLine("KIWIX_STAGE \(scoped(description))")
         let remaining = try budget()
@@ -184,7 +185,7 @@ final class PhoneWindowUI: XCTestCase {
             let matches = query.allElementsBoundByAccessibilityElement.filter {
                 accepting($0) && self.usable($0)
             }
-            selected = matches.count == 1 ? matches[0] : nil
+            selected = select(matches)
             return selected != nil
         }, object: nil)
         guard XCTWaiter.wait(for: [expectation], timeout: min(timeout, remaining)) == .completed else {
@@ -973,6 +974,30 @@ final class PhoneWindowUI: XCTestCase {
         try reject("Search control did not become hittable above the keyboard")
     }
 
+    // WebKit exposes a single disclosure, an aggregate of its label twice,
+    // or both. If both exist, the underlying control must agree with its wrapper.
+    private func searchSummaryIndex(_ labels: [String], allBooks: Bool) -> Int? {
+        guard (1...2).contains(labels.count) else { return nil }
+        var summary: String?
+        var single: Int?
+        var wrapper: Int?
+        for (index, label) in labels.enumerated() {
+            let parts = label.components(separatedBy: ", Search options")
+            guard parts.count <= 2, let text = parts.first, text.hasPrefix("Search options"),
+                  summary == nil || summary == text else { return nil }
+            summary = text
+            if parts.count == 1 {
+                guard single == nil else { return nil }
+                single = index
+            } else {
+                guard wrapper == nil, "Search options" + parts[1] == text else { return nil }
+                wrapper = index
+            }
+        }
+        guard !allBooks || summary?.contains("All available books") == true else { return nil }
+        return single ?? wrapper
+    }
+
     private func searchAnimal(_ role: String) throws {
         let result: () throws -> XCUIElement
         let timingPrefix = productRole.map { "\($0)_" } ?? ""
@@ -981,12 +1006,15 @@ final class PhoneWindowUI: XCTestCase {
             // Both readers expose their selected scope in Search options. Never
             // let a retained current-book/custom scope change the measured query.
             let summaries = app.webViews.descendants(matching: .any).matching(NSPredicate(
-                // WebKit exposes both the disclosure and its plain "Search options"
-                // child as buttons. Only the disclosure carries the actual scope.
                 format: "(elementType == %d OR elementType == %d) AND label BEGINSWITH %@ AND (label CONTAINS %@ OR label MATCHES %@)",
                 XCUIElement.ElementType.button.rawValue, XCUIElement.ElementType.disclosureTriangle.rawValue,
                 "Search options", "All available books", #".*\b[0-9]+ selected books?\b.*"#))
-            let options = try one(summaries, "reader search settings")
+            func scopeControl(_ stage: String, allBooks: Bool = false) throws -> XCUIElement {
+                try one(summaries, stage, select: { matches in
+                    self.searchSummaryIndex(matches.map(\.label), allBooks: allBooks).map { matches[$0] }
+                })
+            }
+            let options = try scopeControl("reader search settings")
             if !options.label.contains("All available books") {
                 let all = app.webViews.buttons.matching(NSPredicate(format: "label == %@", "Search all books"))
                 let selected = app.webViews.descendants(matching: .any).matching(NSPredicate(
@@ -1009,7 +1037,7 @@ final class PhoneWindowUI: XCTestCase {
                     try revealSearchControl(pickerButton).tap()
                     try revealSearchControl(options).tap()
                 }
-                _ = try one(summaries, "all-books search scope", accepting: { $0.label.contains("All available books") })
+                _ = try scopeControl("all-books search scope", allBooks: true)
             }
             let fields = app.webViews.descendants(matching: .textField).matching(NSPredicate(format:
                 "label == %@ OR placeholderValue == %@", "Search your offline library", "Search books"))
@@ -1032,6 +1060,22 @@ final class PhoneWindowUI: XCTestCase {
                 }
             default:
                 try reject("Unreviewed Workbench search behavior")
+            }
+            // On device the native form accessory intercepts touches above both
+            // its visible toolbar and the reported keyboard. Finish editing
+            // before reacquiring the exact result; never submit or retry its tap.
+            let keyboard = app.keyboards.firstMatch
+            if keyboard.exists {
+                guard field.value as? String == "Animal" else { try reject("Search field no longer contains Animal") }
+                let toolbar = app.toolbars.matching(identifier: "Toolbar")
+                    .containing(.button, identifier: "Previous").containing(.button, identifier: "Next")
+                let done = try one(toolbar.buttons.matching(identifier: "Done"), "search keyboard Done",
+                                   accepting: { $0.isHittable })
+                done.tap()
+                guard keyboard.waitForNonExistence(timeout: min(5, try budget())),
+                      toolbar.firstMatch.waitForNonExistence(timeout: min(5, try budget())) else {
+                    try reject("Search keyboard or form accessory did not withdraw")
+                }
             }
         } else {
             try requireNativeReaderUncovered()
