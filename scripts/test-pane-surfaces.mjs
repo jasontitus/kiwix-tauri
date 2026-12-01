@@ -90,13 +90,17 @@ async function open(t, { article = false } = {}) {
   // is intercepted, never sent to an external archive or a live service.
   const archive = `http://127.0.0.1:${server.httpServer.address().port === 18123 ? 18124 : 18123}`;
   const resources = new Map();
+  let servedRestricted = false;
   if (article) {
+    await page.exposeFunction("fixtureServeRestricted", (restricted) => { servedRestricted = restricted; });
     for (const file of ["storage-bridge.js", "reader-bridge.js"])
       resources.set("/" + file, await readFile(new URL("../src/" + file, import.meta.url), "utf8"));
     resources.set("/book/Example", `<!doctype html><meta charset="utf-8"><title>Example</title>
-      <script>window.__kiwixStorageBootstrap={parentOrigin:${JSON.stringify(origin)},privacyGeneration:1}</script>
-      <script src="/storage-bridge.js"></script><script src="/reader-bridge.js" data-parent-origin="${origin}"></script>
-      <h1>Example</h1><p style="height:5000px">An article long enough to scroll.</p>`);
+      <script nonce="trusted-bridge">window.__kiwixStorageBootstrap={parentOrigin:${JSON.stringify(origin)},privacyGeneration:1}</script>
+      <script nonce="trusted-bridge" src="/storage-bridge.js"></script><script nonce="trusted-bridge" src="/reader-bridge.js" data-parent-origin="${origin}"></script>
+      <script>document.documentElement.dataset.archiveScript="ran"</script>
+      <h1>Example</h1><a href="#section">Jump to section</a><p style="height:1500px">First part.</p>
+      <h2 id="section">Section</h2><p style="height:3500px">Second part.</p>`);
     resources.set(`/.kiwix/${"a".repeat(32)}/retire.html`, `<!doctype html><script>
       parent.postMessage({type:"kiwix-storage-retired",id:new URLSearchParams(location.search).get("retire"),
         proof:"${"b".repeat(32)}"},${JSON.stringify(origin)})</script>`);
@@ -108,6 +112,8 @@ async function open(t, { article = false } = {}) {
     if (url.origin === origin || url.protocol === "data:") void request.continue();
     else if (url.origin === archive && resources.has(url.pathname)) void request.respond({
       contentType: url.pathname.endsWith(".js") ? "application/javascript" : "text/html",
+      headers: servedRestricted && url.pathname === "/book/Example"
+        ? { "Content-Security-Policy": "script-src 'nonce-trusted-bridge'" } : {},
       body: resources.get(url.pathname),
     });
     else void request.abort();
@@ -306,16 +312,23 @@ test("reader submission consumes the typing timer and Cancel does not restart it
   assert.deepEqual(pageErrors, []);
 });
 
-test("reader restriction restores published scroll and cannot retire a replacement tab", { skip }, async (t) => {
+async function openReader(t) {
   const { page, pageErrors, until, archive } = await open(t, { article: true });
   await page.evaluate((origin) => {
-    window.results.open_article = ({ bookId, restricted = false }) => ({
-      bookId, title: "Example", path: "Example", origin, baseUrl: origin + "/book/",
-      url: origin + "/book/Example", mime: "text/html", restricted,
-      retirementUrl: `${origin}/.kiwix/${"a".repeat(32)}/retire.html`, retirementProof: "b".repeat(32),
-    });
+    let policy = false;
+    window.results.open_article = async ({ bookId, path = "Example", restricted }) => {
+      if (restricted !== undefined) policy = restricted;
+      await window.fixtureServeRestricted(policy);
+      return { bookId, title: "Example", path, origin, baseUrl: origin + "/book/",
+        url: origin + "/book/" + path, mime: "text/html", restricted: policy,
+        retirementUrl: `${origin}/.kiwix/${"a".repeat(32)}/retire.html`, retirementProof: "b".repeat(32) };
+    };
     window.results.sensor_activate = { camera: "notAsked", location: "notAsked", nativeLocation: false };
-    window.results.set_reader_restricted = ({ restricted }) => ({ restricted });
+    window.results.set_reader_restricted = async ({ restricted }) => {
+      if (window.holdPolicy) await new Promise((resolve) => { window.finishPolicy = resolve; });
+      policy = restricted;
+      return { restricted };
+    };
   }, archive);
   const openBook = async () => {
     await page.click(".new-tab");
@@ -324,6 +337,16 @@ test("reader restriction restores published scroll and cannot retire a replaceme
     await page.waitForSelector(".rw-archive-frame:not(.is-pending)");
     return (await page.$(".rw-archive-frame")).contentFrame();
   };
+  const holdLeave = async () => {
+    await page.evaluate(() => { window.holdPolicy = true; });
+    await page.click(".rw-restricted button");
+    await until(() => typeof window.finishPolicy === "function");
+  };
+  return { page, pageErrors, until, openBook, holdLeave };
+}
+
+test("reader restriction restores published scroll and cannot retire a replacement tab", { skip }, async (t) => {
+  const { page, pageErrors, until, openBook, holdLeave } = await openReader(t);
   const first = await openBook();
   await first.evaluate(() => scrollTo(0, 640));
   await until(() => window.calls.some(({ command, args }) =>
@@ -335,13 +358,7 @@ test("reader restriction restores published scroll and cannot retire a replaceme
   assert.notEqual(fresh, first);
   await fresh.waitForFunction(() => scrollY === 640);
 
-  await page.evaluate(() => {
-    window.results.set_reader_restricted = ({ restricted }) => new Promise((resolve) => {
-      window.finishPolicy = () => resolve({ restricted });
-    });
-  });
-  await page.click(".rw-restricted button");
-  await until(() => typeof window.finishPolicy === "function");
+  await holdLeave();
   const replacement = await openBook();
   let retirements = 0;
   page.on("request", (request) => { if (new URL(request.url()).pathname.endsWith("/retire.html")) retirements++; });
@@ -351,6 +368,33 @@ test("reader restriction restores published scroll and cannot retire a replaceme
   });
   assert.equal(retirements, 0);
   assert.equal(await replacement.$eval("h1", (node) => node.textContent), "Example");
+  assert.deepEqual(pageErrors, []);
+});
+
+test("leaving restricted mode after a fragment jump reopens the visible section unrestricted", { skip }, async (t) => {
+  const { page, pageErrors, until, openBook, holdLeave } = await openReader(t);
+  await openBook();
+  await page.click('button[aria-label="Open in restricted mode"]');
+  await page.waitForSelector(".rw-restricted");
+  await page.waitForSelector(".rw-archive-frame:not(.is-pending)");
+  const restricted = await (await page.$(".rw-archive-frame")).contentFrame();
+  assert.equal(await restricted.evaluate(() => document.documentElement.dataset.archiveScript), undefined);
+  await holdLeave();
+  await restricted.click('a[href="#section"]');
+  await until(() => window.calls.some(({ command, args }) => command === "save_session" &&
+    args.tabs.some((tab) => tab.path === "Example#section" && tab.restricted)));
+  assert.equal(await (await page.$(".rw-archive-frame")).contentFrame(), restricted, "the fragment did not replace the document");
+  await page.evaluate(() => window.finishPolicy());
+  await until(() => !document.querySelector(".rw-restricted") &&
+    !!document.querySelector('button[aria-label="Open in restricted mode"]:not(:disabled)'));
+  const fresh = await (await page.$(".rw-archive-frame")).contentFrame();
+  assert.notEqual(fresh, restricted);
+  assert.equal(await fresh.evaluate(() => document.documentElement.dataset.archiveScript), "ran");
+  await fresh.waitForFunction(() => {
+    const heading = document.querySelector(":target");
+    return location.hash === "#section" && heading?.id === "section" &&
+      heading.getBoundingClientRect().bottom > 0 && heading.getBoundingClientRect().top < innerHeight;
+  });
   assert.deepEqual(pageErrors, []);
 });
 

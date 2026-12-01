@@ -42,7 +42,7 @@ function reader({ registered = true } = {}) {
   // "reloaded" by a same-document navigation.
   const tab = { id: "tab-1", bookId: "book", path: "A#History", title: "A", scroll: 0, back: [], forward: [] };
   const session = { sessionId: "session-1", frameId: "frame-1", privacyGeneration: 7,
-    location: { restricted: false, url: "http://archive.localhost:8123/book/A#History" } };
+    location: { path: tab.path, restricted: false, url: "http://archive.localhost:8123/book/A#History" } };
   let finish;
   let fail;
   const retirement = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
@@ -114,6 +114,7 @@ test("a delayed policy write has no authority over a replacement reader", async 
     (ctx) => { ctx.latest.current.interactive = false; },
     (ctx) => { ctx.latest.current.privacyGeneration++; },
     (ctx) => { ctx.tabRef.current = { ...ctx.tabRef.current, id: "replacement-tab" }; },
+    // Pending shell open: the tab no longer points at the live session.
     (ctx) => { ctx.tabRef.current = { ...ctx.tabRef.current, path: "B" }; },
     (ctx) => { ctx.openSequence.current++; },
     (ctx) => { ctx.activeFrame.current = { ...ctx.activeFrame.current, sessionId: "replacement" }; },

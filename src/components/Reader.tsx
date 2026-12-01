@@ -5031,7 +5031,9 @@ export default function Reader(props: ReaderProps) {
       activeFrame.current.frameId === frame.frameId &&
       latest.current.privacyGeneration === frame.privacyGeneration &&
       tabRef.current.id === current.id && tabRef.current.bookId === current.bookId &&
-      tabRef.current.path === current.path;
+      // The bridge updates the live frame and tab together on hash/history
+      // navigation. A tab pointing elsewhere is a pending shell open.
+      tabRef.current.path === activeFrame.current.location.path;
     if (!ownsDocument()) return;
     setRestrictedBusy(true);
     try {
