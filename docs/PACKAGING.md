@@ -465,7 +465,8 @@ tabs remain intact; no reset/deletion is performed.
 
 The paired scenario captures both Wikipedia home checkpoints before searching.
 When the selected Workbench tab's next **Back** entry is the pinned Wikipedia
-home in that same book, the runner uses Back and verifies the home grid.
+home in that same book, the runner locates Back in the toolbar bearing the
+selected tab's title, taps it, and verifies the home grid before searching.
 Other retained histories continue through **Reader navigation → Archive home**.
 Workbench search explicitly selects all available books and verifies that
 scope before entering the query. Its measurement starts at keyboard input for
@@ -610,6 +611,9 @@ the runner leaves that filter unchanged. Library records are not injected.
 Simulator checkpoints validate UI and library state and save screenshots;
 they do not test external file URL delivery, revoked File Provider grants,
 physical memory, or physical profiling transport.
+A simulator screenshot must finish within the normal `simctl` command
+budget (at most 15 seconds). A PNG left by a timed-out command does not
+count. The five-second foreground heartbeat and cleanup reserve still apply.
 A simulator pass and an off-device signing pass do not qualify a physical
 iPhone run. Use the matching physical `result.json` to verify reader
 checkpoints and cleanup; report memory only when its own admission checks

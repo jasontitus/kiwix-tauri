@@ -728,19 +728,30 @@ final class PhoneWindowUI: XCTestCase {
         try openOurWikiHome()
     }
 
-    private func followVerifiedWikiBack() throws {
+    private func followVerifiedWikiBack(from title: String) throws {
         logLine("KIWIX_STAGE \(scoped("verified reader Back to Wikipedia home"))")
-        let back = app.webViews.buttons.matching(identifier: "Back")
-        let shellTabs = app.buttons.matching(identifier: "Open reader tabs")
-        let visible = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
-            back.count == 1 && back.firstMatch.isHittable &&
-                shellTabs.count == 1 && shellTabs.firstMatch.isHittable
-        }, object: nil)
-        guard XCTWaiter.wait(for: [visible], timeout: min(30, try budget())) == .completed else {
-            try reject("Missing unique Back button in the selected Wikipedia reader")
+        // A retained WebKit tab can lose its remote AX tree between queries.
+        // Resolve one Back button in the selected reader's own toolbar, not
+        // Back in the article and an unrelated shell button in a later snapshot.
+        let control = app.webViews.otherElements.matching(identifier: "Reader navigation")
+            .containing(.staticText, identifier: title)
+            .containing(.button, identifier: "Open reader tabs")
+            .children(matching: .button).matching(identifier: "Back")
+        let stop = ProcessInfo.processInfo.systemUptime + min(30, try budget())
+        while ProcessInfo.processInfo.systemUptime < stop {
+            _ = try budget()
+            let matches = control.allElementsBoundByAccessibilityElement
+            if matches.count == 1 {
+                _ = try budget()
+                guard app.state == .runningForeground,
+                      ProcessInfo.processInfo.systemUptime < stop else { break }
+                matches[0].tap()
+                return
+            }
+            let delay = min(0.25, stop - ProcessInfo.processInfo.systemUptime, try budget())
+            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         }
-        _ = try budget()
-        back.firstMatch.tap()
+        try reject("Missing unique Back button in the selected Wikipedia reader")
     }
 
     private func openOurWikiHome() throws {
@@ -748,7 +759,7 @@ final class PhoneWindowUI: XCTestCase {
             try selectFixtureTab(title)
             if environment["KIWIX_OURS_WIKI_AT_HOME"] != "1" {
                 if environment["KIWIX_OURS_WIKI_BACK_HOME"] == "1" {
-                    try followVerifiedWikiBack()
+                    try followVerifiedWikiBack(from: title)
                 } else {
                     try readerNavigationControl().tap()
                     try tap(button("Archive home"))

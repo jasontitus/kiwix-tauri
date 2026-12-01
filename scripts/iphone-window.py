@@ -1750,12 +1750,15 @@ def simulator_checkpoint(window, phase, nonce, bundle, log, deadline, runner_bun
     foreground = foreground_observer(window, log, phase, nonce, bundle)
     slug = phase.replace("/", "-")
     foreground()
+    # simctl can finish encoding a full-resolution PNG after five seconds.
+    # Use the normal simulator command budget; the XCTest heartbeat freshness
+    # check is independent, and the shared window still reserves cleanup time.
     window.ctl(slug + "-before-screen", ["capture", "screenshot", "--destination",
-               str(window.output / (slug + "-before.png"))], 5)
+               str(window.output / (slug + "-before.png"))])
     semantic = semantic_check(slug + "-before", phase)
     foreground()
     window.ctl(slug + "-after-screen", ["capture", "screenshot", "--destination",
-               str(window.output / (slug + "-after.png"))], 5)
+               str(window.output / (slug + "-after.png"))])
     result = {"platform": "simulator", "phase": phase, "status": "ui_state_observed",
               "semantic_before": semantic, "semantic_after": semantic_check(slug + "-after", phase),
               "physical_memory": "not-applicable", "physical_memory_tested": False,
