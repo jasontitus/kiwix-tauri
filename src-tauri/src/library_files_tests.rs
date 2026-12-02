@@ -1253,7 +1253,6 @@ fn permanent_split_delete_leaves_no_staging_directory() {
     assert_eq!(std::fs::read_dir(&root.0).unwrap().count(), 0, "parts and staging are gone");
 }
 
-#[cfg(any(all(unix, desktop), target_os = "linux"))]
 fn single_fixture(root: &Temp, name: &str) -> Book {
     fixture_book(root, "small.zim", name)
 }

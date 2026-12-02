@@ -53,6 +53,9 @@ for (const statement of readerEffect.body.statements) {
 // boundary makes a DOM/player replacement visible without a native WebView.
 const readerAdmission = ts.transpileModule(`globalThis.clearHistoryTraversal = ${historyCleanup.getText(readerTree)};
 globalThis.readerAdmission = () => {
+  // The identity gate is independent of deferred restricted-mode retirement;
+  // that path is exercised by test-reader-fresh-document.mjs.
+  const resumePendingFreshReopen = () => false;
   ${admissionPrefix.join("\n")}
   replaceReaderDocument();
 };`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
