@@ -31,6 +31,8 @@ In the earlier iPhone run (`87797997…`), all three installs succeeded but iOS 
 
 A later startup-only Samsung diagnostic stopped at `local-activity` without reporting window geometry (receipt SHA-256 `1125b376…`). That check grouped activity and decor identity, lifecycle and window mode, so the receipt does not identify which condition failed or whether an overlay was present. No input was sent; both diagnostic packages were removed and the expected Trash state matched before and after the window.
 
+On the Samsung, the `320dd091…` refusal (`link acquire AX frame absent`) came before any tap on Animal. The harness requires a matching named article region to scope its native link lookup, and its scoped lookup found none. The receipt does not retain that tree, so the cause is not established and no lookup relaxation has been made. The automated Samsung qualification remains unqualified pending a new owner-granted window. This refusal does not show that the reader failed to display the region.
+
 On the API 36 emulator, Android acknowledged an accessibility click on the Wikipedia index’s Animal link, but the index remained visible and no Animal article appeared within 65 seconds (`7c7f1c57…`). This did not establish whether the cause was Kiwix, WebView, or the test command. Native touch and TalkBack are different paths: a passing touch result does not qualify TalkBack.
 
 A separate emulator run (`6d2ea325…`) imported Wikipedia through Files. A screenshot taken after the native tap intended for Animal showed the Bird heading and taxobox. The test was still waiting for Animal; it never reached Eukaryote or search. The run failed and confirmed cleanup. The screenshot establishes which article was displayed, not why.
