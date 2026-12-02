@@ -1,0 +1,12 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.kiwix.workbench.qa012.test" android:versionCode="1" android:versionName="0.1.2-qualification">
+    <uses-sdk android:minSdkVersion="35" android:targetSdkVersion="36" />
+    <application android:label="Kiwix isolated reader qualification" android:allowBackup="false" android:usesCleartextTraffic="false" android:debuggable="true" android:testOnly="true">
+        <provider android:name=".FixtureDocumentsProvider" android:authorities="org.kiwix.workbench.qa012.test.fixture"
+            android:exported="true" android:grantUriPermissions="true" android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+    <instrumentation android:name="org.kiwix.workbench.qa012.test.ReaderInstrumentation" android:targetPackage="org.kiwix.workbench.qa012" android:functionalTest="true" />
+</manifest>
