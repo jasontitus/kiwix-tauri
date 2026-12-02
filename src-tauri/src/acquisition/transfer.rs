@@ -168,13 +168,17 @@ pub(super) async fn execute_transfer(
     // so it takes the ordinary request path below.
     let complete_part = !snapshot.segmented
         && downloaded >= 80
-        && known_total == Some(downloaded)
+        && known_total.is_none_or(|total| total == downloaded)
         && {
             let mut header = [0u8; 80];
             file.seek(std::io::SeekFrom::Start(0)).await.map_err(|e| e.to_string())?;
             file.read_exact(&mut header).await.is_ok()
                 && header[..4] == *b"ZIM\x04"
                 && zim_length(&header, downloaded) == ZimLength::Whole
+                // A legacy row may have lost its catalog-sized total on
+                // reload. A modern header proves the file's own length; an
+                // early header has no checksum field and cannot.
+                && (known_total.is_some() || header[56..64] != 72u64.to_le_bytes())
         };
     // A byte count is not proof of object identity. Never append without If-Range.
     if !complete_part && downloaded > 0 && validator(&snapshot).is_none() {

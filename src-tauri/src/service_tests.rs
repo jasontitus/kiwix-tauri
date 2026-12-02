@@ -203,9 +203,11 @@ async fn article_preview_resolves_local_raster_artwork_without_external_or_overs
         assert_eq!(preview["excerpt"], excerpt, "{path}");
     }
     // A Wikipedia-sized article previews from its 256 KiB prefix.
+    let control_started = std::time::Instant::now();
     let preview = service.clone().dispatch(
         "article_preview", json!({"bookId":id,"path":"large.html"}),
     ).await.unwrap();
+    let control = control_started.elapsed();
     assert_eq!(preview["excerpt"], "Large article lead paragraph.");
     // Hostile nesting is refused while parsing: the title still previews.
     let started = std::time::Instant::now();
@@ -215,7 +217,9 @@ async fn article_preview_resolves_local_raster_artwork_without_external_or_overs
     let elapsed = started.elapsed();
     assert_eq!((&preview["title"], &preview["excerpt"], &preview["thumbnail"]),
         (&json!("deep.html"), &json!(""), &Value::Null));
-    assert!(elapsed < std::time::Duration::from_millis(if cfg!(debug_assertions) { 500 } else { 50 }), "{elapsed:?}");
+    // The bound only catches a parser that walks the hostile nesting instead
+    // of refusing it; compare against the normal article on this machine.
+    assert!(elapsed <= control * 10 + std::time::Duration::from_millis(50), "{elapsed:?} vs {control:?}");
     service.shutdown().await.unwrap();
 }
 fn tab(id: &str, book: &str) -> Tab {
@@ -3755,6 +3759,29 @@ async fn localswarm_seed_preparation_cancels_only_its_unaccepted_offer() {
 }
 
 #[tokio::test]
+async fn localswarm_seed_rejection_withdraws_the_reserved_preparation() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let id = service.clone().dispatch("localswarm_begin_seed_preparation", json!({})).await.unwrap();
+    let rejected = json!({
+        "preparationId": id,
+        "bookId": "test",
+        "installationId": "test",
+        "protected": true,
+        "pin": "old",
+    });
+    assert!(service.clone().dispatch("localswarm_seed", rejected).await.is_err());
+    let id = Uuid::parse_str(id.as_str().unwrap()).unwrap();
+    assert!(!service.seed_preparation_live("main", id), "the rejected reservation is still live");
+    // A stale sender without a parseable id must not withdraw a newer dialog.
+    let next = service.clone().dispatch("localswarm_begin_seed_preparation", json!({})).await.unwrap();
+    let next_id = Uuid::parse_str(next.as_str().unwrap()).unwrap();
+    assert!(service.clone().dispatch("localswarm_seed", json!({"pin":"old"})).await.is_err());
+    assert!(service.seed_preparation_live("main", next_id), "a malformed rejection withdrew the live preparation");
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn selected_offer_rejects_ambiguous_protection_instead_of_starting_open() {
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();
@@ -6394,6 +6421,30 @@ async fn an_archive_written_under_an_unmounted_mount_point_does_not_retire_the_v
     service.shutdown().await.unwrap();
 }
 
+#[cfg(all(desktop, unix))]
+#[tokio::test]
+async fn a_settled_file_does_not_note_the_monitored_folders_device() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let monitored = profile.0.join("watched-device");
+    std::fs::create_dir_all(&monitored).unwrap();
+    service.store.update(|state| {
+        state.settings.monitor_directories = vec![monitored.to_string_lossy().into_owned()];
+        Ok(())
+    }).unwrap();
+    let path = monitored.join("new.zim");
+    fixture_with_new_uuid(&path);
+    touch_archive(&path);
+    let canonical = monitored.canonicalize().unwrap();
+    assert!(!service.watched_devices.lock().unwrap().contains_key(&canonical));
+    service.apply_watch(crate::watch::WatchMessage::SettledFile(path.canonicalize().unwrap())).await.unwrap();
+    assert!(
+        !service.watched_devices.lock().unwrap().contains_key(&canonical),
+        "a single settled file must not establish the folder's device"
+    );
+    service.shutdown().await.unwrap();
+}
+
 #[cfg(desktop)]
 #[tokio::test]
 async fn a_cancelled_monitored_import_is_retried_not_remembered_as_damaged() {
@@ -6799,10 +6850,24 @@ async fn intake_cleanup_preserves_edition_reserved_split_cohort_but_not_its_fail
     service.store.update(|state| { state.edition_intents.push(intent); Ok(()) }).unwrap();
     // Even without the primary's native receipt, do not unlink its retained part.
     let (_, attempt) = native_intake(&[&part, &other]);
-    assert!(attempt.discard(&service.store, None).is_err());
-    assert_eq!(std::fs::read(primary).unwrap(), a);
-    assert_eq!(std::fs::read(part).unwrap(), b);
+    let error = attempt.discard(&service.store, None).unwrap_err();
+    assert!(error.contains("reserved"), "{error}");
+    assert_eq!(std::fs::read(&primary).unwrap(), a);
+    assert_eq!(std::fs::read(&part).unwrap(), b);
     assert!(!other.exists());
+    // With the primary present, the edition reservation still protects the
+    // whole cohort; the store guard sees the real tracked path.
+    let (_, attempt) = native_intake(&[&primary, &part]);
+    let error = attempt.discard(&service.store, None).unwrap_err();
+    assert!(error.contains("reserved"), "{error}");
+    assert_eq!(std::fs::read(&primary).unwrap(), a);
+    assert_eq!(std::fs::read(&part).unwrap(), b);
+    // Without a reservation, an orphan part is only a staging copy and must
+    // not leak into the intake root.
+    service.store.update(|state| { state.edition_intents.clear(); Ok(()) }).unwrap();
+    let (_, attempt) = native_intake(&[&part]);
+    assert!(attempt.discard(&service.store, None).is_ok());
+    assert!(!part.exists(), "an unreserved orphan split part was not removed");
     service.shutdown().await.unwrap();
 }
 

@@ -733,6 +733,202 @@ fn durable_stored(root: &Path, id: &str, bytes: &[u8], status: &str) -> StoredJo
 }
 
 #[test]
+fn legacy_catalog_size_is_not_enforced_after_reload() {
+    let root = test_directory();
+    let store = test_store(&root);
+    let state_dir = root.join("state");
+    let manager = DownloadManager::new(
+        state_dir.clone(), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let id = Uuid::new_v4().to_string();
+    // A row written by an earlier version: the direct internet job carries
+    // the catalog's display length as if it were the object's exact size.
+    let stored = durable_stored(&root, &id, &zim_bytes(b'a', 128), "paused");
+    assert_eq!(stored.expected_size, stored.job.total);
+    {
+        let mut state = manager.inner.state().unwrap();
+        state.jobs.insert(id.clone(), stored);
+        manager.inner.save(&state).unwrap();
+    }
+    drop(manager);
+
+    let manager = DownloadManager::new(
+        state_dir, store, crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let loaded = manager.inner.snapshot(&id).unwrap();
+    assert_eq!(loaded.expected_size, None, "a catalog display length is not an exact object size");
+    assert_eq!(loaded.job.total, None, "resume must not prompt from a catalog display length");
+    drop(manager);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn reload_preserves_a_response_total_for_a_paused_single_stream_part() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/fixture.zim", listener.local_addr().unwrap());
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(
+        root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let bytes = zim_bytes(b'r', 128);
+    let total = bytes.len() as u64;
+    let id = seed_partial(&manager, &root, url, &bytes, total);
+    // A current-code direct row after a response: `expected_size` is gone,
+    // while `job.total` is the exact length the response established.
+    manager.inner.update(&id, |stored| {
+        stored.expected_size = None;
+        stored.job.total = Some(total);
+        stored.job.sha256 = Some(hex::encode(Sha256::digest(&bytes)));
+    }).unwrap();
+    drop(manager);
+
+    let restarted = DownloadManager::new(
+        root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let loaded = restarted.inner.snapshot(&id).unwrap();
+    assert_eq!(loaded.expected_size, None);
+    assert_eq!(loaded.job.total, Some(total), "reload must keep a response total");
+    restarted.resume(&id, None).await.unwrap();
+    let job = finished_job(&restarted, &id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(),
+        "a complete part was finished with a network request"
+    );
+    drop(restarted);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn legacy_complete_single_stream_part_finishes_offline_after_reload() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/fixture.zim", listener.local_addr().unwrap());
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(
+        root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let bytes = zim_bytes(b'l', 128);
+    let total = bytes.len() as u64;
+    let id = seed_partial(&manager, &root, url, &bytes, total);
+    // The shape left by an older build: a direct single-stream row whose
+    // catalog display size was copied into both fields, with every byte on
+    // disk and no response total to distinguish it from that display size.
+    manager.inner.update(&id, |stored| {
+        stored.expected_size = Some(total);
+        stored.job.total = Some(total);
+        stored.job.sha256 = Some(hex::encode(Sha256::digest(&bytes)));
+    }).unwrap();
+    drop(manager);
+
+    let restarted = DownloadManager::new(
+        root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let loaded = restarted.inner.snapshot(&id).unwrap();
+    assert_eq!(loaded.expected_size, None);
+    assert_eq!(loaded.job.total, None, "the legacy catalog size is not an exact object size");
+    restarted.resume(&id, None).await.unwrap();
+    let job = finished_job(&restarted, &id).await;
+    assert_eq!(job.status, "complete", "{:?}", job.error);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), listener.accept()).await.is_err(),
+        "a complete legacy part was finished with a network request"
+    );
+    drop(restarted);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_complete_direct_download_restores_destination_length_on_reload() {
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(
+        root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let bytes = zim_bytes(b'c', 128);
+    let catalog_total = 4096;
+    let id = seed_partial(
+        &manager, &root, "http://127.0.0.1:9/fixture.zim".into(), &bytes, catalog_total,
+    );
+    let (destination, part) = paths(&manager.inner.snapshot(&id).unwrap().job).unwrap();
+    manager.inner.update(&id, |stored| {
+        stored.job.status = "complete".into();
+        stored.expected_size = Some(catalog_total);
+        stored.job.total = Some(catalog_total);
+    }).unwrap();
+    fs::write(&destination, &bytes).unwrap();
+    fs::remove_file(&part).unwrap();
+    drop(manager);
+
+    let restarted = DownloadManager::new(
+        root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let loaded = restarted.inner.snapshot(&id).unwrap();
+    assert_eq!(loaded.expected_size, None);
+    assert_eq!(
+        loaded.job.total, Some(bytes.len() as u64),
+        "a completed legacy row adopts the exact destination length",
+    );
+    assert_eq!(loaded.job.status, "complete");
+    assert_eq!(
+        loaded.job.error, None,
+        "an intact completed archive is not reported missing or changed",
+    );
+    drop(restarted);
+
+    let restarted = DownloadManager::new(
+        root.join("state"), store, crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let loaded = restarted.inner.snapshot(&id).unwrap();
+    assert_eq!(
+        loaded.job.total, Some(bytes.len() as u64),
+        "the repaired total is stable across reloads",
+    );
+    assert_eq!(loaded.job.error, None);
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_complete_non_regular_destination_stays_historical_on_reload() {
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(
+        root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let bytes = zim_bytes(b'd', 128);
+    let catalog_total = 4096;
+    let id = seed_partial(
+        &manager, &root, "http://127.0.0.1:9/fixture.zim".into(), &bytes, catalog_total,
+    );
+    let (destination, part) = paths(&manager.inner.snapshot(&id).unwrap().job).unwrap();
+    manager.inner.update(&id, |stored| {
+        stored.job.status = "complete".into();
+        stored.expected_size = Some(catalog_total);
+        stored.job.total = Some(catalog_total);
+    }).unwrap();
+    fs::remove_file(&part).unwrap();
+    fs::create_dir(&destination).unwrap();
+    drop(manager);
+
+    let restarted = DownloadManager::new(
+        root.join("state"), store, crate::update_admission::AdmissionGate::default(),
+    ).unwrap();
+    let loaded = restarted.inner.snapshot(&id).unwrap();
+    assert_eq!(loaded.job.status, "complete", "a replaced completed archive stays historical");
+    assert_eq!(loaded.job.total, None, "a non-regular destination supplies no exact length");
+    assert_eq!(
+        loaded.job.error.as_deref(),
+        Some("Completed archive is missing or has changed length"),
+    );
+    drop(restarted);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn failed_final_history_write_preserves_publication_and_recovers_on_restart() {
     let root = test_directory();
     let store = test_store(&root);
@@ -1823,7 +2019,10 @@ async fn validated_416_publishes_already_complete_partial_file() {
     let root = test_directory();
     let store = test_store(&root);
     let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
-    let bytes = zim_bytes(b'a', 128);
+    let mut bytes = zim_bytes(b'a', 128);
+    // An early header has no checksum offset: only the 416 response can prove
+    // this part's length.
+    bytes[56..64].copy_from_slice(&72u64.to_le_bytes());
     let id = seed_partial(&manager, &root, url, &bytes, 128);
     // No total was ever learned, so only the server can say the part is whole.
     manager.inner.update(&id, |stored| {

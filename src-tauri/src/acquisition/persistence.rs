@@ -99,6 +99,51 @@ pub(super) fn validate_loaded_download(id: &str, stored: &mut StoredJob) -> Resu
         checked_url(&stored.job.url, true)?;
         if let Some(url) = &stored.transfer_url { checked_url(url, true)?; }
     }
+    // Rows written before admission stopped enforcing catalog display sizes
+    // still carry that rounded size in `expected_size`. Keep only sizes that
+    // are exact by construction: a native admission, a shared-library grant,
+    // or a Metalink that already resolved to a mirror. A direct internet
+    // response establishes its own length.
+    let resolved_metalink = !stored.job.url.starts_with("kiwix-library:")
+        && Url::parse(&stored.job.url).is_ok_and(|url| {
+            url.path().ends_with(".meta4") || url.path().ends_with(".metalink")
+        })
+        && stored.transfer_url.is_some();
+    if stored.native.is_none()
+        && !stored.job.url.starts_with("kiwix-library:")
+        && !resolved_metalink
+    {
+        // Before admission stopped enforcing catalog display sizes, the
+        // catalog size could be copied into both fields. A total that differs
+        // from `expected_size`, or a row that never reached a transfer URL,
+        // may instead be the exact length a response established. Compute
+        // this before clearing `expected_size`.
+        let catalog_total = stored.transfer_url.is_none()
+            || stored.expected_size == stored.job.total;
+        stored.expected_size = None;
+        if let Some(publication) = &stored.publication {
+            stored.job.total = Some(publication.size);
+        } else if catalog_total
+            && matches!(
+                stored.job.status.as_str(),
+                "queued" | "downloading" | "paused" | "failed"
+            )
+        {
+            stored.job.total = None;
+        } else if stored.job.status == "complete"
+            && (catalog_total || stored.job.total.is_none())
+        {
+            // A completed legacy direct row has no response total to keep.
+            // Its destination is the only remaining exact length; the import
+            // worker still verifies ownership and digest before registration.
+            let (destination, _) = paths(&stored.job)?;
+            // A replaced or unreadable destination is handled by the complete
+            // branch below, which keeps the row historical. Do not turn that
+            // probe into a validation failure here.
+            stored.job.total =
+                regular_file(&destination).ok().flatten().map(|metadata| metadata.len());
+        }
+    }
     if let Some(native) = &stored.native {
         Uuid::parse_str(&native.generation).map_err(|_| "Invalid native download generation")?;
         if stored.segmented || stored.segments.is_some()

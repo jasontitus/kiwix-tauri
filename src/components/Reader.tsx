@@ -816,6 +816,7 @@ export default function Reader(props: ReaderProps) {
   // from that same frame can clear it instead of leaving a false failure.
   const watchdogFrame = useRef("");
   const freshOrigin = useRef(false);
+  const pendingFreshReopen = useRef(false);
   const openSequence = useRef(0);
   const searchSequence = useRef(0);
   const searchDebounce = useRef<number | undefined>(undefined);
@@ -2382,6 +2383,10 @@ export default function Reader(props: ReaderProps) {
       }
       return;
     }
+    // A restricted-mode write may settle while this reader is suspended or
+    // non-interactive. Retire its retained document before the fresh open can
+    // drop the frame, then reopen through the reload path.
+    if (resumePendingFreshReopen()) return;
     const key = `${tab.id}\n${tab.bookId ?? ""}\n${tab.path}\n${reload}\n${props.privacyGeneration}`;
     if (resolvedKey.current === key) {
       const retained = retainedActivation.current;
@@ -5013,8 +5018,24 @@ export default function Reader(props: ReaderProps) {
       tabRef.current.path === current.path
     ) {
       setFrame(null);
-      setReload((value) => value + 1);
+      // A suspended or non-interactive reader is reopened by the effect when
+      // it next becomes foregrounded; it must not start loading behind the
+      // suspension or a modal. The retirement above already released storage.
+      if (!latest.current.suspended && latest.current.interactive)
+        setReload((value) => value + 1);
     }
+  };
+  // A policy write that settled while the reader was backgrounded or behind a
+  // dialog cannot retire the document until it is foregrounded. Retire through
+  // the normal handoff before the open effect drops the retained frame.
+  const resumePendingFreshReopen = () => {
+    if (!pendingFreshReopen.current) return false;
+    // Keep the open effect blocked even when retirement must wait; otherwise
+    // it would drop the retained frame before the pagehide/storage handoff.
+    if (latest.current.suspended || !latest.current.interactive) return true;
+    pendingFreshReopen.current = false;
+    void reopenFreshDocument();
+    return true;
   };
   const [restrictedBusy, setRestrictedBusy] = useState(false);
   const restricted = frame?.location.restricted === true;
@@ -5031,20 +5052,49 @@ export default function Reader(props: ReaderProps) {
       activeFrame.current.frameId === frame.frameId &&
       latest.current.privacyGeneration === frame.privacyGeneration &&
       tabRef.current.id === current.id && tabRef.current.bookId === current.bookId &&
-      // The bridge updates the live frame and tab together on hash/history
-      // navigation. A tab pointing elsewhere is a pending shell open.
-      tabRef.current.path === activeFrame.current.location.path;
+      // A shell-driven path update can point at the next article before the
+      // displayed frame has moved. The displayed document is still the
+      // initiating one; the pending destination must open under the policy.
+      (tabRef.current.path === activeFrame.current.location.path ||
+        frame.location.path === activeFrame.current.location.path);
+    // Suspension and interactivity changes advance the open sequence while
+    // retaining this exact document for background media. The native policy
+    // write is book-scoped and still belongs to this tab then; only a replaced
+    // frame, session, privacy generation, or tab has no authority.
+    const sameDocument = () => alive.current &&
+      frameRef.current?.contentWindow === source &&
+      activeFrame.current?.sessionId === frame.sessionId &&
+      activeFrame.current.frameId === frame.frameId &&
+      latest.current.privacyGeneration === frame.privacyGeneration &&
+      tabRef.current.id === current.id && tabRef.current.bookId === current.bookId &&
+      (tabRef.current.path === activeFrame.current.location.path ||
+        frame.location.path === activeFrame.current.location.path);
     if (!ownsDocument()) return;
     setRestrictedBusy(true);
     try {
       const next = await setReaderRestricted(current.bookId, !restricted);
-      if (!ownsDocument()) return;
-      publishTab({ ...tabRef.current, restricted: next });
-      // The policy is the Content-Security-Policy of a newly served document.
-      // The banner follows the frame, so it changes only with that document.
-      await reopenFreshDocument();
+      if (ownsDocument()) {
+        publishTab({ ...tabRef.current, restricted: next });
+        // The policy is the Content-Security-Policy of a newly served document.
+        // The banner follows the frame, so it changes only with that document.
+        await reopenFreshDocument();
+      } else if (sameDocument()) {
+        // The current document keeps its old CSP, so it must not present the
+        // new policy as active. Force a fresh open when it is foregrounded
+        // again, rather than restoring the retained document with stale state.
+        publishTab({ ...tabRef.current, restricted: next });
+        resolvedKey.current = "";
+        freshOrigin.current = true;
+        // A foreground reader retires its document now. A suspended or
+        // non-interactive one defers the retirement to the open effect, which
+        // cannot drop the retained frame without the pagehide/storage handoff.
+        if (!latest.current.suspended && latest.current.interactive)
+          await reopenFreshDocument();
+        else
+          pendingFreshReopen.current = true;
+      }
     } catch (value) {
-      if (ownsDocument()) report(value);
+      if (ownsDocument() || sameDocument()) report(value);
     } finally {
       if (alive.current) setRestrictedBusy(false);
     }

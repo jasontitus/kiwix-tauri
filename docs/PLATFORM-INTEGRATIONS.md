@@ -41,9 +41,9 @@ Let local AI agents search and read the user's offline library: Claude Desktop, 
 ### Shape
 1. **Relay binary: `kiwix-mcp` (`kiwix-mcp.exe` on Windows).**
    - A small console executable shipped beside the app.
-   - **It is a separate crate,** shipped through Tauri's `externalBin` (whose file names carry the target triple). A `src/bin` target in the app package would inherit `build.rs` link directives for libzim and the Tauri resources.
+   - **It is a separate crate,** shipped through Tauri's `externalBin` (whose file names carry the target triple). A `src/bin` target in the app package would inherit the app's native link directives and Tauri resources.
    - It is code-signed with the app. On macOS it uses the hardened runtime and is not sandbox-signed, so it can reach the socket.
-   - It never takes the profile lock, never opens a window, and links neither libzim nor WebView.
+   - It never takes the profile lock, never opens a window, and links neither the app's native reader nor WebView.
    - It speaks newline-delimited JSON-RPC on stdio and forwards tool calls to the running app over IPC.
    - **It answers locally, without the app:**
      - `initialize`, `ping` and `server/discover`;
@@ -108,7 +108,7 @@ Let local AI agents search and read the user's offline library: Claude Desktop, 
   - search: ≤ 20 hits per page, with a 10-second budget. `search::run` returns all results or a cancellation, never part of a page. A timeout is therefore a tool error: "The request took too long. Search fewer archives (archiveIds) and try again."
   - MCP searches use a fixed configuration: snippets are always on, independent of the user's `show_search_snippets` display setting, and a call never builds spelling dictionaries.
   - read: ≤ 1 MiB of entry body read, and ≤ 40k characters returned per call, continued with `offset`/`nextOffset`;
-  - **at most 2 concurrent calls.** The concurrency permit is held until the native libzim call actually returns, not merely until the async wrapper times out, so abandoned native work cannot pile up.
+  - **at most 2 concurrent calls.** The concurrency permit is held until the native reader call actually returns, not merely until the async wrapper times out, so abandoned native work cannot pile up.
   - a token-bucket rate limit of 60 calls per minute and a burst of 10, **app-wide**, because a client can start many relays. When it is exceeded, the call gets a tool error.
   - calls take no privacy read lease, so a settings save never waits for them. Entering private or read-only mode, or turning the connector off, stops it inside the save: queued and in-flight calls are cancelled at their next checkpoint, and a result that still completes is discarded before it reaches the relay. A failed save restores the connector to match the saved settings.
 - **Sanitising archive text.** Every archive-derived string is sanitised, not only article text. That covers archive titles and descriptions, article titles, snippets and ZIM metadata, in all three tools; paths are percent-encoded, and errors returned to an agent are fixed sentences that never carry local file paths. The sanitiser:
@@ -260,10 +260,7 @@ Optional meaning-based search ("articles about …") and on-device article summa
 - **Target:** `aarch64-pc-windows-msvc`. It is a Rust tier 1 target, and WebView2 is native on ARM64.
 - **Dependencies:**
   - **MSVC:** the ARM64 toolset (Visual Studio component `Microsoft.VisualStudio.Component.VC.Tools.ARM64`).
-  - **libzim SDK:** built for ARM64 with the same patches through meson, with the MSVC ARM64 cross toolchain:
-    - **ICU:** the official 74.2 `WinARM64` binaries;
-    - **zstd, zlib, xz:** from source;
-    - **Xapian:** from source. This is the main risk, because its MSVC build is the least exercised part.
+  - **Rust reader:** `zimru` and `zimfile-xapian` build for `aarch64-pc-windows-msvc` from the pinned Git revisions; the app links no C++ libzim or Xapian SDK. The x64 Rust dependency set is the reference.
   - **sherpa-onnx:** `win-arm64-shared`, with the DLL hashes pinned as for x64.
 - **Packaging:** an NSIS installer per architecture, `Kiwix_<v>_arm64-setup.exe`.
 - **Checks:** a build step checks the PE machine type (`0xAA64`) of every shipped `.exe` and `.dll`, and fails on any x64 or x86 binary. The NSIS installer, uninstaller and NSIS plugins are x86 by design and are exempt.

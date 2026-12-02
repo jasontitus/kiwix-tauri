@@ -8,7 +8,7 @@ import { createServer } from "vite";
 // against the development bundle so React StrictMode replays every effect.
 // Same harness as test-frontend-surfaces.mjs: a disposable browser profile and
 // a service fixture; nothing leaves the test origin.
-const skip = !process.env.KIWIX_TEST_CHROME && !process.env.CI && "set KIWIX_TEST_CHROME to a Chromium executable";
+const skip = !process.env.KIWIX_TEST_CHROME && "set KIWIX_TEST_CHROME to a Chromium executable";
 
 // Installed before any page script. Tests change `window.results`,
 // `window.failures` and `window.delays` to steer the service.
@@ -78,7 +78,7 @@ function fixture() {
 }
 
 async function open(t, { article = false } = {}) {
-  assert.ok(process.env.KIWIX_TEST_CHROME, "CI must set KIWIX_TEST_CHROME to a Chromium executable; this browser test may not be skipped");
+  assert.ok(process.env.KIWIX_TEST_CHROME, "KIWIX_TEST_CHROME must point to a Chromium executable; this browser test may not be skipped");
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: true }, logLevel: "silent" });
   await server.listen();
   t.after(() => server.close());

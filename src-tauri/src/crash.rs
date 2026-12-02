@@ -1431,9 +1431,10 @@ mod tests {
             // The floor absorbs timer noise.
             let allowed = small.max(std::time::Duration::from_millis(5)) * 10;
             assert!(large <= allowed, "{unit:?}: {small:?} for the bound, {large:?} for four times as much");
-            // Generous for a shared, unoptimised test build; the quadratic
-            // version needed 400 ms to 1 s here.
-            assert!(small < std::time::Duration::from_millis(300), "{unit:?}: {small:?}");
+            // Generous for a shared, unoptimised test build under parallel
+            // load; the relative bound above is the complexity check. The
+            // quadratic version needed 400 ms to 1 s here.
+            assert!(small < std::time::Duration::from_secs(5), "{unit:?}: {small:?}");
         };
         for unit in [
             "a://b<", "file:x<", "zz://q`", "password=\"\" ", "data:x\n", "/a: ", " \\a", "a:", "'password'", "token='x ", "C:\\a\" ", "a@b-", "a.b@", "Pin", "~a", "pin=a( ", "'pin')",

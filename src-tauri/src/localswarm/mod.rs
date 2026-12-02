@@ -1110,7 +1110,7 @@ impl LocalSwarmManager {
             // `operation` so a slow/unreachable peer cannot freeze unrelated
             // LocalSwarm controls (pause, resume, stop, discovery, cleanup),
             // while `receive_setup_gate` still lets `stop()` fence in-flight dials.
-            let retry_target = acknowledgement.as_ref().and_then(|_| code.as_ref())
+            let retry_target = acknowledgement.as_ref().and(code.as_ref())
                 .and_then(|c| c.attempt.first_hint().map(|h| ConnectionTarget::from_hint(&h, direct)));
             let (host, mut session) = self.session(&target, retry_target.as_ref(), &sid, code.as_deref(), &cancel).await?;
             supported(session.manifest())?;

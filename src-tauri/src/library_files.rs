@@ -43,12 +43,15 @@ static DUPLICATE_INTAKE_HOOK: Mutex<Option<(std::thread::ThreadId, Box<dyn FnOnc
 #[cfg(test)]
 pub(crate) static EDITION_VERIFY_READ_FAILURES: Mutex<Option<(PathBuf, u8)>> = Mutex::new(None);
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
+type BeforeDeleteCapture = std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>>;
+#[cfg(test)]
 thread_local! {
     /// Test-only: fail the Nth exclusive rename on this thread, so the
     /// staged-delete restore path can be exercised without a second volume.
     /// Per thread, so tests running in parallel cannot take each other's.
     static MOVE_FAILURE_AT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
-    static BEFORE_DELETE_CAPTURE: std::cell::RefCell<Option<Box<dyn FnOnce(&Path)>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_DELETE_CAPTURE: BeforeDeleteCapture = const { std::cell::RefCell::new(None) };
     /// Test-only: the free space this thread sees on every volume, so the
     /// space check can be exercised without filling a disk.
     static FREE_SPACE_OVERRIDE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };

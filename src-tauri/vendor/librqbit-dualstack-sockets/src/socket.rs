@@ -95,8 +95,8 @@ fn address_family_unsupported(error: &std::io::Error) -> bool {
     }
     #[cfg(windows)]
     {
-        // WSAEAFNOSUPPORT
-        error.raw_os_error() == Some(10047)
+        // WSAEAFNOSUPPORT or WSAEPROTONOSUPPORT
+        matches!(error.raw_os_error(), Some(10047 | 10043))
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -16,7 +16,7 @@ const declarations = new Map();
 let reload;
 function visit(node) {
   if (ts.isVariableDeclaration(node) &&
-      ["reopenFreshDocument", "toggleRestricted"].includes(node.name.getText(tree)))
+      ["reopenFreshDocument", "resumePendingFreshReopen", "toggleRestricted"].includes(node.name.getText(tree)))
     declarations.set(node.name.getText(tree), node.initializer);
   if (ts.isJsxElement(node) && node.openingElement.tagName.getText(tree) === "button" &&
       node.children.some((child) => child.getText(tree).includes('t("Reload article")')))
@@ -25,7 +25,7 @@ function visit(node) {
   ts.forEachChild(node, visit);
 }
 visit(tree);
-assert.ok(declarations.size === 2 && reload, "exercise the production restricted-mode and reload handlers");
+assert.ok(declarations.size === 3 && reload, "exercise the production restricted-mode, resume and reload handlers");
 const compiled = ts.transpileModule(`
   ${[...declarations].map(([name, value]) => `globalThis.${name} = ${value.getText(tree)};`).join("\n")}
   globalThis.reloadArticle = ${reload.getText(tree)};
@@ -49,7 +49,7 @@ function reader({ registered = true } = {}) {
   const context = vm.createContext({
     tabRef: ref(tab), latest: ref({ privacyGeneration: 7, interactive: true }), alive: ref(true),
     frameRef: ref({ contentWindow: sourceWindow }), resolvedKey: ref("resolved"),
-    activeFrame: ref(session), openSequence: ref(0),
+    freshOrigin: ref(false), pendingFreshReopen: ref(false), activeFrame: ref(session), openSequence: ref(0),
     frame: session, restricted: false, restrictedBusy: false,
     t: (text) => text,
     deactivateFrame() {
@@ -107,16 +107,28 @@ test("toggling restricted mode retires the document and reopens it in a new fram
   }
 });
 
+test("a restriction change while a shell path is pending applies to the displayed document and keeps the destination", async () => {
+  const r = reader();
+  r.context.tabRef.current = { ...r.context.tabRef.current, path: "B" };
+  const done = r.context.toggleRestricted();
+  await turn();
+  assert.deepEqual(r.events.slice(0, 2), [["native-restricted", "book", true], ["tab-restricted", true]],
+    "the displayed document starts the native write and the tab carries the new policy");
+  assert.equal(r.context.tabRef.current.path, "B", "the pending destination is preserved");
+  assert.equal(r.context.frame, r.session, "the frame keeps the policy it was served under until replaced");
+  assert.equal(r.context.resolvedKey.current, "");
+  assert.deepEqual(r.events.find((event) => event[0] === "retire"), ["retire", { restoreOnFailure: false }]);
+  r.finish(); await done;
+  assert.deepEqual(r.events.slice(-2), [["frame", null], ["reload", 1]]);
+  assert.deepEqual(r.errors, []);
+});
+
 test("a delayed policy write has no authority over a replacement reader", async () => {
   for (const overtake of [
     (ctx) => { ctx.alive.current = false; },
-    (ctx) => { ctx.latest.current.suspended = true; },
-    (ctx) => { ctx.latest.current.interactive = false; },
     (ctx) => { ctx.latest.current.privacyGeneration++; },
     (ctx) => { ctx.tabRef.current = { ...ctx.tabRef.current, id: "replacement-tab" }; },
-    // Pending shell open: the tab no longer points at the live session.
-    (ctx) => { ctx.tabRef.current = { ...ctx.tabRef.current, path: "B" }; },
-    (ctx) => { ctx.openSequence.current++; },
+    (ctx) => { ctx.activeFrame.current = null; },
     (ctx) => { ctx.activeFrame.current = { ...ctx.activeFrame.current, sessionId: "replacement" }; },
     (ctx) => { ctx.frameRef.current = { contentWindow: {} }; },
   ]) {
@@ -132,6 +144,138 @@ test("a delayed policy write has no authority over a replacement reader", async 
     assert.deepEqual(r.events, [], "neither the tab nor the window-wide storage registry was touched");
     assert.deepEqual(r.errors, []);
   }
+});
+
+test("a delayed policy write follows the retained document through suspension or interactivity loss", async () => {
+  for (const overtake of [
+    (ctx) => { ctx.latest.current.suspended = true; ctx.openSequence.current++; },
+    (ctx) => { ctx.latest.current.interactive = false; },
+  ]) {
+    const r = reader();
+    let complete;
+    r.context.setReaderRestricted = (bookId, next) => {
+      r.events.push(["native-restricted", bookId, next]);
+      return new Promise((resolve) => { complete = resolve; });
+    };
+    const done = r.context.toggleRestricted();
+    assert.equal(typeof complete, "function", "the initiating document started the native write");
+    overtake(r.context);
+    complete(true);
+    await done;
+    assert.deepEqual(r.events.slice(0, 2), [["native-restricted", "book", true], ["tab-restricted", true]]);
+    assert.equal(r.context.tabRef.current.restricted, true, "the policy follows the retained tab");
+    assert.equal(r.context.resolvedKey.current, "", "the retained document reopens instead of restoring its old CSP");
+    assert.equal(r.context.freshOrigin.current, true, "the reopen must not reuse the old document's origin state");
+    assert.equal(r.context.pendingFreshReopen.current, true,
+      "retirement waits until the reader is foregrounded and interactive");
+    assert.deepEqual(r.events.find((event) => event[0] === "retire"), undefined,
+      "a suspended or non-interactive reader does not retire its storage host");
+    assert.equal(r.context.resumePendingFreshReopen(), true,
+      "the open effect stays blocked while retirement cannot start");
+    assert.equal(r.context.pendingFreshReopen.current, true);
+    r.context.latest.current.suspended = false;
+    r.context.latest.current.interactive = true;
+    assert.equal(r.context.resumePendingFreshReopen(), true);
+    await turn();
+    r.finish();
+    await turn();
+    assert.deepEqual(r.events.find((event) => event[0] === "retire"), ["retire", { restoreOnFailure: false }],
+      "the retained document is retired before the deferred fresh open can drop its frame");
+    assert.deepEqual(r.events.filter((event) => event[0] === "frame"), [["frame", null]]);
+    assert.deepEqual(r.events.filter((event) => event[0] === "reload"), [["reload", 1]]);
+    assert.deepEqual(r.errors, []);
+    assert.equal(r.context.restrictedBusy, false);
+  }
+});
+
+test("a delayed policy write keeps a pending destination when the document is retained", async () => {
+  const r = reader();
+  let complete;
+  r.context.setReaderRestricted = (bookId, next) => {
+    r.events.push(["native-restricted", bookId, next]);
+    return new Promise((resolve) => { complete = resolve; });
+  };
+  const done = r.context.toggleRestricted();
+  assert.equal(typeof complete, "function", "the initiating document started the native write");
+  r.context.tabRef.current = { ...r.context.tabRef.current, path: "B" };
+  r.context.latest.current.suspended = true;
+  r.context.openSequence.current++;
+  complete(true);
+  await done;
+  assert.deepEqual(r.events.slice(0, 2), [["native-restricted", "book", true], ["tab-restricted", true]]);
+  assert.equal(r.context.tabRef.current.path, "B", "the pending destination survives the retained-document write");
+  assert.equal(r.context.tabRef.current.restricted, true);
+  assert.equal(r.context.resolvedKey.current, "", "the retained document reopens instead of restoring its old CSP");
+  assert.equal(r.context.freshOrigin.current, true);
+  assert.equal(r.context.pendingFreshReopen.current, true);
+  assert.deepEqual(r.events.find((event) => event[0] === "retire"), undefined);
+  assert.equal(r.context.resumePendingFreshReopen(), true,
+    "the open effect stays blocked while retirement cannot start");
+  assert.equal(r.context.pendingFreshReopen.current, true);
+  r.context.latest.current.suspended = false;
+  r.context.latest.current.interactive = true;
+  assert.equal(r.context.resumePendingFreshReopen(), true);
+  await turn();
+  r.finish();
+  await turn();
+  assert.deepEqual(r.events.find((event) => event[0] === "retire"), ["retire", { restoreOnFailure: false }],
+    "the retained document is retired even when the pending destination replaces its frame");
+  assert.deepEqual(r.events.filter((event) => event[0] === "frame"), [["frame", null]],
+    "the retired document is removed; the pending destination opens on resume");
+  assert.deepEqual(r.events.filter((event) => event[0] === "reload"), [["reload", 1]],
+    "the pending destination opens through the reload path");
+  assert.deepEqual(r.errors, []);
+});
+
+test("a delayed policy reply after resume forces a fresh open", async () => {
+  const r = reader();
+  let complete;
+  r.context.setReaderRestricted = (bookId, next) => {
+    r.events.push(["native-restricted", bookId, next]);
+    return new Promise((resolve) => { complete = resolve; });
+  };
+  const done = r.context.toggleRestricted();
+  assert.equal(typeof complete, "function");
+  r.context.latest.current.suspended = true;
+  r.context.openSequence.current++;
+  // The resume effect already passed its resolvedKey check and restored the
+  // retained document before the native write settles.
+  r.context.latest.current.suspended = false;
+  complete(true);
+  r.finish();
+  await done;
+  assert.deepEqual(r.events, [
+    ["native-restricted", "book", true],
+    ["tab-restricted", true],
+    "deactivate",
+    ["ready", false],
+    ["loading", true],
+    ["retire", { restoreOnFailure: false }],
+    "deactivate",
+    ["frame", null],
+    ["reload", 1],
+  ]);
+  assert.equal(r.context.resolvedKey.current, "");
+  assert.equal(r.context.freshOrigin.current, true);
+  assert.equal(r.context.restrictedBusy, false);
+});
+
+test("a delayed policy rejection while the document is retained is reported", async () => {
+  const r = reader();
+  let fail;
+  r.context.setReaderRestricted = (bookId, next) => {
+    r.events.push(["native-restricted", bookId, next]);
+    return new Promise((_, reject) => { fail = reject; });
+  };
+  const done = r.context.toggleRestricted();
+  assert.equal(typeof fail, "function");
+  r.context.latest.current.suspended = true;
+  const error = new Error("policy write failed");
+  fail(error);
+  await done;
+  assert.deepEqual(r.errors, [error]);
+  assert.deepEqual(r.events, [["native-restricted", "book", true]]);
+  assert.equal(r.context.restrictedBusy, false);
 });
 
 test("Reload article retires the document and reopens it in a new frame", async () => {

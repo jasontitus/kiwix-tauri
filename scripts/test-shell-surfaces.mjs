@@ -7,7 +7,7 @@ import { createServer } from "vite";
 // so React StrictMode replays every effect. Same harness as
 // test-frontend-surfaces.mjs: a disposable browser profile and a service
 // fixture; nothing leaves the test origin.
-const skip = !process.env.KIWIX_TEST_CHROME && !process.env.CI && "set KIWIX_TEST_CHROME to a Chromium executable";
+const skip = !process.env.KIWIX_TEST_CHROME && "set KIWIX_TEST_CHROME to a Chromium executable";
 
 // Installed before any page script. `native` simulates the Tauri bridge the
 // way @tauri-apps/api/mocks does (IPC, events, plugin channels) so the mobile
@@ -137,7 +137,7 @@ function fixture(native) {
 let startupFailure = null;
 
 async function open(t, { native = false, userAgent, viewport = { width: 1280, height: 900 }, prepare } = {}) {
-  assert.ok(process.env.KIWIX_TEST_CHROME, "CI must set KIWIX_TEST_CHROME to a Chromium executable; this browser test may not be skipped");
+  assert.ok(process.env.KIWIX_TEST_CHROME, "KIWIX_TEST_CHROME must point to a Chromium executable; this browser test may not be skipped");
   if (startupFailure) assert.fail(`Not run: the shell did not start in an earlier test (${startupFailure})`);
   const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: true }, logLevel: "silent" });
   await server.listen();

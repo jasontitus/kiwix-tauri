@@ -540,21 +540,26 @@ mod tests {
         std::fs::create_dir(&directory).unwrap();
         let _remove = Remove(directory.clone());
         // Unbounded, html5ever alone takes seconds on 40,000 nested elements.
+        // A normal Wikipedia-sized article gives a same-machine baseline; the
+        // hostile parse must stay proportional to it rather than merely
+        // finishing under a fixed multi-second debug allowance.
+        let control_started = std::time::Instant::now();
+        assert!(sanitize(&crate::exports::test_article(6_000), 390, &CancellationToken::new()).is_ok());
+        let control = control_started.elapsed();
         let snapshot = Snapshot { html: "<div>".repeat(40_000), width: 390, height: 800,
             document_url: "http://127.0.0.1:1234/reader/article".into() };
         let started = std::time::Instant::now();
         let error = snapshot.document(&directory, &CancellationToken::new()).err().unwrap();
         let elapsed = started.elapsed();
         assert_eq!(error, "This article's markup is too deeply nested or too complex to export as a PDF");
-        assert!(elapsed < std::time::Duration::from_millis(if cfg!(debug_assertions) { 400 } else { 50 }), "{elapsed:?}");
+        // The error and empty staging directory are the correctness checks;
+        // this bound only catches a parser that walks the hostile nesting.
+        assert!(elapsed <= control * 10 + std::time::Duration::from_millis(50), "{elapsed:?} vs {control:?}");
         assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 0, "nothing is staged");
         // A forged snapshot of comments and text gets no more nodes than a
         // real capture.
         assert_eq!(sanitize(&"x<!>".repeat(200_000), 390, &CancellationToken::new()).err().unwrap(),
             "This article's markup is too deeply nested or too complex to export as a PDF");
-        // A Wikipedia-sized article (about 100,000 nodes, the bridge's capture
-        // limit) still exports.
-        assert!(sanitize(&crate::exports::test_article(6_000), 390, &CancellationToken::new()).is_ok());
         // Render depth 512 (<html> is 0, <body> 1) still exports; the renderer,
         // not the parser, refuses 513.
         let at_limit = format!("<body>{}x", "<div>".repeat(511));

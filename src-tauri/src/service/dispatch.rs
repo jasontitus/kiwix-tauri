@@ -2314,6 +2314,13 @@ impl Service {
             }
             "localswarm_seed" => {
                 if args.get("pin").is_some() || args.get("shareCode").is_some() {
+                    // `begin_seed_preparation` reserved this window's preparation.
+                    // A local rejection must withdraw it: the dialog does so in
+                    // its own catch, but any other prepared-seed sender would
+                    // otherwise leave the reservation live.
+                    if let Ok(id) = seed_preparation::preparation_id(&args) {
+                        self.cancel_seed_preparation(&label, Some(id));
+                    }
                     return Err("This app generates share codes. Choose whether to require one.".into());
                 }
                 let protected = args.get("protected").and_then(Value::as_bool)

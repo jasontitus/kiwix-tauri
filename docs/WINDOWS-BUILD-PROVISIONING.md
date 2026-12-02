@@ -40,7 +40,7 @@ The app reads archives with its Rust reader, so the Windows build needs no libzi
 Use an LF checkout. `.gitattributes` pins LF, but a working tree checked out before that file existed keeps its CRLF files until they are checked out again, and the byte-exact tests then fail. `git ls-files --eol` shows them as `i/lf w/crlf`; only `.bat` and `.cmd` files should appear that way.
 
 ```powershell
-$env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'src-tauri\target'
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'src-tauri\target' }
 $sdk = Join-Path $env:TEMP ('kiwix-speech-' + [guid]::NewGuid())
 $previousSpeechLib = $env:SHERPA_ONNX_LIB_DIR
 try {

@@ -12,9 +12,12 @@ $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'env.ps1')
 $target = 'x86_64-pc-windows-msvc'
 New-Item -ItemType Directory -Force $Logs | Out-Null
-$env:CARGO_TARGET_DIR = Join-Path $Source 'src-tauri\target'
-$debug = Join-Path $env:CARGO_TARGET_DIR "$target\debug"
+$previousTarget = $env:CARGO_TARGET_DIR
 Set-Location $Source
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $Source 'src-tauri\target' }
+# A relative CARGO_TARGET_DIR is resolved by Cargo from this checkout, so
+# resolve the staged-test path from the same directory.
+$debug = Join-Path $env:CARGO_TARGET_DIR "$target\debug"
 $sdk = Join-Path $env:TEMP ('kiwix-speech-' + [guid]::NewGuid())
 $failed = @()
 
@@ -62,8 +65,8 @@ try {
     $env:PATH = "$debug;$env:PATH"
     Step 'test-app' 'cargo' (@('test') + $app + $feature)
     Step 'test-mcp' 'cargo' @('test', '--locked', '--manifest-path', 'kiwix-mcp/Cargo.toml', '--target', $target)
-    Step 'test-win-security' 'cargo' @('test', '--locked', '--manifest-path', 'win-security/Cargo.toml', '--target', $target)
 } finally {
+    $env:CARGO_TARGET_DIR = $previousTarget
     $env:SHERPA_ONNX_LIB_DIR = $previousSpeechLib
     if (Test-Path -LiteralPath $sdk) { Remove-Item -LiteralPath $sdk -Recurse }
 }

@@ -155,7 +155,16 @@ impl IntakeAttempt {
         }
         let mut first_error = None;
         for (primary, (mut paths, copies)) in cohorts {
-            if !paths.iter().any(|path| path == Path::new(&primary)) { paths.push(PathBuf::from(primary)); }
+            // A later part can arrive without its tracked primary. Include the
+            // canonical primary in the reservation check: if an installed or
+            // retained archive owns it, the guard refuses and the part is
+            // preserved; otherwise the staged part is only a copy and is
+            // removed with the rest of the attempt.
+            if !paths.iter().any(|path| crate::store::acquisition_paths_equal(
+                &path.to_string_lossy(), &primary, "",
+            )) {
+                paths.push(PathBuf::from(&primary));
+            }
             let result = store.with_acquisition_destinations(&paths, || {
                 let mut failure = None;
                 for (path, copy) in paths.iter().zip(copies) {
@@ -1961,6 +1970,9 @@ impl Service {
                         // archive, not just any archive, has been added.
                         let key = cancelled_import_key(&path);
                         if let Ok(mut cancelled) = self.cancelled_imports.lock() {
+                            // The notice is best-effort; bound the set so
+                            // repeated cancellations cannot grow it forever.
+                            if cancelled.len() >= 64 { cancelled.clear(); }
                             cancelled.insert(key);
                         }
                         self.note_startup_warning(error.clone());
@@ -2169,31 +2181,10 @@ impl Service {
                 if !crate::watch::is_settled(&path) {
                     return Ok(());
                 }
-                // A file was just written there. That shows which filesystem
-                // the folder is on only if none of its known books is missing
-                // (else this may be the directory under an unmounted volume).
-                if let Some(parent) = path.parent() {
-                    let device = watched_directory_device(parent);
-                    let recorded = self.watched_devices.lock().ok()
-                        .and_then(|devices| devices.get(parent).copied());
-                    // Already on the noted device, or no devices (Windows):
-                    // the answer does not depend on missing books, so skip the
-                    // profile read and the stats.
-                    let missing = if !cfg!(unix) || (device.is_some() && recorded == device) {
-                        false
-                    } else {
-                        let service = self.clone();
-                        let directory = parent.to_path_buf();
-                        blocking(move || Ok(service.store.read()?.books.iter().any(|book| {
-                            book.source_reference.is_none()
-                                && crate::watch::is_direct_child(Path::new(&book.path), &directory)
-                                && !Path::new(&book.path).exists()
-                        }))).await?
-                    };
-                    if self.watched_folder_evidence(parent, device, true, missing).0 {
-                        self.remember_watched_device(parent, device);
-                    }
-                }
+                // A single settled file is not evidence of the folder's
+                // device: a share can be remounted at a different device with
+                // one file visible. Only the directory reconciliation, which
+                // sees the whole folder, may note a new device.
                 {
                     let failures = self
                         .watch_failures

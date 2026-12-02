@@ -106,8 +106,8 @@ jobs:
           path: dist
       - name: Find the runner's Chrome for the real-browser UI tests
         # The scripts/test-*.mjs files that drive a browser skip without
-        # KIWIX_TEST_CHROME on a developer machine and fail without it under
-        # CI. The wrapper passes --no-sandbox: Ubuntu 24.04 restricts the
+        # KIWIX_TEST_CHROME; this step fails before they run if Chrome is
+        # unavailable. The wrapper passes --no-sandbox: Ubuntu 24.04 restricts the
         # unprivileged user namespaces Chromium's sandbox needs, and these
         # pages are this checkout's own frontend served from loopback, which
         # the same job already runs unsandboxed under Node.
@@ -237,7 +237,7 @@ jobs:
           cargo clippy --locked --manifest-path src-tauri/Cargo.toml \
             --target x86_64-pc-windows-gnu --lib --tests --features custom-protocol -- -D warnings
       - name: Check the shared Windows security crate
-        run: cargo clippy --locked --manifest-path win-security/Cargo.toml --target x86_64-pc-windows-gnu -- -D warnings
+        run: cargo clippy --locked --manifest-path win-security/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -- -D warnings
       - name: Check Windows agent connector and its tests
         run: cargo clippy --locked --manifest-path kiwix-mcp/Cargo.toml --target x86_64-pc-windows-gnu --all-targets -- -D warnings
 

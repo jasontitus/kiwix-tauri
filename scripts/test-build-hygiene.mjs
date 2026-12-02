@@ -27,9 +27,23 @@ export function unreferencedNativeSources(base) {
 
 // Historical records keep what was true when they were written.
 const historical = (relative) =>
-  relative.startsWith("docs/reviews/") || /^CHANGELOG/i.test(path.basename(relative));
-const skippedDirectories = new Set([".git", "node_modules", "target", "vendor", "dist"]);
-const libzimLinkClaim = /\bthe app links (?:a pinned )?libzim\b/i;
+  relative.startsWith("docs/reviews/") ||
+  /^CHANGELOG/i.test(path.basename(relative));
+const skippedDirectories = new Set([".git", ".native", "node_modules", "target", "vendor", "dist"]);
+const libzimLinkClaims = [
+  /\bthe app links (?:a pinned )?libzim\b/i,
+  /\bbuild\.rs link directives for libzim\b/i,
+  /\bnative libzim call\b/i,
+  /\blibzim\/Xapian SDK\b[^.\n]*\bmandatory\b/i,
+  /\brebuilt libzim\b/i,
+  /\bretained-descriptor\/libzim path\b/i,
+  /\barchive-relative libzim key\b/i,
+  /\blibzim\/retained-byte\b/i,
+  /\brebuild libzim\b/i,
+  /\blibzim integrity gate\b/i,
+  /\blibzim cancellation\b/i,
+  /^\s*-\s+\*\*libzim SDK:\*\*/m,
+];
 
 function markdownFiles(base, directory = base) {
   const found = [];
@@ -44,11 +58,11 @@ function markdownFiles(base, directory = base) {
   return found;
 }
 
-/** Current (non-historical) Markdown files that say the app links libzim. */
+/** Current (non-historical) Markdown files that claim libzim linkage or SDK dependence. */
 export function staleLibzimClaims(base) {
   return markdownFiles(base)
     .filter((relative) => !historical(relative))
-    .filter((relative) => libzimLinkClaim.test(read(base, relative)))
+    .filter((relative) => libzimLinkClaims.some((claim) => claim.test(read(base, relative))))
     .sort();
 }
 
@@ -80,13 +94,35 @@ test("the checks detect an orphaned native source and a stale libzim claim", () 
     for (const name of ["used.rs", "also_used.rs", "orphan.rs"]) {
       writeFileSync(path.join(base, "src-tauri/native", name), "\n");
     }
-    const claim = "The app links a pinned libzim 9.8.2 built with five patches.\n";
-    writeFileSync(path.join(base, "docs/CURRENT.md"), claim);
-    writeFileSync(path.join(base, "docs/reviews/old/FINDING.md"), claim);
-    writeFileSync(path.join(base, "CHANGELOG.md"), claim);
+    const claims = [
+      "The app links a pinned libzim 9.8.2 built with five patches.\n",
+      "A src/bin target would inherit build.rs link directives for libzim.\n",
+      "The permit is held until the native libzim call returns.\n",
+      "The matched schema-2 libzim/Xapian SDK is mandatory.\n",
+      "The Windows agent rebuilt libzim 9.8.2 and passed 1009 lib tests.\n",
+      "The retained-descriptor/libzim path stays open until the call returns.\n",
+      "Each archive-relative libzim key is resolved by the reader.\n",
+      "The libzim/retained-byte boundary is not crossed.\n",
+      "A future release could rebuild libzim with the same patch set.\n",
+      "The existing libzim integrity gate verifies the archive.\n",
+      "Integrity is not authenticity or immediate libzim cancellation.\n",
+      "  - **libzim SDK:** built for ARM64.\n",
+    ];
+    const current = [];
+    for (const [index, claim] of claims.entries()) {
+      const relative = `docs/CURRENT-${index}.md`;
+      current.push(relative);
+      writeFileSync(path.join(base, relative), claim);
+    }
+    mkdirSync(path.join(base, ".native"), { recursive: true });
+    writeFileSync(path.join(base, ".native/old.md"), claims[0]);
+    writeFileSync(path.join(base, "docs/FORKS.md"), claims[0]);
+    current.push("docs/FORKS.md");
+    writeFileSync(path.join(base, "docs/reviews/old/FINDING.md"), claims[0]);
+    writeFileSync(path.join(base, "CHANGELOG.md"), claims[0]);
     writeFileSync(path.join(base, "docs/OK.md"), "The app does not link libzim; it no longer links libzim.\n");
     assert.deepEqual(unreferencedNativeSources(base), ["orphan.rs"]);
-    assert.deepEqual(staleLibzimClaims(base), ["docs/CURRENT.md"]);
+    assert.deepEqual(staleLibzimClaims(base), current.sort());
   } finally {
     rmSync(base, { recursive: true, force: true });
   }

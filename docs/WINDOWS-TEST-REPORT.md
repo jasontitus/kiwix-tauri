@@ -82,7 +82,7 @@ The scripts that drove this work are in `docs/windows-agent-tools/`. They assume
 | `env.ps1` | MSVC environment, `RUSTUP_HOME`/`CARGO_HOME`, private `TEMP` |
 | `build-sdk.ps1` + `assemble-sdk.py` | kiwix-build dependencies, then libzim with meson, then a schema-2 `kiwix-sdk.json`. Only for the native comparison tools: the app no longer links libzim |
 | `regen_patch.py` | Regenerates `libzim-retained-fd.patch` from HEAD's patch plus ordered edits. Verifies that pre-image + patch equals post-image |
-| `run-gate.ps1` | The full gate for one checkout (`-Source`, default: the checkout holding the script): frontend build, unsafe census, JS and Python tests, clippy with `-D warnings` and the Rust tests for the app, `kiwix-mcp` and `win-security`, on `x86_64-pc-windows-msvc`. One log per step |
+| `run-gate.ps1` | The full gate for one checkout (`-Source`, default: the checkout holding the script): frontend build, unsafe census, JS and Python tests, clippy with `-D warnings` and the Rust tests for the app and `kiwix-mcp`, on `x86_64-pc-windows-msvc`. One log per step |
 | `run-cargo.ps1` | One cargo command in the `lf-check` worktree, logged |
 | `build-nsis.ps1`, `launch-app.ps1` | Build the installer. Launch the installed app with `--data-dir` and CDP on port 9222 |
 | `ui/*.mjs`, `ui/save-dialog.ps1` | Drive the app's WebView2 over CDP (puppeteer-core), and native dialogs over UI Automation |

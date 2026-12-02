@@ -3052,7 +3052,10 @@ async fn pause_does_not_wait_for_blocked_torrent_threads_and_reaps_the_abandoned
     let started = Instant::now();
     manager.pause(&id).await.unwrap();
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(1), "pause waited {elapsed:?} for a torrent thread");
+    // The correctness check is that pause does not wait for the blocked
+    // torrent thread at all; a pause that waits deadlocks until `release`.
+    // This bound only catches scheduler stalls under parallel test load.
+    assert!(elapsed < Duration::from_secs(5), "pause waited {elapsed:?} for a torrent thread");
     // The worker abandoned an add that librqbit had already registered.
     assert_eq!(session_torrents(&engine), 1);
     assert!(manager.handle(&id).is_none());
@@ -3104,7 +3107,10 @@ async fn pause_does_not_wait_for_a_blocked_worker_unpause() {
     let started = Instant::now();
     manager.pause(&id).await.unwrap();
     let elapsed = started.elapsed();
-    assert!(elapsed < Duration::from_secs(1), "pause waited {elapsed:?} for a torrent thread");
+    // The correctness check is that pause does not wait for the blocked
+    // torrent thread at all; a pause that waits deadlocks until `release`.
+    // This bound only catches scheduler stalls under parallel test load.
+    assert!(elapsed < Duration::from_secs(5), "pause waited {elapsed:?} for a torrent thread");
     assert_eq!(session_torrents(&engine), 0, "retirement deletes the handle");
 
     clear_engine_hook(&manager);
@@ -3210,6 +3216,11 @@ async fn first_run_prefill_copies_only_donor_verified_ranges_into_journaled_stag
 
 #[tokio::test]
 async fn web_seed_only_torrent_completes_through_the_engine() {
+    // Other tests in this file deliberately saturate the torrent runtime;
+    // keep this completion test from starving behind them. The blocking
+    // tests, and their mutex, exist only on Unix.
+    #[cfg(unix)]
+    let _serial = TORRENT_THREAD_TESTS.lock().await;
     use sha1::{Digest, Sha1};
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -3251,7 +3262,9 @@ async fn web_seed_only_torrent_completes_through_the_engine() {
     };
     let served_body = body.clone();
     std::thread::spawn(move || {
-        for _ in 0..8 {
+        // Accept more than the expected metadata and piece requests so a
+        // retry under load cannot exhaust the server and strand the engine.
+        for _ in 0..64 {
             let Ok((mut stream, _)) = listener.accept() else { return; };
             let mut request = [0u8; 4096];
             let read = stream.read(&mut request).unwrap_or(0);
@@ -3275,7 +3288,9 @@ async fn web_seed_only_torrent_completes_through_the_engine() {
         .await
         .unwrap();
     let id = job.id.clone();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // This is a completion test, not a latency bound; the full suite runs
+    // many torrent tests in parallel.
+    let deadline = Instant::now() + Duration::from_secs(60);
     let completed = loop {
         let jobs = manager.list().await;
         let current = jobs.iter().find(|job| job.id == id).unwrap();

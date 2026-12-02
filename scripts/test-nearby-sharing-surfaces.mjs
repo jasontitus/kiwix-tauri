@@ -6,7 +6,7 @@ import { createServer } from "vite";
 // The sharing, Nearby and device-pairing surfaces against the development
 // bundle. The browser owns a disposable profile; every service call is answered
 // by the fixture below, which the test changes the way the device would.
-const skip = !process.env.KIWIX_TEST_CHROME && !process.env.CI && "set KIWIX_TEST_CHROME to a Chromium executable";
+const skip = !process.env.KIWIX_TEST_CHROME && "set KIWIX_TEST_CHROME to a Chromium executable";
 
 async function settings(page) {
   const handle = await page.waitForFunction(() => [...document.querySelectorAll("aside.sidebar button")]
