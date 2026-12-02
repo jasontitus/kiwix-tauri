@@ -10,7 +10,22 @@
 | Crash records | Ambiguous header boundaries could expose part of a credential to the local crash record. Rust, Swift, and Kotlin share the redaction cases. | The iOS Simulator executed all 30 external-document and 7 crash-policy Swift XCTests with zero failures. This does not establish erasure of historical `state.skipped-*` recovery copies. |
 | Build and release | The v0.1.1 tag and its reported app version differed. The new candidate uses 0.1.2. Signed packaging checks and Windows build cleanup were reviewed separately from app behavior. | The preliminary NUC AppImage and macOS package reported 0.1.2; both opened the real Wikipedia **Animal** article and followed its **Eukaryote** link. Linux used the native GUI; macOS exercised the packaged headless backend in Chrome. Neither proves production signing, updater compatibility, or handset behavior. |
 
-## Qualification results
+## Candidate `7bc729f` — not released
+
+The mobile startup change at `7bc729f` passed 39 focused tests and the production frontend build. Independent review caught an interrupted snapshot that could replay or publish preferences on resume; the fix and its regression were re-reviewed.
+
+Earlier protocol evidence at `a09914a`: on macOS loopback, Kiwix’s Quinn transport and the Go LocalSwarm peer at `6963ddf` transferred a 36,196-byte selected file in both directions, open and with an eight-digit code. With the wrong code, Kiwix received no manifest and Go published no file. This was not a `7bc729f` package test; it did not exercise discovery, Apple’s native transport, mobile transfers, or whole-library sharing.
+
+| Target | Verified on this candidate | Boundary |
+|---|---|---|
+| Linux x86-64, Ubuntu NUC | Both the AppImage and Debian package opened the real Wikipedia archive through the default desktop file handler in SDK-free offline sessions. The AppImage passed Animal → Eukaryote, title search, full-text search after restart, and Hawaii zoom/reopen. It also mounted through FUSE. | Local QA; neither package was uploaded. |
+| macOS arm64 | The packaged native reader and Chrome against its packaged backend each opened Animal → Eukaryote. Deep signature verification passed. | Ad hoc signing, not Developer ID signing or notarization. |
+| iPhone simulator | Against public baseline `09a5ff1`, both apps imported Wikipedia through Files from empty libraries and opened Animal. The earlier background-checkpoint alert did not recur. Retained Wikipedia and Hawaii zoom/pan also passed with libraries and tabs preserved. All three receipts were independently reviewed. | The fresh test observed suspension and same-process return. It did not pinpoint the original stalled operation or measure phone memory. |
+| Physical iPhone | In Wikipedia window `87797997…`, the candidate, baseline and XCTest runner installed. iOS denied the runner launch. The host processes and remote runner stopped, and the phone was released. The certificate, profiles and entitlements matched a successful physical run. Mac-side certificate revocation checking passed. | No reader UI or memory result. Installed test artifacts were retained; post-run library counts were not measured. The development profiles require Apple first-launch verification; the generic security error does not prove that the phone failed that check. The earlier offline profiles had expired. |
+| Android ARM64, API 36 emulator | The same APK and reviewed runner passed standard `93772930…` and scrolled `dbc9134f…`: Files import, Animal body, Eukaryota link to Eukaryote, Wikipedia-scoped Bird search, and Bird after cold relaunch. Both confirmed cleanup. The old runner rejected a stable link extending two physical pixels past the viewport before dispatching input. | Scoped QA package and debug signature; no production-install upgrade or handset result. |
+| Samsung Galaxy A35, API 36 | Physical run `8368fb6f…` stopped before the first UI action: another window at or above the app's layer intersected the launch area. Both QA packages and private probe staging were removed. | No article or search was exercised. The receipt did not identify the overlapping window. The initial cleanup and a separate read-only check did **not** establish that the scratch archive, folder and MediaStore entries were gone. A filename or matching bytes alone do not authorize deletion. |
+
+## Earlier qualification results (not evidence for `7bc729f`)
 
 | Target | Observed | Limit |
 |---|---|---|
