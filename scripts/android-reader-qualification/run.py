@@ -7,7 +7,7 @@ PKG='org.kiwix.workbench.qa012'; ACT=PKG+'/org.kiwix.workbench.MainActivity'
 TEST=PKG+'.test'; RUNNER=TEST+'/'+TEST+'.ReaderInstrumentation'
 APK='3e023154c4e54f04928b181896c2fe6150452d72b77eb80936d889f9a7f4d158'
 ZIM='2eb7fd115bfb8644a08a9482f01f52b507428b1b8a30129fead92f7b6715440b'
-TEST_APK='debf72153bd00a4c3615bd6fd3b90385a32379ac31455dad14b44eed5621304b'
+TEST_APK='b0f69b5516a9cfd6aa21060192fa84e86eea0387486f0470837ec5cdacce0ca2'
 PICKERS={'com.android.documentsui','com.google.android.documentsui'}
 AVDS={'emulator-5572':('KiwixRelease012','35'),'emulator-5592':('KiwixRelease012Api36','36')}
 FLOW=tuple('add-files-dispatched system-fixture-library owned-directory owned-zim imported-Wikipedia-100-dispatched open-Animal-link-dispatched article-Animal-body open-Eukaryota-link-dispatched article-Eukaryote-body open-archive-search-dispatched open-Bird-result-dispatched article-Bird-body'.split())
@@ -29,7 +29,11 @@ FAILURES.update(f'link {stage} point left {part}' for stage in ('down','pressed'
 FAILURES.add('link samples lack common interior')
 FAILURES.update('link Animal caption unavailable|link Animal caption ambiguous|link Animal caption changed|link down point left caption|link pressed point left caption|link visual commit unavailable'.split('|'))
 FAILURES.update('index first tile unavailable|index first tile ambiguous|index first tile identity changed|index first tile URL invalid|index first row not settled|index first row changed'.split('|'))
-FAILURES.update('link acquire absent|link rebind absent|link rebind anchor replaced|link rebind document replaced|link rebind frame replaced|link activate document refresh failed|link activate document window changed|link activate document package changed|link activate document name changed|link activate document hidden'.split('|'))
+FAILURES.update('link acquire '+reason for reason in (
+    'AX deadline before lookup','AX frame absent','document chain empty','document chain branched','document child unavailable',
+    'document child owner changed','document child interactive','named document empty','named document not visible',
+    'different named container','document depth exhausted','exact label absent','exact label nonclickable','multiple ineligible clickable matches'))
+FAILURES.update('link rebind absent|link rebind anchor replaced|link rebind document replaced|link rebind frame replaced|link activate document refresh failed|link activate document window changed|link activate document package changed|link activate document name changed|link activate document hidden'.split('|'))
 FAILURES.update('link activate frame refresh failed|link activate frame window changed|link activate frame package changed|link activate frame name changed|link activate frame unavailable|link activate document structure changed'.split('|'))
 FAILURES.update('native link role and href absent|native link role absent|native link role invalid|native link href span invalid|native link href witnesses disagree|native link href absent|native link href malformed|native link authority invalid|native link route invalid|article link outside QA window|window overlaps article link|renderer article link obscured|renderer article surface too large'.split('|'))
 FAILURES.update({'window ownership changed','picker session changed','window monitoring unavailable','cold target not observed','stale local dispatch proof','contact deadline expired'})

@@ -64,14 +64,28 @@ public final class ScopedReader {
   // Chromium exposes the iframe's DOCUMENT as a noninteractive named container,
   // sometimes behind unnamed wrappers. Never descend through a different document.
   static AccessibilityNodeInfo document(AccessibilityNodeInfo frame,String name,Rect viewport) {
+    return document(frame,name,viewport,null);
+  }
+  private static AccessibilityNodeInfo documentMiss(String[] miss,String reason){
+    if(miss!=null)miss[0]=reason;return null;
+  }
+  static AccessibilityNodeInfo document(AccessibilityNodeInfo frame,String name,Rect viewport,String[] miss) {
     AccessibilityNodeInfo n=frame;
-    for(int i=0;i<4 && n.getChildCount()==1;i++) {
-      n=n.getChild(0);if(n==null || n.getWindowId()!=frame.getWindowId() || !APP.equals(s(n.getPackageName())) || n.isClickable())break;
-      Rect b=new Rect();n.getBoundsInScreen(b);
-      if(n.getChildCount()>0 && label(n,name) && n.isVisibleToUser() && !b.isEmpty() && Rect.intersects(b,viewport))return n;
-      if(!s(n.getText()).isEmpty() || !s(n.getContentDescription()).isEmpty())break;
+    for(int i=0;i<4;i++) {
+      int children=n.getChildCount();
+      if(children==0)return documentMiss(miss,"link acquire document chain empty");
+      if(children!=1)return documentMiss(miss,"link acquire document chain branched");
+      n=n.getChild(0);if(n==null)return documentMiss(miss,"link acquire document child unavailable");
+      if(n.getWindowId()!=frame.getWindowId() || !APP.equals(s(n.getPackageName())))return documentMiss(miss,"link acquire document child owner changed");
+      if(n.isClickable())return documentMiss(miss,"link acquire document child interactive");
+      if(label(n,name)){
+        if(n.getChildCount()==0)return documentMiss(miss,"link acquire named document empty");
+        if(!onScreen(n,viewport))return documentMiss(miss,"link acquire named document not visible");
+        return n;
+      }
+      if(!s(n.getText()).isEmpty() || !s(n.getContentDescription()).isEmpty())return documentMiss(miss,"link acquire different named container");
     }
-    return null;
+    return documentMiss(miss,"link acquire document depth exhausted");
   }
   static boolean onScreen(AccessibilityNodeInfo node,Rect viewport){
     Rect b=new Rect();node.getBoundsInScreen(b);return node.isVisibleToUser() && !b.isEmpty() && Rect.intersects(b,viewport);

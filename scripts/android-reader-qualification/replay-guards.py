@@ -6,7 +6,7 @@ s=(p/'NativeTargetInput.java').read_text()
 reader=(p/'ScopedReader.java').read_text()
 def method(source,declaration):
  start=source.index(declaration);return source[start:source.index('\n  }',start)+4]
-document=method(reader,'  static AccessibilityNodeInfo document(')+method(reader,'  static AccessibilityNodeInfo documentRect(')
+document=reader[reader.index('  static AccessibilityNodeInfo document('):reader.index('  static boolean onScreen(')]+method(reader,'  static AccessibilityNodeInfo documentRect(')
 def clause(start,end):
  assert s.count(start)==1,start
  return s[s.index(start):s.index(end,s.index(start))+len(end)]
@@ -62,7 +62,7 @@ class Replay {
  static AccessibilityNodeInfo sentinel;
  static class Target {Rect raw=new Rect(),frame=new Rect(-8,2,10,15),box=new Rect();long checked;AccessibilityNodeInfo node,doc,container,first=sentinel;Target(AccessibilityNodeInfo n,AccessibilityNodeInfo d,AccessibilityNodeInfo f){node=n;doc=d;container=f;}}
  static String s(CharSequence x){return x==null?"":x.toString();}static class ScopedReader {static long deadline;static UI ui=new UI();static Set<String> passes=new HashSet<>();static void ok(String step){passes.add(step);}static void emit(String step){}static void check(boolean value,String failure){require(value,failure);}DOCUMENT BODYCODE}
- CHECKS COMPARISON
+ CHECKS COMPARISON REJECTED
  enum Action {ANIMAL("Animal"),EUK("Eukaryota");final String label,document;Action(String l){label=l;document=l.equals("Animal")?"Wikipedia":"Animal";}String linkPath(){return this==ANIMAL?"/Animal":"/Eukaryote";}}
  ROUTE
  static int witnesses,downs,ups,cancels;static class UI{void clearCache(){}Object getWindows(){return null;}}
@@ -91,7 +91,25 @@ class Replay {
  n.text="Eukaryota";refuses(prefix+"taxobox row changed",()->checkedLink(stage,s,Action.EUK,n,doc,frame,area));n.text="Animal";check.run();}}
  static void refuses(String why,Runnable r){int before=ups;try{r.run();}catch(IllegalStateException ex){if(!why.equals(ex.getMessage())||ups!=before)throw ex;return;}throw new AssertionError(why);}
  static void rejects(String label,Runnable r){try{r.run();}catch(IllegalStateException ex){System.out.println("PASS "+label);return;}throw new AssertionError(label);}
+ static AccessibilityNodeInfo ax(AccessibilityNodeInfo parent,String name){AccessibilityNodeInfo n=new AccessibilityNodeInfo();n.parent=parent;n.text=name;n.clickable=false;n.rect=new Rect(0,0,40,40);if(parent!=null)parent.children.add(n);return n;}
+ static void expectDoc(AccessibilityNodeInfo frame,String want){String[] miss={"unobserved"};Rect area=new Rect(0,0,40,40);if(ScopedReader.document(frame,"Wikipedia",area,miss)!=null||!miss[0].equals(want)||ScopedReader.document(frame,"Wikipedia",area)!=null)throw new AssertionError(miss[0]);}
+ static void acquisitionDiagnostics(){
+  AccessibilityNodeInfo f=ax(null,"Article content");expectDoc(f,"link acquire document chain empty");
+  f.children.add(null);expectDoc(f,"link acquire document child unavailable");f.children.clear();
+  AccessibilityNodeInfo d=ax(f,"Wikipedia");expectDoc(f,"link acquire named document empty");AccessibilityNodeInfo caption=ax(d,"Animal");
+  if(ScopedReader.document(f,"Wikipedia",f.rect)!=d)throw new AssertionError("accepted structure changed");
+  ax(f,"");expectDoc(f,"link acquire document chain branched");f.children.remove(1);
+  d.win=2;expectDoc(f,"link acquire document child owner changed");d.win=1;d.pkg="foreign";expectDoc(f,"link acquire document child owner changed");d.pkg=APP;
+  d.clickable=true;expectDoc(f,"link acquire document child interactive");d.clickable=false;
+  d.visible=false;expectDoc(f,"link acquire named document not visible");d.visible=true;d.rect.left=d.rect.right;expectDoc(f,"link acquire named document not visible");d.rect.left=0;
+  d.text="Other";expectDoc(f,"link acquire different named container");d.text="";caption.text="";AccessibilityNodeInfo wrapper=ax(ax(caption,""),"");ax(wrapper,"Wikipedia");expectDoc(f,"link acquire document depth exhausted");
+  String[] miss={"link acquire exact label absent"};rejectedMatch(miss,false,"anchor class changed");if(!miss[0].equals("link acquire exact label nonclickable"))throw new AssertionError();
+  rejectedMatch(miss,true,"anchor class changed");rejectedMatch(miss,false,"anchor class changed");if(!miss[0].equals("link acquire anchor class changed"))throw new AssertionError();
+  rejectedMatch(miss,true,"anchor disabled");if(!miss[0].equals("link acquire multiple ineligible clickable matches"))throw new AssertionError();
+  System.out.println("PASS finite document chain gates, unsafe aliases never adopted, exact-label-only and rejected clickable candidates remain diagnostic");
+ }
  public static void main(String[] args){Snapshot a=new Snapshot(127,"538,265,1082,788");a.same(new Snapshot(127,a.raw));
+  acquisitionDiagnostics();
  rejects("changed raw with identical clipped box",()->a.same(new Snapshot(127,"538,265,1081,788")));
  rejects("changed window even with equal provider node",()->a.same(new Snapshot(128,a.raw)));
  Object[] hits={null};add(hits,new Object());rejects("duplicate eligible link",()->add(hits,new Object()));
@@ -171,5 +189,6 @@ class Replay {
  predicates();System.out.println("PASS common interior sampling before the one contact; retained finger after minor edge reflow completes; replaced identity, route, or point leaving anchor/document/frame cancels before UP");
  System.out.println("PASS both exact link routes, owner-first predicates, no foreign label access or semantic fallback");}}
 '''.replace('SAME',same).replace('UNIQUE',unique).replace('ROUTE',route).replace('AUTHORITY',authority).replace('CHECKS',checks).replace('COMPARISON',comparison).replace('DOCUMENT',document).replace('RECEIPT',receipt).replace('CONTACT',contact).replace('INTERIOR',s[s.index('  private static boolean interior('):s.index('  private static AccessibilityNodeInfo captionNode(')]).replace('CAPTION',s[s.index('  private static AccessibilityNodeInfo captionNode('):s.index('  private static void visualPaint(')]).replace('BODYCODE',body_code).replace('GEOMETRY',geometry).replace('SAMPLING',sampling)
+source=source.replace('REJECTED',method(s,'  private static void rejectedMatch('))
 with tempfile.TemporaryDirectory() as td:
  f=Path(td)/'Replay.java';f.write_text(source);subprocess.run(['javac',str(f)],check=True);subprocess.run(['java','-cp',td,'Replay'],check=True)

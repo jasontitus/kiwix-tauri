@@ -304,9 +304,15 @@ final class NativeTargetInput {
     require(t.doc.equals(ScopedReader.documentRect(f,a.document)),"link activate document structure changed");
   }
   private static Target resolve(Surface s,Action a,AccessibilityNodeInfo initial,ScopedReader.Query match) {
-    return resolve(s,a,initial,match,false);
+    return resolve(s,a,initial,match,false,null);
   }
-  private static Target resolve(Surface s,Action a,AccessibilityNodeInfo initial,ScopedReader.Query match,boolean waiting) {
+  // Only describes the last scoped observation at timeout. Nothing recorded here is an input target.
+  private static void rejectedMatch(String[] miss,boolean clickable,String issue){
+    if(!clickable){if("link acquire exact label absent".equals(miss[0]))miss[0]="link acquire exact label nonclickable";return;}
+    if("link acquire exact label absent".equals(miss[0]) || "link acquire exact label nonclickable".equals(miss[0]))miss[0]="link acquire "+issue;
+    else miss[0]="link acquire multiple ineligible clickable matches";
+  }
+  private static Target resolve(Surface s,Action a,AccessibilityNodeInfo initial,ScopedReader.Query match,boolean waiting,String[] miss) {
     ScopedReader.ui.clearCache();AccessibilityNodeInfo root=ownedWindow(s,null,null).getRoot(0);
     require(root!=null && APP.contentEquals(root.getPackageName()) && root.getWindowId()==s.win,"owned AX root missing");
     Rect viewport=bounds(root);AccessibilityNodeInfo scope=root, doc=null, frame=null;
@@ -316,18 +322,23 @@ final class NativeTargetInput {
         require(frames[0]==null,"ambiguous article frame");frames[0]=f;
       }});
       frame=frames[0];
-      if(waiting && frame==null)return null;
+      if(waiting && frame==null){if(miss!=null)miss[0]="link acquire AX frame absent";return null;}
       require(frame!=null && viewport.intersect(bounds(frame)),"article viewport absent");
-      doc=ScopedReader.document(frame,a.document,viewport);if(waiting && doc==null)return null;
+      doc=ScopedReader.document(frame,a.document,viewport,miss);if(waiting && doc==null)return null;
       require(doc!=null && viewport.intersect(bounds(doc)),"named article document absent"); scope=doc;
     }
     final AccessibilityNodeInfo domain=scope,container=frame;
+    if(miss!=null)miss[0]="link acquire exact label absent";
     AccessibilityNodeInfo[] hits={null,null};
     visit(scope,viewport,n->{
       if(a==Action.ANIMAL)recordFirst(hits,n);
       if(a==Action.REVEAL) require(!(button(n) && label(n,"Search books")),"Search books already visible");
-      boolean hit=a.link()?linkIssue(s,a,n,domain,container,viewport)==null:
-        n.getWindowId()==s.win && eligible(n,a,viewport) && (match==null || match.matches(n)) && descendant(n,domain) && descendant(n,s.host);
+      boolean hit;
+      if(a.link()){
+        String issue=linkIssue(s,a,n,domain,container,viewport);hit=issue==null;
+        // visit() already admitted this package/window/visible viewport before exposing its label.
+        if(miss!=null && !hit && !"anchor name changed".equals(issue))rejectedMatch(miss,n.isClickable(),issue);
+      }else hit=n.getWindowId()==s.win && eligible(n,a,viewport) && (match==null || match.matches(n)) && descendant(n,domain) && descendant(n,s.host);
       if(hit){
         require(hits[0]==null,"ambiguous live target");hits[0]=n;
       }
@@ -678,12 +689,12 @@ final class NativeTargetInput {
       }
       require(original!=null,a==Action.ANIMAL?"index frame not ready":"named article document absent");
       Receipt pin=new Receipt(s,0,0,0,original); // identity only: never dispatchable
-      Target t=null;
+      Target t=null;String[] miss={"link acquire AX deadline before lookup"};
       while(t==null && SystemClock.elapsedRealtime()<ScopedReader.deadline){
         require(original.equals(linkFrame(s,a)),"named article document changed");
-        t=resolve(s,a,null,match,true);if(t==null)SystemClock.sleep(75);
+        t=resolve(s,a,null,match,true,miss);if(t==null)SystemClock.sleep(75);
       }
-      require(t!=null,"link acquire absent");
+      require(t!=null,miss[0]);
       String authority=linkAuthority(a,t.node);
       // Only sampling is repeatable. Uncontacted edges may move between paints;
       // immutable anchor, document, frame and route must agree on every sample.
@@ -807,7 +818,7 @@ final class NativeTargetInput {
   }
   private static ScrollOrigin observeScrollOrigin(Surface s){
     ownedWindow(s,null,null);String key=settledAnimalKey(s);if(key==null)return null;
-    Target target=resolve(s,Action.SCROLL,null,null,true);
+    Target target=resolve(s,Action.SCROLL,null,null,true,null);
     return target!=null && key.equals(settledAnimalKey(s))?new ScrollOrigin(target,key):null;
   }
   private static ScrollOrigin settledScrollOrigin(Surface s) {
