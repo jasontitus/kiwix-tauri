@@ -59,6 +59,9 @@ const bindings = new WeakMap<WindowProxy, Set<RegisteredBinding>>();
 // not the shell's registered producer. Weak sources do not pin aborted frames.
 const origins = new Map<string, Set<RegisteredBinding>>();
 const active = new Map<WindowProxy, RegisteredBinding>();
+// Disposing the last frame is not proof of quiescence: authenticated pagehide
+// packets may still be in WebKit's message queue. Never reset on disposal.
+let hasRegisteredReader = false;
 const activeFrames = new Map<WindowProxy, HTMLIFrameElement>();
 const currentDocuments = new WeakMap<WindowProxy, string>();
 let retiringDocuments: Promise<() => void> | undefined;
@@ -834,6 +837,7 @@ export function registerReaderStorage(
     origins.set(binding.origin, originBindings);
   }
   originBindings.add(registered);
+  hasRegisteredReader = true;
   active.set(source, registered);
   if (frame) activeFrames.set(source, frame);
   else activeFrames.delete(source);
@@ -1220,6 +1224,10 @@ function drainFrame(
 /** Await handoff from live frames before the trusted shell retires its session. */
 export function flushReaderStorage(): Promise<void> {
   if (flushing) return flushing;
+  // At cold startup there has never been a producer, and a freeze/retirement
+  // already bars the first one. No posted reader packet can precede a fence.
+  // Do not wait for WebKit to dispatch self-messages on a backgrounded page.
+  if (!hasRegisteredReader && !canNavigateReaderStorage()) return Promise.resolve();
   const task = (async () => {
     await Promise.all(
       [...active]

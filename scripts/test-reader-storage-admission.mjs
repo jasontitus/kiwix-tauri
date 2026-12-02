@@ -71,6 +71,37 @@ test("navigation waits for genuine in-flight document retirement", async () => {
   assert.equal(root.canNavigateReaderStorage(), true);
 });
 
+test("a frozen cold shell does not depend on dispatching WebView messages", async () => {
+  const root = storage();
+  root.window.postMessage = () => assert.fail("there is no producer whose messages need fencing");
+  const freeze = root.freezeReaderStorage();
+  assert.equal(root.canNavigateReaderStorage(), false);
+  const resume = await freeze;
+  await root.flushReaderStorage(); // The preference drain joins the same barrier.
+  assert.equal(root.canNavigateReaderStorage(), false);
+  resume();
+  assert.equal(root.canNavigateReaderStorage(), true);
+});
+
+test("a disposed pre-ready reader still requires a real message fence", async () => {
+  const root = storage();
+  const producer = frame();
+  const dispose = root.registerReaderStorage(producer.source, binding());
+  assert.equal(typeof dispose, "function");
+  dispose(); // A ready or pagehide packet may already have been posted.
+  const post = root.window.postMessage;
+  let deliver;
+  root.window.postMessage = (packet) => { deliver = () => post(packet); };
+  let finished = false;
+  const freeze = root.freezeReaderStorage().then((resume) => { finished = true; return resume; });
+  await turn();
+  assert.equal(finished, false);
+  assert.equal(typeof deliver, "function");
+  root.window.postMessage = post;
+  deliver();
+  (await freeze)();
+});
+
 test("overlapping freezes retain admission until the last owner resumes", async () => {
   const root = storage();
   const first = await root.freezeReaderStorage();

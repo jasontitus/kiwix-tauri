@@ -4,25 +4,28 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { shouldKeepReaderForBackgroundMedia } from "../src/media-policy.ts";
+import * as errors from "../src/error-visibility.ts";
+import * as retries from "../src/suspended-retry.ts";
 
 const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
 const tree = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 let lifecycleEffect;
+let refreshCallback;
 function visit(node) {
+  if (ts.isVariableDeclaration(node) && node.name.getText(tree) === "refresh" &&
+      node.initializer?.expression?.getText(tree) === "useCallback")
+    refreshCallback = node.initializer.arguments[0];
   if (ts.isCallExpression(node) && node.expression.getText(tree) === "useEffect" &&
       node.arguments[0]?.getText(tree).includes('"mobile_voice_search"')) lifecycleEffect = node.arguments[0];
   ts.forEachChild(node, visit);
 }
 visit(tree);
-// Native listener registration is the only omitted statement: focus and
-// visibility listeners, queueing, checkpointing, consumption and cleanup are
-// the production effect. Expose its queue only to observe settled transitions.
-const effectBody = lifecycleEffect.body.statements.filter((statement) =>
-  !(ts.isExpressionStatement(statement) && statement.getText(tree).includes('import("@tauri-apps/api/event")')),
-).map((statement) => {
+// Run the production effect with a controllable native event bridge; expose
+// the queue only to observe settled transitions without relying on timers.
+const effectBody = lifecycleEffect.body.statements.map((statement) => {
   const observer = ts.isReturnStatement(statement) && statement.expression && ts.isArrowFunction(statement.expression)
     ? "globalThis.drainLifecycle = () => queue;\n" : "";
-  return observer + statement.getText(tree);
+  return observer + statement.getText(tree).replace('import("@tauri-apps/api/event")', "eventAPI");
 }).join("\n");
 const effect = ts.transpileModule(`globalThis.cleanup = (() => { ${effectBody} })();`, {
   compilerOptions: { target: ts.ScriptTarget.ES2022 },
@@ -70,7 +73,7 @@ const prepareSpeech = ts.transpileModule(`globalThis.prepareSpeech = async () =>
   return ${speechPrepare.getText(speechTree)};
 };`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 
-function shell(mediaState, platform = "ios") {
+function shell(mediaState, platform = "ios", { eventAPI = new Promise(() => {}), hydrated = true } = {}) {
   const events = new Map();
   const commands = [];
   const errors = [];
@@ -79,7 +82,7 @@ function shell(mediaState, platform = "ios") {
   const policy = { generation: 7, epoch: 2, privateMode: false, readOnly: false };
   const entry = { kind: "voice-search", requestId: "voice-1", value: "" };
   let state = { active: true, interactive: true, retirementRevision: 0,
-    backgroundRequestId: null, incoming: [], entries: mediaState ? [] : [entry] };
+    backgroundRequestId: null, incoming: [], entries: mediaState || !hydrated ? [] : [entry] };
   let resolveVoice;
   let rejectVoice;
   let acknowledgmentFailures = 0;
@@ -134,7 +137,9 @@ function shell(mediaState, platform = "ios") {
     mobileExternalSelection: ref(null), mobileManagedImport: ref(null), mobileManagedBusy: ref(false),
     mobileLibraryChanges: ref({ requested: 0, applied: 0 }), mobileBooks: ref([]),
     dismissedIncoming: ref(new Set()), privacyPending: ref(false), quitRequest: ref(null),
-    hydrated: ref(true), refreshSerial: ref(0), snapshotSuspended: ref(false),
+    eventAPI, hydrated: ref(hydrated), refreshSerial: ref(0), snapshotSuspended: ref(false),
+    mobileIntentsAwaitingSnapshot: ref(false), sessionQueue: ref(Promise.resolve()),
+    flushPendingPreferences: async () => { checkpoints.push("preferences"); },
     latestSession: ref({ settings: { privateMode: false, readOnly: false } }), readerMedia: ref(mediaState || {}),
     capturePrivacyContext: () => ({ ...policy }),
     isPrivacyPolicyContextCurrent: (privacy) => privacy.epoch === policy.epoch &&
@@ -268,7 +273,7 @@ function shell(mediaState, platform = "ios") {
       await context.drainLifecycle();
       if (native) await nativeQueue;
     },
-    background({ retired = true } = {}) {
+    background({ retired = true, signal = true } = {}) {
       // Models native background suspension: requests/grants are inactive,
       // while a dormant exact-owner attestation can survive source retention.
       dormantGeneration = policy.generation;
@@ -277,7 +282,7 @@ function shell(mediaState, platform = "ios") {
         retirementRevision: retired ? state.retirementRevision + 1 : state.retirementRevision,
         backgroundRequestId: `checkpoint-${++backgroundRequests}` };
       document.visibilityState = "hidden";
-      wake();
+      if (signal) wake();
     },
     foreground() {
       // Native restoration precedes active publication, including a progress
@@ -294,6 +299,140 @@ function shell(mediaState, platform = "ios") {
     close() { readerCleanup?.(); context.alive.current = false; context.mounted.current = false; context.cleanup(); },
   };
 }
+
+test("cold background is caught before unrelated listener registration or hydration finishes", async () => {
+  let installBackground;
+  const registered = [];
+  const eventAPI = Promise.resolve({
+    listen(name) {
+      registered.push(name);
+      if (name === "kiwix-mobile-background")
+        return new Promise((resolve) => { installBackground = () => resolve(() => {}); });
+      return new Promise(() => {}); // Hold all non-checkpoint registrations.
+    },
+  });
+  const app = shell(null, "ios", { eventAPI, hydrated: false });
+  await app.drain();
+  assert.ok(app.commands.includes("mobile_lifecycle_state"), "first query does not wait for registration");
+  assert.deepEqual(registered, ["kiwix-mobile-background"]);
+  app.background({ signal: false }); // No listener saw this transition; DOM did not wake.
+  const acks = [];
+  const api = app.context.api;
+  app.context.api = (command, args) => {
+    if (command === "mobile_background_ack") acks.push(args);
+    return api(command, args);
+  };
+  let finishPreferences;
+  app.context.flushPendingPreferences = () => new Promise((_, reject) => { finishPreferences = reject; });
+  const serial = app.context.refreshSerial.current;
+  installBackground();
+  await new Promise(setImmediate);
+  assert.equal(app.context.refreshSerial.current, serial + 1, "initial snapshot is fenced");
+  assert.ok(app.checkpoints.includes("freeze"));
+  assert.deepEqual(acks, [], "no acknowledgement before draining actual pending preferences");
+  app.wake(); // A duplicate wake cannot discard the checkpoint's durability failure.
+  finishPreferences(new Error("preference write failed"));
+  await app.drain();
+  assert.equal(acks.length, 1);
+  assert.equal(acks[0].requestId, "checkpoint-1");
+  assert.match(acks[0].error, /preference write failed/);
+  assert.equal(app.errors.length, 1);
+  assert.equal(app.checkpoints.includes("flush"), false, "no default session overwrite");
+  app.close();
+  assert.ok(app.checkpoints.includes("release"));
+});
+
+test("superseded lifecycle snapshots neither replay on foreground nor publish late preferences", { timeout: 3000 }, async (t) => {
+  // Exercise the production refresh, API, retry gate and preference observer.
+  // Only the native transport and its active event are controlled here.
+  const app = shell(null, "ios", { hydrated: false });
+  t.after(() => app.close());
+  const bootstrap = Promise.withResolvers();
+  const lateReply = Promise.withResolvers();
+  const snapshot = (generation) => ({
+    privacyGeneration: generation, privacyPolicyGeneration: generation,
+    settings: { privateMode: false, readOnly: false, zoom: generation },
+  });
+  let phase = "suspended", attempts = 0, registrations = 0, resume;
+  const root = { addEventListener() {}, clearTimeout };
+  root.parent = root;
+  const dependencies = {
+    "@tauri-apps/api/core": {
+      isTauri: () => true,
+      invoke(name, { command }) {
+        assert.equal(name, "dispatch");
+        if (command === "search_session") { registrations++; return bootstrap.promise; }
+        assert.equal(command, "snapshot");
+        attempts++;
+        if (phase === "suspended") throw JSON.stringify({ code: "KIWIX_SUSPENDED" });
+        return phase === "hold-reply" ? lateReply.promise : snapshot(7);
+      },
+    },
+    "@tauri-apps/api/event": {
+      listen(name, callback) { assert.equal(name, "kiwix-mobile-active"); resume = callback; return () => {}; },
+    },
+    "@tauri-apps/plugin-dialog": {}, "./i18n": { t: (text) => text },
+    "./error-visibility": errors, "./suspended-retry": retries,
+  };
+  const native = {};
+  const apiSource = await readFile(new URL("../src/api.ts", import.meta.url), "utf8");
+  vm.runInNewContext(ts.transpileModule(apiSource.replace("import.meta.env.TAURI_ENV_PLATFORM", '"ios"'), {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText, {
+    exports: native, require(name) { assert.ok(dependencies[name], name); return dependencies[name]; },
+    window: root, document: { visibilityState: "hidden", addEventListener() {} },
+    Error, URLSearchParams, location: { hash: "" },
+  });
+  const lifecycle = app.context.api;
+  app.context.api = (command, ...args) => command === "snapshot" ? native.api(command, ...args) : lifecycle(command, ...args);
+  app.context.reportBootPhase = () => {};
+  vm.runInContext(ts.transpileModule(`globalThis.refresh = ${refreshCallback.getText(tree)};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  }).outputText, app.context);
+  const published = [];
+  native.subscribeReaderPreferences(() => published.push(native.getConfirmedSettings()?.zoom));
+  const wake = app.context.mobileReconcile.current;
+  app.context.mobileLibraryChanges.current.requested++;
+  wake();
+  await new Promise(setImmediate);
+  wake();
+  await new Promise(setImmediate);
+  bootstrap.resolve({ sessionId: "root" });
+  await new Promise(setImmediate);
+  assert.equal(registrations, 1, "root search authority remains shared");
+  assert.equal(attempts, 1, "only the current snapshot dispatched after bootstrap");
+  for (let i = 0; i < 2; i++) {
+    wake();
+    await new Promise(setImmediate);
+  }
+  assert.equal(attempts, 3, "each wake superseded a snapshot parked at the native retry gate");
+  phase = "hold-reply";
+  wake();
+  await new Promise(setImmediate);
+  assert.equal(attempts, 4);
+  app.background();
+  await app.drain();
+  assert.ok(app.commands.includes("mobile_background_ack"), "checkpoint did not wait for a snapshot");
+  assert.equal(app.checkpoints.includes("flush"), false, "unhydrated state was not saved");
+
+  // A separate caller is still entitled to retry and publish. A later reply
+  // to an obsolete request cannot invalidate that caller's new privacy state.
+  phase = "suspended";
+  const independent = native.api("snapshot");
+  await new Promise(setImmediate);
+  assert.equal(attempts, 5);
+  phase = "active";
+  resume();
+  assert.equal((await independent).privacyGeneration, 7);
+  lateReply.resolve(snapshot(9));
+  await new Promise(setImmediate);
+  assert.equal(attempts, 6, "only the independently owned snapshot retried");
+  assert.deepEqual(published, [7], "no preference publication by an abandoned refresh");
+  assert.equal(native.capturePrivacyContext().generation, 7);
+  assert.equal(app.context.hydrated.current, false);
+  assert.equal(app.context.mobileLibraryChanges.current.applied, 0);
+  assert.deepEqual(app.errors, []);
+});
 
 test("delayed recognition does not block lifecycle wakes/checkpoints and is consumed once after foreground", { timeout: 3000 }, async () => {
   const app = shell();

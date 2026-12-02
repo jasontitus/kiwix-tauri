@@ -1020,10 +1020,10 @@ export default function App() {
   const refresh = useCallback(async () => {
     const id = ++refreshSerial.current;
     reportBootPhase("snapshot", "Requesting the startup snapshot");
-    const pending = api<Snapshot>("snapshot");
+    const current = () => mounted.current && id === refreshSerial.current;
     try {
-      const data = await pending;
-      if (!mounted.current || id !== refreshSerial.current) return null;
+      const data = await api<Snapshot>("snapshot", {}, current);
+      if (!current()) return null;
       mobileBooks.current = data.books;
       retireReaderStorageGeneration(data.privacyGeneration);
       const previousPrivacy = observedPrivacy.current;
@@ -1213,7 +1213,7 @@ export default function App() {
       reportFrontendReady();
       return true;
     } catch (e) {
-      if (!mounted.current || id !== refreshSerial.current) return null;
+      if (!current()) return null;
       reportBootPhase("snapshot-failed", errorText(e));
       snapshotSuspended.current = isSuspendedError(e);
       // A boundary snapshot retried with backoff reports its failure once,
@@ -2187,8 +2187,28 @@ export default function App() {
       if (cancelled) dispose();
       else disposers.push(dispose);
     };
+    // Snapshots may wait for native foreground admission. A newer wake must
+    // still be able to query lifecycle state and drain a finite checkpoint.
+    // Interrupt only the read; mutations and their acknowledgements stay serial.
+    let interruptSnapshot: (() => void) | undefined;
+    const foregroundSnapshot = async () => {
+      const pending = refresh();
+      const serial = refreshSerial.current;
+      const interrupted = new Promise<null>((resolve) => {
+        interruptSnapshot = () => {
+          if (refreshSerial.current === serial) refreshSerial.current++;
+          resolve(null);
+        };
+      });
+      try {
+        return await Promise.race([pending, interrupted]);
+      } finally {
+        interruptSnapshot = undefined;
+      }
+    };
     const reconcile = () => {
       const current = ++revision;
+      interruptSnapshot?.();
       queue = queue.then(async () => {
         // A foreground burst enqueues several reconciles. Only the newest one
         // may query native state; the rest are already superseded.
@@ -2218,7 +2238,7 @@ export default function App() {
             flushSync(() => setMobileSuspended(true));
           }
           if (paused) {
-            const refreshed = await refresh();
+            const refreshed = await foregroundSnapshot();
             if (cancelled || current !== revision) return;
             if (refreshed !== true) {
               // A competing snapshot is not a failed service. Reconcile its
@@ -2253,7 +2273,7 @@ export default function App() {
           if (state.interactive && (selection || managedImport || libraryRevision !== mobileLibraryChanges.current.applied)) {
             // Picker completions and library notifications share the same
             // lifecycle-authorized snapshot handoff.
-            const refreshed = await refresh();
+            const refreshed = await foregroundSnapshot();
             needsStateRead = true;
             if (cancelled || current !== revision) return;
             if (refreshed !== true) {
@@ -2529,7 +2549,9 @@ export default function App() {
               setMobileRecoveryNeeded(true);
             }
           }
-          if (cancelled || current !== revision) return;
+          // A duplicate wake may supersede a state read, not this validated
+          // request's durability result. Native rejects an expired/replaced ID.
+          if (cancelled) return;
           await api("mobile_background_ack", { requestId, error: failure });
           acknowledgedRequest = requestId;
         });
@@ -2541,8 +2563,12 @@ export default function App() {
       });
     };
     mobileReconcile.current = reconcile;
+    reconcile(); // The scene may already be in its finite background window.
     void import("@tauri-apps/api/event").then(async ({ listen }) => {
-      for (const name of ["kiwix-mobile-background", "kiwix-mobile-active", "kiwix-mobile-incoming", "kiwix-mobile-entry"])
+      keep(await listen("kiwix-mobile-background", reconcile));
+      if (cancelled) return;
+      reconcile(); // Close the state-read/listener gap before unrelated registrations.
+      for (const name of ["kiwix-mobile-active", "kiwix-mobile-incoming", "kiwix-mobile-entry"])
         keep(await listen(name, reconcile));
       // A cold launch can be reported before the OS marks the scene active.
       // A suspension is retried by the API boundary once the native lifecycle
@@ -2584,7 +2610,7 @@ export default function App() {
     // These notifications grant no authority; revision/nonce checks above do.
     const resume = () => {
       reconcile();
-      if (!hydrated.current && !snapshotSuspended.current) void refresh();
+      if (document.visibilityState === "visible" && !hydrated.current && !snapshotSuspended.current) void refresh();
     };
     window.addEventListener("focus", resume);
     window.addEventListener("pageshow", resume);
@@ -2592,6 +2618,7 @@ export default function App() {
     return () => {
       cancelled = true;
       revision++;
+      interruptSnapshot?.();
       window.clearTimeout(notificationAckRetry);
       mobileExternalSelection.current = null;
       if (mobileManagedImport.current) {
@@ -2604,9 +2631,6 @@ export default function App() {
       window.removeEventListener("pageshow", resume);
       document.removeEventListener("visibilitychange", resume);
       for (const dispose of disposers) dispose();
-      window.removeEventListener("focus", reconcile);
-      window.removeEventListener("pageshow", reconcile);
-      document.removeEventListener("visibilitychange", reconcile);
       resumeStorage?.(false);
     };
   }, [flushSession, refresh, onError, open, importPaths, scanPath, requestLibrarySearch]);

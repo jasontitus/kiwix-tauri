@@ -873,8 +873,7 @@ function scheduleLibraryFilterFlush(immediate = false): void {
   });
 }
 
-function rememberSnapshot<T>(command: string, result: T, revision: number): T {
-  if (command !== "snapshot") return result;
+function rememberSnapshot<T>(result: T, revision: number): T {
   const snapshot = result as Snapshot;
   if (typeof snapshot?.privacyGeneration !== "number" || !snapshot.settings)
     return result;
@@ -935,8 +934,21 @@ export async function api<T = unknown>(
       ? localSwarmStopGeneration : undefined;
   // Snapshot is the trusted root's startup request. Do not let an archive
   // iframe importing shell code initialize or replace root search authority.
-  if (command === "snapshot" && window.parent === window)
-    await searchDocumentSession();
+  if (command === "snapshot") {
+    const checkOwner = () => {
+      if (admissionCurrent && !admissionCurrent())
+        throw new SuspendedError("Snapshot superseded", false);
+    };
+    checkOwner();
+    if (window.parent === window) await searchDocumentSession();
+    const revision = settingsRevision;
+    // request checks ownership after bootstrap and before any foreground replay.
+    const result = await request<T>(command, args, undefined, admissionCurrent);
+    // Native may have finished after the owner retired. Do not publish that
+    // result to the shared preference/privacy state, even for one render.
+    checkOwner();
+    return rememberSnapshot(result, revision);
+  }
   if (command === "save_settings") {
     const patch = args.settings as Partial<Settings> | undefined;
     const privacyChange =
@@ -1047,8 +1059,7 @@ export async function api<T = unknown>(
     if (["localswarm_seed", "localswarm_share_all", "sharing_start"].includes(command) && failedPreferenceWrites.has("sharingName"))
       throw failedPreferenceWrites.get("sharingName");
   }
-  const revision = settingsRevision;
-  return rememberSnapshot(command, await request<T>(command, args, localSwarmAdmission, admissionCurrent), revision);
+  return request<T>(command, args, localSwarmAdmission, admissionCurrent);
 }
 
 /** Full edition transfers use the same settings/disk-space admission as Downloads. */
