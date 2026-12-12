@@ -115,7 +115,7 @@ function bridge() {
     window: { scrollTo() {} }, document: { title: "Fixture" },
     requestAnimationFrame(callback) { frames.push(callback); },
     post(type, value) { events.push({ type, ...value }); },
-    stopSpeech() {}, resetReadingPan() {}, resetReadAloud() {}, paintAnnotations() {}, selectionReport() {},
+    stopSpeech() {}, resetReadingPan() {}, readingScrollY: () => 0, resetReadAloud() {}, paintAnnotations() {}, selectionReport() {},
     headingFragment: () => false, toc: () => [],
     annotationItems: [], annotationReceiving: false, annotationUrl: "", annotationRanges: [],
     annotationObserver: undefined, annotationObserverActive: false, cachedTextIndex: null, annotationResize: undefined,
