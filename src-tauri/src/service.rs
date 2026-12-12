@@ -2881,6 +2881,7 @@ impl Service {
         if let Err(error) = self.spelling.signal_retire_installation(installation_id) {
             eprintln!("Stopping the removed installation's spelling index: {error}");
         }
+        #[cfg(desktop)]
         self.agent.evict_installation(installation_id);
         let _speech = self.mobile_speech_block(mobile_speech::Scope::Installation(installation_id.into()));
         if let Ok(managers) = self.sensors.lock() {
