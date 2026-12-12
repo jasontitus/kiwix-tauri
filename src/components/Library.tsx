@@ -191,10 +191,8 @@ export default function Library({
     if (removal) removalCancel.current?.focus({ preventScroll: true });
   }, [removal]);
   const [selected, setSelected] = useState<string[]>([]);
-  const [externalPicker, setExternalPicker] = useState(false);
   const [externalBusy, setExternalBusy] = useState(false);
-  const [externalError, setExternalError] = useState<string | null>(null);
-  const [externalReplace, setExternalReplace] = useState<string | null>(null);
+  const externalPending = useRef(false);
   const [deviceScan, setDeviceScan] = useState<DeviceScan | null>(null);
   const [deviceScanBusy, setDeviceScanBusy] = useState(false);
   const [deviceScanError, setDeviceScanError] = useState("");
@@ -263,24 +261,29 @@ export default function Library({
       setDeviceOpenBusy(null);
     }
   }
-  async function openExternal(folder: boolean) {
+  function isSplitArchiveBook(book: Book): boolean {
+    return /\.zim[a-z]{2}$/i.test(book.path)
+      || /\.zim[a-z]{2}$/i.test(book.sourceReference?.displayName ?? "");
+  }
+  async function openExternal(folder: boolean, replaceId: string | null = null) {
     const privacy = capturePrivacyContext();
-    if (!privacy || externalBusy) return;
+    if (!privacy || externalPending.current || importing) return;
+    externalPending.current = true;
     setExternalBusy(true);
-    setExternalError(null);
     try {
       const book = await api<Book | null>("mobile_open_external_archive", {
-        folder, privacyGeneration: privacy.generation, replaceId: externalReplace,
+        folder, privacyGeneration: privacy.generation, replaceId,
       });
-      if (book) {
-        setExternalPicker(false);
+      if (book && isPrivacyPolicyContextCurrent(privacy)) {
         setDetail(null);
-        setExternalReplace(null);
-        if (isPrivacyPolicyContextCurrent(privacy)) onExternalSelected(book, privacy);
+        onExternalSelected(book, privacy);
       }
     } catch (error) {
-      if (isPrivacyPolicyContextCurrent(privacy)) setExternalError(errorText(error));
-    } finally { setExternalBusy(false); }
+      if (isPrivacyPolicyContextCurrent(privacy)) onError(error);
+    } finally {
+      externalPending.current = false;
+      setExternalBusy(false);
+    }
   }
   const [search, setSearch] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
@@ -703,11 +706,8 @@ export default function Library({
     }
   }
   async function relink(book: Book) {
-    if (isMobile || book.sourceReference) {
-      setExternalReplace(book.id);
-      setDetail(null);
-      setExternalError(null);
-      setExternalPicker(true);
+    if (isMobile) {
+      await openExternal(isSplitArchiveBook(book), book.id);
       return;
     }
     try {
@@ -1641,29 +1641,10 @@ export default function Library({
               setActionsOpen(false);
               onCopyFolder();
             }}><Copy size={17} />{t("Import a folder copy")}</button>}
-            {isMobile && <button onClick={() => {
+            {isMobile && <button disabled={externalBusy || importing} onClick={() => {
               setActionsOpen(false);
-              setExternalReplace(null);
-              setExternalError(null);
-              setExternalPicker(true);
+              void openExternal(false);
             }}><BookOpen size={17} />{t("Open a file")}</button>}
-          </div>
-        </Modal>
-      )}
-      {externalPicker && (
-        <Modal title={t("Open external archive")} onClose={() => { if (!externalBusy) setExternalPicker(false); }}>
-          <p>{t("Read a ZIM directly from USB, removable storage or a document provider without copying it into this app.")}</p>
-          <p className="muted">{t("Keep the drive connected and the provider available while reading. Removing the library reference never deletes the external original.")}</p>
-          {(settings.privateMode || settings.readOnly) && <p className="notice" role="status">{t("This session only: reading permission and the library reference are not saved in private or read-only mode.")}</p>}
-          <p className="muted">{t("For a split ZIM, explicitly select its folder. The folder must contain only one complete archive; access is limited to its immediate archive parts.")}</p>
-          {externalError && <div className="inline-error" role="alert">
-            <p>{externalError}</p>
-            <p>{t("Direct reading is unavailable. Reconnect the drive, restore provider access, or explicitly import a managed copy instead. Providers that offer only streams cannot be opened directly.")}</p>
-          </div>}
-          <div className="modal-actions">
-            <button className="primary" disabled={externalBusy} onClick={() => void openExternal(false)}>{externalBusy ? t("Opening…") : t("Choose ZIM file")}</button>
-            <button disabled={externalBusy} onClick={() => void openExternal(true)}>{t("Choose split archive folder")}</button>
-            {onCopyImport && <button disabled={externalBusy || importing || settings.privateMode || settings.readOnly} onClick={() => { setExternalPicker(false); onCopyImport(); }}>{t("Import a managed copy")}</button>}
           </div>
         </Modal>
       )}
@@ -1703,7 +1684,7 @@ export default function Library({
                 <BookOpen size={16} />{t("Read archive")}
               </button>
             ) : (
-              <button className="primary" disabled={removalBusy} onClick={() => relink(detail)}>
+              <button className="primary" disabled={removalBusy || externalBusy || importing} onClick={() => relink(detail)}>
                 <FolderOpen size={16} />{t("Locate missing archive")}
               </button>
             )}
