@@ -183,6 +183,7 @@ fn render_ranked<'a>(
         .collect()
 }
 
+#[cfg(any(desktop, test))]
 pub fn run(
     archives: Vec<(String, Result<Archive, String>)>,
     query: &str,
