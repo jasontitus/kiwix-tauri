@@ -131,6 +131,10 @@ pub(crate) struct KokoroManager {
     /// holding `state`, so `stop()`, `pause()`, `seek()`, and `status()` never
     /// stall behind WAV `sync_data()` or cache sweeps. Lock order: `cache_gate` -> `state`.
     cache_gate: Arc<Mutex<()>>,
+    /// Serializes ONNX forward passes across playback and discarded prefetches
+    /// so cancelled prefetch steps never overlap concurrent multi-threaded
+    /// `OfflineTts` runs during seeks.
+    synth_gate: Mutex<()>,
     state: Mutex<State>,
 }
 
@@ -241,7 +245,7 @@ impl KokoroManager {
         let downloaded = source.is_some();
         let performance = source.as_ref().and_then(|s| load_value(&root,PERFORMANCE_FILE,s));
         let performance_error = source.as_ref().and_then(|s| load_value(&root,PERFORMANCE_ERROR_FILE,s));
-        Self { root, cache_gate: Arc::new(Mutex::new(())), state: Mutex::new(State {
+        Self { root, cache_gate: Arc::new(Mutex::new(())), synth_gate: Mutex::new(()), state: Mutex::new(State {
             source, downloaded, download: None, last_job: None, engine: None, active: None, error: None,
             performance, probing: false, probe: None, performance_error, probe_generation: 0,
         }) }
@@ -641,7 +645,9 @@ impl KokoroManager {
                     length_scale: 1.0,
                     ..Default::default()
                 },
-                num_threads: 4,
+                num_threads: std::thread::available_parallelism()
+                    .map(|n| (n.get() / 2).clamp(1, 4) as i32)
+                    .unwrap_or(2),
                 debug: false,
                 ..Default::default()
             },
@@ -691,9 +697,12 @@ impl KokoroManager {
         };
         let running = stopped.clone();
         let prefetch_cancel = prefetch.cloned();
+        let _synth = self.synth_gate.lock().unwrap_or_else(|error| error.into_inner());
+        if cancelled() { return Err("The natural voice synthesis was cancelled".into()); }
         let audio = engine.generate_with_config(text, &config, Some(move |_: &[f32], _: f32| {
             !running.load(Ordering::SeqCst) && !prefetch_cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
         })).ok_or("The natural voice produced no audio")?;
+        drop(_synth);
         if cancelled() { return Err("The natural voice synthesis was cancelled".into()); }
         let wav = wav_bytes(audio.samples(), audio.sample_rate());
         // Hold `cache_gate` (not `state`) across disk sync and eviction so
@@ -772,8 +781,13 @@ impl Prefetch {
 impl Drop for Prefetch {
     fn drop(&mut self) {
         self.cancel.cancel();
-        // Don't overlap discarded ONNX work with a new seek destination.
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        if let Some(worker) = self.worker.take() {
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+            // Dropping an unfinished JoinHandle detaches cleanly without blocking
+            // playback control; `synth_gate` serializes any subsequent ONNX pass.
+        }
     }
 }
 

@@ -195,6 +195,7 @@ struct Job {
 struct Inner {
     writable: bool,
     job: Option<Job>,
+    retiring: Vec<JoinHandle<()>>,
     // Loaders only read existing files. Retaining their handles owns their
     // lifetime without making an interactive request or privacy cutover join.
     // A loader removes its own entry when it publishes.
@@ -313,6 +314,24 @@ impl SpellingManager {
         }
     }
 
+    fn drain_retiring(&self) -> Result<(), String> {
+        let handles = {
+            let mut inner = self.inner.lock().map_err(err)?;
+            std::mem::take(&mut inner.retiring)
+        };
+        let mut panicked = false;
+        for handle in handles {
+            if handle.join().is_err() {
+                panicked = true;
+            }
+        }
+        if panicked {
+            Err("Spelling worker panicked".to_string())
+        } else {
+            Ok(())
+        }
+    }
+
     pub fn set_writable(&self, writable: bool) -> Result<(), String> {
         let _lifecycle = self.lifecycle.lock().map_err(err)?;
         let job = {
@@ -329,6 +348,9 @@ impl SpellingManager {
             job.handle
                 .join()
                 .map_err(|_| "Spelling worker panicked".to_string())?;
+        }
+        if !writable {
+            self.drain_retiring()?;
         }
         Ok(())
     }
@@ -475,6 +497,7 @@ impl SpellingManager {
         identity: Identity,
     ) -> Result<SpellingStatus, String> {
         let _lifecycle = self.lifecycle.lock().map_err(err)?;
+        self.drain_retiring()?;
         let key = identity.key();
         let inner = self.inner.lock().map_err(err)?;
         if !inner.writable {
@@ -597,6 +620,7 @@ impl SpellingManager {
     pub(crate) fn sweep(&self, live: &[Identity]) -> Result<usize, String> {
         // Holding lifecycle keeps a build from starting until the sweep ends.
         let _lifecycle = self.lifecycle.lock().map_err(err)?;
+        self.drain_retiring()?;
         let mut keep: std::collections::HashSet<String> = live.iter().map(Identity::key).collect();
         {
             let inner = self.inner.lock().map_err(err)?;
@@ -662,8 +686,29 @@ impl SpellingManager {
         self.stop_build(None)
     }
 
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     pub fn retire_installation(&self, installation: &str) -> Result<(), String> {
         self.stop_build(Some(installation))
+    }
+
+    /// Signal retirement without blocking the caller thread (safe to call from
+    /// async handlers or while holding service locks). Subsequent builds,
+    /// cache sweeps, write-policy disables, or explicit joins drain the handle.
+    pub fn signal_retire_installation(&self, installation: &str) -> Result<(), String> {
+        let mut inner = self.inner.lock().map_err(err)?;
+        inner.retiring.retain(|handle| !handle.is_finished());
+        if let Some(job) = inner
+            .job
+            .take_if(|job| job.installation_id == installation)
+        {
+            job.cancel.store(true, Ordering::Release);
+            if !job.handle.is_finished() {
+                inner.retiring.push(job.handle);
+            } else {
+                let _ = job.handle.join();
+            }
+        }
+        Ok(())
     }
 
     fn stop_build(&self, installation: Option<&str>) -> Result<(), String> {
@@ -678,6 +723,7 @@ impl SpellingManager {
                 .join()
                 .map_err(|_| "Spelling worker panicked".to_string())?;
         }
+        self.drain_retiring()?;
         Ok(())
     }
 

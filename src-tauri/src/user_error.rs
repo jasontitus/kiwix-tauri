@@ -54,9 +54,31 @@ const INTERNAL_TERMS: [&str; 15] = [
 
 const TRY_AGAIN: &str = "That did not work. Try again, and restart Kiwix if it keeps happening.";
 
+fn contains_whole_phrase(haystack_lower: &str, phrase: &str) -> bool {
+    let bytes = haystack_lower.as_bytes();
+    let needle = phrase.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(rel) = haystack_lower[start..].find(phrase) {
+        let pos = start + rel;
+        let end = pos + needle.len();
+        let before_ok = pos == 0 || !bytes[pos - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = pos + 1;
+    }
+    false
+}
+
 fn has_internal_terms(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    INTERNAL_TERMS.iter().any(|term| lower.contains(term))
+    INTERNAL_TERMS
+        .iter()
+        .any(|term| contains_whole_phrase(&lower, term))
 }
 
 fn speech_message(code: &str) -> Option<&'static str> {
@@ -532,6 +554,13 @@ mod tests {
             plain("Browsing session expired after a privacy transition"),
             "Browsing session expired after a privacy transition"
         );
+        for user_facing in [
+            "No voice was recorded. Check your microphone and try again.",
+            "Could not open “Guinness World Records”: the file is missing.",
+            "Saved snapshots of this page are not available offline.",
+        ] {
+            assert_eq!(plain(user_facing), user_facing);
+        }
     }
 
     #[test]

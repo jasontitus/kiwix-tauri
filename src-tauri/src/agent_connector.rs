@@ -51,6 +51,19 @@ struct Running {
     cancel: CancellationToken,
 }
 
+const ARTICLE_CACHE_ENTRIES: usize = 4;
+const ARTICLE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+struct CachedArticleText {
+    installation_id: String,
+    entry_path: String,
+    html: bool,
+    wanted: usize,
+    text: Arc<str>,
+    truncated: bool,
+    cached_at: Instant,
+}
+
 pub(crate) struct AgentConnector {
     running: Mutex<Option<Running>>,
     generation: std::sync::atomic::AtomicU64,
@@ -58,6 +71,7 @@ pub(crate) struct AgentConnector {
     bucket: Mutex<(f64, Instant)>,
     permits: Arc<tokio::sync::Semaphore>,
     activity: Mutex<Activity>,
+    article_cache: Mutex<std::collections::VecDeque<CachedArticleText>>,
 }
 
 impl Default for AgentConnector {
@@ -69,6 +83,7 @@ impl Default for AgentConnector {
             bucket: Mutex::new((BURST, Instant::now())),
             permits: Arc::new(tokio::sync::Semaphore::new(CONCURRENT_CALLS)),
             activity: Mutex::new(Activity::default()),
+            article_cache: Mutex::new(std::collections::VecDeque::with_capacity(ARTICLE_CACHE_ENTRIES)),
         }
     }
 }
@@ -104,6 +119,18 @@ impl AgentConnector {
     fn set_error(&self, error: Option<String>) {
         if let Ok(mut activity) = self.activity.lock() {
             activity.error = error;
+        }
+    }
+
+    fn clear_article_cache(&self) {
+        if let Ok(mut cache) = self.article_cache.lock() {
+            cache.clear();
+        }
+    }
+
+    pub(crate) fn evict_installation(&self, installation_id: &str) {
+        if let Ok(mut cache) = self.article_cache.lock() {
+            cache.retain(|item| item.installation_id != installation_id);
         }
     }
 
@@ -224,6 +251,7 @@ impl Service {
                 if let Some(current) = running.take() {
                     current.cancel.cancel();
                 }
+                self.agent.clear_article_cache();
             }
             _ => {}
         }
@@ -234,6 +262,7 @@ impl Service {
         if let Some(current) = self.agent.running.lock().ok().and_then(|mut running| running.take()) {
             current.cancel.cancel();
         }
+        self.agent.clear_article_cache();
     }
 
     pub(crate) fn agent_connector_status(&self) -> Result<Value, String> {
@@ -422,22 +451,63 @@ impl Service {
         if !html && !entry.mime.starts_with("text/") {
             return Err("That entry is not an article (it is media or another binary file).".into());
         }
-        let bytes = archive
-            .read(&entry.path, 0, entry.size.min(ARTICLE_READ_BYTES))
-            .map_err(|_| CANNOT_OPEN.to_string())?;
-        crate::search::check_cancel(cancel).map_err(|_| OFF.to_string())?;
-        let source = String::from_utf8_lossy(&bytes);
         let wanted = skip.saturating_add(max_chars);
-        let (text, truncated) = if html {
-            use crate::exports::html;
-            let document = html::Html::parse_document_bounded(&source, &html::ARTICLE_BOUNDS, Some(cancel))
-                .map_err(|_| "This article is too complex to read as text.".to_string())?;
-            html::visible_text(&document.root_element(), wanted)
+        let cached = self.agent.article_cache.lock().ok().and_then(|mut cache| {
+            cache.retain(|item| item.cached_at.elapsed() < ARTICLE_CACHE_TTL);
+            cache
+                .iter()
+                .find(|item| {
+                    item.installation_id == book.installation_id
+                        && item.entry_path == entry.path
+                        && item.html == html
+                        && (item.wanted >= wanted || !item.truncated)
+                })
+                .map(|item| (item.text.clone(), item.truncated))
+        });
+        let (text, more_text): (Arc<str>, bool) = if let Some(hit) = cached {
+            crate::search::check_cancel(cancel).map_err(|_| OFF.to_string())?;
+            hit
         } else {
-            crate::exports::html::plain_text(&source, wanted)
+            let bytes = archive
+                .read(&entry.path, 0, entry.size.min(ARTICLE_READ_BYTES))
+                .map_err(|_| CANNOT_OPEN.to_string())?;
+            crate::search::check_cancel(cancel).map_err(|_| OFF.to_string())?;
+            let source = String::from_utf8_lossy(&bytes);
+            let cache_wanted = wanted.max(MAX_ARTICLE_OFFSET as usize);
+            let (parsed_text, parsed_truncated) = if html {
+                use crate::exports::html;
+                let document = html::Html::parse_document_bounded(&source, &html::ARTICLE_BOUNDS, Some(cancel))
+                    .map_err(|_| "This article is too complex to read as text.".to_string())?;
+                html::visible_text(&document.root_element(), cache_wanted)
+            } else {
+                crate::exports::html::plain_text(&source, cache_wanted)
+            };
+            let arc_text: Arc<str> = Arc::from(parsed_text);
+            let has_more_for_wanted = parsed_truncated || arc_text.chars().nth(wanted).is_some();
+            if let Ok(mut cache) = self.agent.article_cache.lock() {
+                if !cancel.is_cancelled() {
+                    cache.retain(|item| {
+                        item.cached_at.elapsed() < ARTICLE_CACHE_TTL
+                            && !(item.installation_id == book.installation_id && item.entry_path == entry.path)
+                    });
+                    while cache.len() >= ARTICLE_CACHE_ENTRIES {
+                        cache.pop_front();
+                    }
+                    cache.push_back(CachedArticleText {
+                        installation_id: book.installation_id.clone(),
+                        entry_path: entry.path.clone(),
+                        html,
+                        wanted: cache_wanted,
+                        text: arc_text.clone(),
+                        truncated: parsed_truncated,
+                        cached_at: Instant::now(),
+                    });
+                }
+            }
+            (arc_text, has_more_for_wanted)
         };
-        let part: String = text.chars().skip(skip).collect();
-        let more_text = truncated;
+        let part: String = text.chars().skip(skip).take(max_chars).collect();
+        let more_text = more_text || text.chars().nth(wanted).is_some();
         let cut_by_size = entry.size > ARTICLE_READ_BYTES;
         let location = crate::server::encode_path(&entry.path);
         let mut result = json!({
@@ -872,5 +942,39 @@ mod tests {
         let suffix = profile_suffix(&dir).unwrap();
         assert_eq!(suffix.len(), 16);
         assert_eq!(profile_suffix(&dir.join(".")), Some(suffix));
+    }
+
+    #[test]
+    fn article_cache_evicts_installation_and_clears_completely() {
+        let connector = AgentConnector::default();
+        {
+            let mut cache = connector.article_cache.lock().unwrap();
+            cache.push_back(CachedArticleText {
+                installation_id: "inst-a".into(),
+                entry_path: "A/One".into(),
+                html: true,
+                wanted: 1000,
+                text: Arc::from("alpha"),
+                truncated: false,
+                cached_at: Instant::now(),
+            });
+            cache.push_back(CachedArticleText {
+                installation_id: "inst-b".into(),
+                entry_path: "A/Two".into(),
+                html: true,
+                wanted: 1000,
+                text: Arc::from("beta"),
+                truncated: true,
+                cached_at: Instant::now(),
+            });
+        }
+        connector.evict_installation("inst-a");
+        assert_eq!(connector.article_cache.lock().unwrap().len(), 1);
+        assert_eq!(
+            connector.article_cache.lock().unwrap()[0].installation_id,
+            "inst-b"
+        );
+        connector.clear_article_cache();
+        assert!(connector.article_cache.lock().unwrap().is_empty());
     }
 }

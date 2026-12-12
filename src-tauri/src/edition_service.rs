@@ -279,8 +279,14 @@ impl Service {
                 self.ensure_window_active(label)?;
                 self.ensure_generation(args)?;
                 let trash = self.store.settings()?.trash_deleted_files;
+                #[cfg(windows)]
+                let original_installation_id = original.installation_id.clone();
                 let service = self.clone();
-                let result = blocking(move || service.editions.discard_original(&service.store,&transaction_id,trash)).await;
+                let result = blocking(move || {
+                    #[cfg(windows)]
+                    let _ = service.spelling.retire_installation(&original_installation_id);
+                    service.editions.discard_original(&service.store,&transaction_id,trash)
+                }).await;
                 #[cfg(windows)]
                 let result = result.map_err(crate::storage::explain_in_use);
                 let (transaction, file) = result?;

@@ -1,14 +1,34 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Bookmark as BookmarkIcon,
+  BookOpen,
   Clock,
   PanelsTopLeft,
   Search,
 } from "lucide-react";
+import {
+  capturePrivacyContext,
+  createSearchRequest,
+  isPrivacyContextCurrent,
+  subscribeReaderPreferences,
+  type SearchRequest,
+} from "../api";
+import { diagnostics } from "../diagnostics";
+import { ERROR_SITES } from "../error-visibility";
 import { t, formatDate } from "../i18n";
-import type { Book, Bookmark, HistoryEntry, Tab, TabLocation } from "../types";
+import type {
+  Book,
+  Bookmark,
+  HistoryEntry,
+  Tab,
+  TabLocation,
+  TitleSuggestion,
+} from "../types";
 import { Modal, PagedResults } from "./UI";
 import { recentHistoryEntries } from "../recent-history";
+
+const ARTICLE_SUGGEST_DEBOUNCE_MS = 160;
+const ARTICLE_SUGGEST_LIMIT = 20;
 
 export interface UnifiedSearchProps {
   books: Book[];
@@ -17,6 +37,7 @@ export interface UnifiedSearchProps {
   history: HistoryEntry[];
   onSelectTab: (id: string) => void;
   onOpen: (location: TabLocation) => void;
+  onFullSearch?: (query: string) => void;
   onClose: () => void;
 }
 export default function UnifiedSearch({
@@ -26,20 +47,134 @@ export default function UnifiedSearch({
   history,
   onSelectTab,
   onOpen,
+  onFullSearch,
   onClose,
 }: UnifiedSearchProps) {
   const [query, setQuery] = useState("");
   const [sections, setSections] = useState({
+    articles: true,
     tabs: true,
     bookmarks: true,
     history: true,
   });
+  const [matchingArticles, setMatchingArticles] = useState<TitleSuggestion[]>([]);
+  const [articlesLoading, setArticlesLoading] = useState(false);
+  const searchRequest = useRef<SearchRequest | null>(null);
+  const articleRequestId = useRef(0);
+  const alive = useRef(true);
   const recentHistory = useMemo(() => recentHistoryEntries(history), [history]);
   const bookById = useMemo(
     () => new Map(books.map((book) => [book.id, book])),
     [books],
   );
-  const needle = query.trim().toLocaleLowerCase();
+  const availableScopeKey = useMemo(
+    () =>
+      books
+        .filter((book) => book.available)
+        .map((book) => `${book.id}\0${book.installationId}`)
+        .join("\n"),
+    [books],
+  );
+  const availableBookIds = useMemo(
+    () =>
+      availableScopeKey
+        ? availableScopeKey.split("\n").map((row) => row.split("\0")[0])
+        : [],
+    [availableScopeKey],
+  );
+  useEffect(() => {
+    alive.current = true;
+    const request = createSearchRequest();
+    searchRequest.current = request;
+    const unsubscribe = subscribeReaderPreferences(() => {
+      articleRequestId.current++;
+      setMatchingArticles([]);
+      setArticlesLoading(false);
+      void request.cancel().catch(() => {});
+    });
+    return () => {
+      alive.current = false;
+      articleRequestId.current++;
+      if (searchRequest.current === request) searchRequest.current = null;
+      unsubscribe();
+      void request.dispose().catch(() => {});
+    };
+  }, []);
+  const trimmedQuery = query.trim();
+  useEffect(() => {
+    const requestId = ++articleRequestId.current;
+    if (!sections.articles || trimmedQuery.length < 2 || !availableBookIds.length) {
+      setMatchingArticles([]);
+      setArticlesLoading(false);
+      void searchRequest.current?.cancel().catch(() => {});
+      return;
+    }
+    setArticlesLoading(true);
+    const timer = window.setTimeout(() => {
+      const request = searchRequest.current;
+      const privacy = capturePrivacyContext();
+      if (!request || !privacy || requestId !== articleRequestId.current) {
+        if (requestId === articleRequestId.current) setArticlesLoading(false);
+        return;
+      }
+      let utf8Bytes = 0;
+      let prefixEnd = 0;
+      for (const ch of trimmedQuery) {
+        const cp = ch.codePointAt(0) ?? 0;
+        const bytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+        if (utf8Bytes + bytes > 512) break;
+        utf8Bytes += bytes;
+        prefixEnd += ch.length;
+      }
+      const boundedPrefix = trimmedQuery.slice(0, prefixEnd).trim();
+      if (boundedPrefix.length < 2) {
+        setMatchingArticles([]);
+        setArticlesLoading(false);
+        return;
+      }
+      void request
+        .suggest(
+          {
+            bookIds: availableBookIds,
+            prefix: boundedPrefix,
+            limit: ARTICLE_SUGGEST_LIMIT,
+          },
+          privacy,
+        )
+        .then((page) => {
+          if (!alive.current || requestId !== articleRequestId.current || !isPrivacyContextCurrent(privacy)) {
+            return;
+          }
+          setMatchingArticles(page.suggestions);
+        })
+        .catch((error) => {
+          const code =
+            typeof error === "object" && error !== null && "code" in error
+              ? (error as { code?: unknown }).code
+              : undefined;
+          const msg = error instanceof Error ? error.message : String(error);
+          const isLifecycleSignal =
+            code === "KIWIX_SUSPENDED" ||
+            code === "KIWIX_USER_CANCELLED" ||
+            msg === "Search cancelled" ||
+            msg.includes("Browsing session expired after a privacy transition") ||
+            (!alive.current && msg === "This search is no longer available. Start a new search");
+          if (!isLifecycleSignal) {
+            diagnostics.record(error, ERROR_SITES["library.suggestion-refresh"]);
+          }
+          if (alive.current && requestId === articleRequestId.current) {
+            setMatchingArticles([]);
+          }
+        })
+        .finally(() => {
+          if (alive.current && requestId === articleRequestId.current) {
+            setArticlesLoading(false);
+          }
+        });
+    }, ARTICLE_SUGGEST_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [sections.articles, trimmedQuery, availableBookIds]);
+  const needle = trimmedQuery.toLocaleLowerCase();
   // Haystacks are rebuilt only when their source lists change, not per keystroke.
   const tabIndex = useMemo(
     () =>
@@ -94,8 +229,12 @@ export default function UnifiedSearch({
         : [],
     [sections.history, historyIndex, needle],
   );
+  const visibleArticles = sections.articles ? matchingArticles : [];
   const count =
-    matchingTabs.length + matchingBookmarks.length + matchingHistory.length;
+    visibleArticles.length +
+    matchingTabs.length +
+    matchingBookmarks.length +
+    matchingHistory.length;
   function open(location: TabLocation) {
     onOpen(location);
     onClose();
@@ -111,15 +250,39 @@ export default function UnifiedSearch({
               autoFocus
               value={query}
               onChange={(event) => setQuery(event.target.value)}
-              placeholder={t("Find an open tab or a saved article…")}
+              onKeyDown={(event) => {
+                if (
+                  event.key === "Enter" &&
+                  !event.nativeEvent.isComposing &&
+                  event.nativeEvent.keyCode !== 229 &&
+                  trimmedQuery &&
+                  onFullSearch &&
+                  availableBookIds.length > 0 &&
+                  count === 0
+                ) {
+                  event.preventDefault();
+                  onFullSearch(trimmedQuery);
+                }
+              }}
+              placeholder={t("Find an article, open tab, or bookmark…")}
               aria-label={t("Search local navigation")}
             />
           </label>
+          {onFullSearch && trimmedQuery.length > 0 && availableBookIds.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onFullSearch(trimmedQuery)}
+            >
+              <Search size={15} />
+              {t("Search inside your archives")}
+            </button>
+          )}
           <details className="secondary-controls">
             <summary>
               {t("Search sections")}
-              {(!sections.tabs || !sections.bookmarks || !sections.history) && (
+              {(!sections.articles || !sections.tabs || !sections.bookmarks || !sections.history) && (
                 <> · {[
+                  sections.articles && t("Library articles"),
                   sections.tabs && t("Open tabs"),
                   sections.bookmarks && t("Reading list"),
                   sections.history && t("Recently read"),
@@ -129,6 +292,7 @@ export default function UnifiedSearch({
             <div className="unified-sections" aria-label={t("Search sections")}>
               {(
                 [
+                  ["articles", t("Library articles"), BookOpen],
                   ["tabs", t("Open tabs"), PanelsTopLeft],
                   ["bookmarks", t("Reading list"), BookmarkIcon],
                   ["history", t("Recently read"), Clock],
@@ -154,8 +318,40 @@ export default function UnifiedSearch({
         </div>
         <p className="muted" role="status">
           {t("{count} results", { count })}
+          {articlesLoading ? <> · {t("Searching…")}</> : null}
         </p>
         <div className="unified-results">
+          {!!visibleArticles.length && (
+            <section>
+              <h3>
+                <BookOpen size={16} />
+                {t("Library articles")}
+              </h3>
+              <PagedResults items={visibleArticles} criteria={needle} label={t("Library articles")}>
+                {(item) => (
+                  <button
+                    className="unified-result"
+                    key={`${item.bookId}:${item.path}`}
+                    onClick={() =>
+                      open({
+                        bookId: item.bookId,
+                        path: item.path,
+                        title: item.title,
+                        scroll: 0,
+                      })
+                    }
+                  >
+                    <strong>{item.title}</strong>
+                    <span>
+                      {bookById.get(item.bookId)?.title ||
+                        t("Archive not in library")}
+                    </span>
+                    <small>{t("Open article in a new tab")}</small>
+                  </button>
+                )}
+              </PagedResults>
+            </section>
+          )}
           {!!matchingTabs.length && (
             <section>
               <h3>

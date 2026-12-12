@@ -164,3 +164,13 @@ test("download emphasis uses the defined foreground token", () => {
   assert.equal(declarations(shell, ".download-live-note").color, "var(--ink)");
   assert.equal(declarations(shell, ".share-magnet").color, "var(--ink)");
 });
+
+test("camera window primary button retains >= 4.5:1 contrast in light and dark themes", async () => {
+  const cameraHtml = await readFile(new URL("../camera.html", import.meta.url), "utf8");
+  const primary = declarations(cameraHtml, "button.primary");
+  assert.equal(primary.color, "var(--accent-fg)");
+  const light = declarations(cameraHtml, ':root, :root[data-theme="light"]');
+  const dark = declarations(cameraHtml, ':root[data-theme="dark"]');
+  expectContrast(light, primary.color, primary.background, "camera/light/primary");
+  expectContrast(dark, primary.color, primary.background, "camera/dark/primary");
+});

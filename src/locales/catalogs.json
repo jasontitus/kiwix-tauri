@@ -1404,6 +1404,7 @@
     "Forward": "Magpadagos",
     "Title": "Titulo",
     " · {count} articles": {
+      "one": " · {count} artikulo",
       "other": " · {count} artikulo"
     },
     "0 means unlimited; otherwise use at least 16384 bytes/s.": "0 nangangahulugan na daing limitasyon; kun dai, gamiton an dai mababa sa 16384 bytes/s.",
@@ -1592,9 +1593,11 @@
     "Import reading list": "I-import an listahan nin babasahon",
     "Import your first archive": "I-import an saimong enot na archive",
     "Imported {count} library archives. Original files and missing-file references were preserved.": {
+      "one": "Nag-import nin {count} library archive. An mga orihinal na file asin mga reperensya kan mga nawawarang file napreserbar.",
       "other": "Nag-import nin {count} arkibo kan libreriya. An mga orihinal na file asin mga reperensya kan mga nawawarang file napreserbar."
     },
     "Imported {count} reading list entries.": {
+      "one": "Nag-importar nin {count} entry sa listahan nin babasahon.",
       "other": "Nag-importar nin {count} mga entry sa listahan nin pagbasa."
     },
     "Importing": "Pag-importar",
@@ -1776,6 +1779,7 @@
     "Search titles, notes and tags…": "Maghanap nin mga titulo, nota asin mga tag...",
     "Search your offline library": "Hanapon an saimong offline na libreriya",
     "Searching {count} selected archives": {
+      "one": "Naghahanap nin {count} piniling arkibo",
       "other": "Naghahanap nin {count} piniling archive"
     },
     "Searching…": "Naghahanap...",
@@ -1790,6 +1794,7 @@
     "Sharing is on": "An paghiras yaon sa",
     "Shortcuts": "Mga Shortcut",
     "Showing the first {count}": {
+      "one": "Ipinapahiling an enot na {count} resulta",
       "other": "Ipinapahiling an enot na {count} resulta"
     },
     "Size": "Sukol",
@@ -1885,36 +1890,47 @@
     "research, travel, favorites": "pagsiyasat, pagbiyahe, mga paborito",
     "{book}: {error}": "{book}: {error}",
     "{count} archives": {
+      "one": "{count} archive",
       "other": "{count} mga arkibo"
     },
     "{count} archives found": {
+      "one": "{count} archive an nakua",
       "other": "{count} arkibo an nakua"
     },
     "{count} archives on this page": {
+      "one": "{count} arkibo sa pahinang ini",
       "other": "{count} arkibo sa pahinang ini"
     },
     "{count} available": {
+      "one": "{count} libro an makukua",
       "other": "{count} libro an makukua"
     },
     "{count} characters selected": {
+      "one": "{count} karakter an pinili",
       "other": "{count} karakter an pinili"
     },
     "{count} hours remaining": {
+      "one": "{count} oras natatada",
       "other": "{count} oras na an natatada"
     },
     "{count} minutes remaining": {
+      "one": "{count} minuto na an natatada",
       "other": "{count} minutos na an natatada"
     },
     "{count} newer editions found": {
+      "one": "{count} mas bagong edisyon an nakua",
       "other": "{count} mas bagong edisyon an nakua"
     },
     "{count} results": {
+      "one": "{count} resulta",
       "other": "{count} resulta"
     },
     "{count} seconds remaining": {
+      "one": "{count} segundo an natatada",
       "other": "{count} segundo an natatada"
     },
     "{count} selected books": {
+      "one": "{count} piniling libro",
       "other": "{count} piniling libro"
     },
     "{downloaded} of {total}": "{downloaded} kan {total}",
@@ -2651,18 +2667,23 @@
     "Turn on Wi-Fi and connect both devices to the same network, or create a hotspot. Internet access is not required.": "I-on an Wi-Fi asin ikonekta an duwang aparato sa parehong network, o maggibo nin hotspot. Dai kaipuhan an access sa internet.",
     "Waiting for network status. Try again when the connection is ready.": "Naghahalat kan estado kan network. Probaran giraray kun andam na an koneksyon.",
     "Showing {shown} of approximately {count} matches.": {
+      "one": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap.",
       "other": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap."
     },
     "Showing {shown} of approximately {count} matches by title prefix.": {
+      "one": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap sa paagi nin titulong prefix.",
       "other": "Nagpapahiling nin {shown} nin mga {count} magkaparehong resulta nin paghanap sa paagi nin titulong prefix."
     },
     "About {count} results": {
+      "one": "Mga {count} resulta nin paghanap",
       "other": "Mga {count} resulta nin paghanap"
     },
     "{count} archives moved.": {
+      "one": "{count} archive file an ibinalyo.",
       "other": "{count} file kan archive an ibinalyo."
     },
     "{count} imported or unavailable archives left unchanged.": {
+      "one": "{count} inimportar o dai makukua na sagunson nin arkibo dai nabago.",
       "other": "{count} na inimportar o dai makukua na mga sagunson nin arkibo an dai nabago."
     }
   },
@@ -12563,6 +12584,7 @@
     "Filters and sort": "Filters and sort",
     "Find ZIM files already on this device. Files open where they live; nothing is copied into the app unless you choose Import a copy.": "Find ZIM files already on this device. Files open where they live; nothing is copied into the app unless you choose Import a copy.",
     "Find a country, region or city…": "Find a country, region or city…",
+    "Find an article, open tab, or bookmark…": "Find an article, open tab, or bookmark…",
     "Find an open tab or a saved article…": "Find an open tab or a saved article…",
     "Find archives": "Find archives",
     "Find in article": "Find in article",
@@ -12691,7 +12713,9 @@
     "Keyboard shortcuts": "Keyboard shortcuts",
     "Kiwix Workbench crash report": "Kiwix Workbench crash report",
     "Kiwix Workbench is free software, licensed under the GNU General Public License, version 3 or later. Archive content and map imagery retain their respective licenses.": "Kiwix Workbench is free software, licensed under the GNU General Public License, version 3 or later. Archive content and map imagery retain their respective licenses.",
+    "Kiwix cannot use the camera. Check your system camera permissions and allow Kiwix to use it.": "Kiwix cannot use the camera. Check your system camera permissions and allow Kiwix to use it.",
     "Kiwix cannot use the camera. In Windows Settings, open Privacy & security › Camera and allow desktop apps to use it.": "Kiwix cannot use the camera. In Windows Settings, open Privacy & security › Camera and allow desktop apps to use it.",
+    "Kiwix cannot use the camera. In macOS System Settings, open Privacy & Security › Camera and allow Kiwix to use it.": "Kiwix cannot use the camera. In macOS System Settings, open Privacy & Security › Camera and allow Kiwix to use it.",
     "Kiwix checks at most once a day and only downloads an update when you choose to install it.": "Kiwix checks at most once a day and only downloads an update when you choose to install it.",
     "Kiwix could not confirm that the article finished saving. Reading is paused to protect it. Close and reopen this window to continue.": "Kiwix could not confirm that the article finished saving. Reading is paused to protect it. Close and reopen this window to continue.",
     "Kiwix could not confirm that this page finished saving, so it was closed. Choose Reload article to open it again. Anything the page had not finished saving may be lost.": "Kiwix could not confirm that this page finished saving, so it was closed. Choose Reload article to open it again. Anything the page had not finished saving may be lost.",
@@ -12730,6 +12754,7 @@
     "Library access links": "Library access links",
     "Library actions": "Library actions",
     "Library archives": "Library archives",
+    "Library articles": "Library articles",
     "Library book": "Library book",
     "Library copied to {location}.": "Library copied to {location}.",
     "Library integrity results": "Library integrity results",

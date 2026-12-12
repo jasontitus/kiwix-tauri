@@ -372,12 +372,26 @@ fn facet_urls(source: &str, loopback: bool) -> Result<(Url, Url), String> {
     Ok((languages, categories))
 }
 
+const CAPTIVE_PORTAL_MESSAGE: &str =
+    "The catalog server returned a web page instead of the catalog feed. If you are on public Wi-Fi, finish signing in to the network and try again.";
+
+fn looks_like_html_portal(body: &str) -> bool {
+    let trimmed = body.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    let head: String = trimmed.chars().take(256).collect::<String>().to_ascii_lowercase();
+    head.starts_with("<!doctype html")
+        || head.starts_with("<html")
+        || (head.starts_with("<!--") && (head.contains("<!doctype html") || head.contains("<html")))
+}
+
 fn parse_facets(
     xml: &str,
     base: &Url,
     key: &str,
     locale: &str,
 ) -> Result<Vec<CatalogFacet>, String> {
+    if looks_like_html_portal(xml) {
+        return Err(CAPTIVE_PORTAL_MESSAGE.into());
+    }
     let document = Document::parse(xml).map_err(|e| format!("Malformed facet XML: {e}"))?;
     let feed = document.root_element();
     if !atom(feed, "feed") {
@@ -729,6 +743,9 @@ fn page_number(feed: Node<'_, '_>, name: &str) -> Result<Option<u64>, String> {
 }
 
 fn parse_catalog(xml: &str, base: &Url) -> Result<CatalogPage, String> {
+    if looks_like_html_portal(xml) {
+        return Err(CAPTIVE_PORTAL_MESSAGE.into());
+    }
     // roxmltree rejects DTDs by default, so external entities are never fetched or expanded.
     let document = Document::parse(xml).map_err(|e| format!("Malformed OPDS XML: {e}"))?;
     let feed = document.root_element();
@@ -1393,6 +1410,25 @@ mod tests {
             assert_eq!(
                 parse_facets(&feed(&entries), &base, key, "en").unwrap_err(),
                 format!("Facet feed exceeds {MAX_FACETS} distinct values")
+            );
+        }
+    }
+
+    #[test]
+    fn captive_portal_html_responses_return_actionable_wifi_signin_guidance() {
+        let base = Url::parse("https://library.kiwix.org/catalog/v2/entries").unwrap();
+        for portal in [
+            "<!DOCTYPE html><html><body>Sign in to airport Wi-Fi</body></html>",
+            "  \n<html><head><title>Captive Portal</title></head></html>",
+            "<!-- portal --><!doctype html><html></html>",
+        ] {
+            assert_eq!(
+                parse_catalog(portal, &base).unwrap_err(),
+                CAPTIVE_PORTAL_MESSAGE
+            );
+            assert_eq!(
+                parse_facets(portal, &base, "lang", "en").unwrap_err(),
+                CAPTIVE_PORTAL_MESSAGE
             );
         }
     }

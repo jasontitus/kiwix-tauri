@@ -168,8 +168,8 @@ The GPL Workbench app links two independent Rust libraries. The MIT reader pins 
 
 | Library | Source history | License and build |
 |---|---|---|
-| Zimru | [Positioned archive reader](https://github.com/jasontitus/zimru/tree/cbafcb41da64c390c7889b122c677f23bcde8dc5) | MIT. Split input uses bounded reads from retained files. |
-| zimfile-xapian | [Glass engine](https://github.com/jasontitus/zimru-xapian/tree/da3221d79734dab7e7e3415af1bb3454f8608250/engine) | GPL-3.0-or-later. The app reads indexes. The companion workspace separately provides its index builder. |
+| Zimru | [Positioned archive reader](https://github.com/jasontitus/zimru/tree/e63528cd537fb189bb279661a393cc0823572b21) | MIT. Split input uses bounded reads from retained files. |
+| zimfile-xapian | [Glass engine](https://github.com/jasontitus/zimru-xapian/tree/6c67c67e211dc8ef75c538e71220625b087b61d3/engine) | GPL-3.0-or-later. The app reads indexes. The companion workspace separately provides its index builder. |
 | Zstandard | Zimru's own `vendor/zstd-rs`, based on Avarok 0.1.0 at `bac4c37d86e5307537c145823a106f7ed8f386d7` | MIT OR Apache-2.0. The fork supplies bounded streaming decode and a single-frame writer. Use the vendored revision for comparisons. |
 
 The application bundle includes the MIT reader notice, both Avarok license texts, the Glass GPL license, and both Stopwords ISO notices. The MIT crate's normal dependency tree has no Glass edge. The historical Linux comparison used libzstd 1.5.7 and rustc 1.100.0. All ten tested codecs decoded the same 65 frames to 128,005,261 bytes. The zero-unsafe-site observation covered the selected builds of zstd-rs, yolowzstd and ms-compress-ruzstd and their codec runtime dependencies. It does not extend to the full reader, app, platform runtime or optional C ABI. [Codec provenance, measurements and reproduction](https://github.com/jasontitus/zimru-xapian/blob/ca5e62e965e0667120319906af2aee9791dc94fb/docs/rust-codecs.md)

@@ -6,6 +6,7 @@ import {
   Check,
   Clock,
   Copy,
+  FileSearch,
   FolderOpen,
   Grid2X2,
   List,
@@ -18,6 +19,7 @@ import {
   Share2,
   ShieldAlert,
   Shuffle,
+  SlidersHorizontal,
   Trash2,
 } from "lucide-react";
 import {
@@ -412,15 +414,20 @@ export default function Library({
     }
     onCommandHandled?.(command.id);
   }, [command, onCommandHandled]);
-  // Suggestions need an explicit per-archive scope: with no selection there is
-  // no bounded suggestion source (search still covers all available archives).
+  // Suggestions use any explicit archive selection, or fall back to all
+  // available archives (which the backend suggestion stream opens lazily).
   useEffect(() => {
     if (!searchOpen || !searchFocused) {
       closeSuggestions();
       return;
     }
     const prefix = search.trim();
-    if (!prefix || !selected.length) {
+    const scope = selected.length
+      ? [...selected]
+      : typeof books !== "undefined"
+        ? books.filter((book) => book.available).map((book) => book.id)
+        : [];
+    if (!prefix || !scope.length) {
       closeSuggestions();
       return;
     }
@@ -429,10 +436,17 @@ export default function Library({
     // through closeSuggestions, before React re-runs this effect.
     const scheduled = suggestionId.current;
     const timer = window.setTimeout(() => {
-      if (scheduled === suggestionId.current) void loadSuggestions(prefix, [...selected]);
+      if (scheduled === suggestionId.current) void loadSuggestions(prefix, scope);
     }, SUGGESTION_DEBOUNCE_MS);
     return () => window.clearTimeout(timer);
-  }, [search, selected, searchOpen, searchFocused]);
+  }, [
+    search,
+    selected.length
+      ? `selected:${selected.join("\0")}`
+      : `available:${typeof books !== "undefined" ? books.filter((book) => book.available).map((book) => `${book.id}\0${book.installationId ?? ""}`).join("\n") : ""}`,
+    searchOpen,
+    searchFocused,
+  ]);
   const locale = getLocale();
   const languages = useMemo(
     () =>
@@ -836,9 +850,19 @@ export default function Library({
       if (isCurrent()) setBusy(false);
     }
   }
-  async function loadSuggestions(prefix: string, bookIds: string[]) {
+  async function loadSuggestions(rawPrefix: string, bookIds: string[]) {
     const request = searchRequest.current;
     const privacy = capturePrivacyContext();
+    let utf8Bytes = 0;
+    let prefixEnd = 0;
+    for (const ch of rawPrefix) {
+      const cp = ch.codePointAt(0) ?? 0;
+      const bytes = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+      if (utf8Bytes + bytes > 512) break;
+      utf8Bytes += bytes;
+      prefixEnd += ch.length;
+    }
+    const prefix = rawPrefix.slice(0, prefixEnd).trim();
     if (!request || !privacy || !prefix || !bookIds.length) {
       closeSuggestions();
       return;
@@ -861,9 +885,21 @@ export default function Library({
       setSuggestionOpen(page.suggestions.length > 0);
     } catch (error) {
       // Superseded, retired, or expired requests never surface as errors: the
-      // next keystroke starts a fresh suggestion list. Record the failure for
-      // Troubleshooting without painting a band.
-      diagnostics.record(error, ERROR_SITES["library.suggestion-refresh"]);
+      // next keystroke starts a fresh suggestion list. Record real failures for
+      // Troubleshooting without recording lifecycle or cancellation signals.
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        code !== "KIWIX_SUSPENDED" &&
+        code !== "KIWIX_USER_CANCELLED" &&
+        msg !== "Search cancelled" &&
+        !msg.includes("Browsing session expired after a privacy transition")
+      ) {
+        diagnostics.record(error, ERROR_SITES["library.suggestion-refresh"]);
+      }
       if (id === suggestionId.current) {
         setSuggestions([]);
         setSuggestionToken(null);
@@ -896,7 +932,19 @@ export default function Library({
       setSuggestionToken(page.nextToken);
       setSuggestionOpen((open) => open || page.suggestions.length > 0);
     } catch (error) {
-      diagnostics.record(error, ERROR_SITES["library.suggestion-refresh"]);
+      const code =
+        typeof error === "object" && error !== null && "code" in error
+          ? (error as { code?: unknown }).code
+          : undefined;
+      const msg = error instanceof Error ? error.message : String(error);
+      if (
+        code !== "KIWIX_SUSPENDED" &&
+        code !== "KIWIX_USER_CANCELLED" &&
+        msg !== "Search cancelled" &&
+        !msg.includes("Browsing session expired after a privacy transition")
+      ) {
+        diagnostics.record(error, ERROR_SITES["library.suggestion-refresh"]);
+      }
       if (id === suggestionId.current) setSuggestionToken(null);
     } finally {
       suggestionMore.current = false;
@@ -963,6 +1011,13 @@ export default function Library({
       }
     }
   }
+  function openArticleSearch() {
+    setSearchOpen(true);
+    requestAnimationFrame(() => {
+      scopeSection.current?.scrollIntoView({ block: "nearest" });
+      searchInput.current?.focus();
+    });
+  }
   return (
     <section className="page library-page">
       <PageHeader
@@ -970,15 +1025,24 @@ export default function Library({
         description={books.length ? formatNumber(books.length) : undefined}
         actions={
           <>
+            {books.some((book) => book.available) && (
+              <button
+                className="icon-button"
+                aria-label={t("Search inside your archives")}
+                title={t("Search inside your archives")}
+                onClick={openArticleSearch}
+              ><FileSearch size={19} /></button>
+            )}
             {(books.length > 0 || hasActiveFilters) && (
               <button
                 ref={filterButton}
                 className="icon-button"
                 aria-label={t("Filter your library")}
+                title={t("Filter your library")}
                 aria-expanded={filterOpen}
                 aria-controls="library-filters"
                 onClick={() => setFilterOpen(!filterOpen)}
-              ><Search size={19} /></button>
+              ><SlidersHorizontal size={19} /></button>
             )}
             <button className="icon-button" aria-label={t("Library actions")}
               onClick={() => setActionsOpen(true)}>
@@ -1551,6 +1615,12 @@ export default function Library({
       {actionsOpen && (
         <Modal title={t("Library actions")} onClose={() => setActionsOpen(false)}>
           <div className="library-actions-list">
+            {books.some((book) => book.available) && (
+              <button onClick={() => {
+                setActionsOpen(false);
+                openArticleSearch();
+              }}><FileSearch size={17} />{t("Search inside your archives")}</button>
+            )}
             <button onClick={() => {
               setActionsOpen(false);
               onHistory();

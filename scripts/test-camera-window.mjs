@@ -14,7 +14,7 @@ const code = ts.transpileModule(await readFile(new URL(path, import.meta.url), "
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 async function settle() { for (let index = 0; index < 5; index++) await turn(); }
 
-function camera({ invoke, locale = "resolve", query = "?token=session-1&locale=fr" } = {}) {
+function camera({ invoke, locale = "resolve", resolvedLocale = "fr", platform = "", userAgent = "", getUserMediaError = null, query = "?token=session-1&locale=fr" } = {}) {
   const state = { calls: [], closed: 0, cameraStarts: 0, focused: null, warnings: [], listeners: new Map() };
   const element = (id) => ({
     id, hidden: false, disabled: id === "take", textContent: "", srcObject: null, videoWidth: 0, videoHeight: 0,
@@ -26,6 +26,7 @@ function camera({ invoke, locale = "resolve", query = "?token=session-1&locale=f
   });
   const elements = Object.fromEntries(["preview", "message", "take", "cancel", "switch"].map((id) => [id, element(id)]));
   const track = { stop() {}, getSettings: () => ({ deviceId: "camera-1", facingMode: "environment" }) };
+  const documentElement = { lang: "en", dir: "ltr" };
   const context = vm.createContext({
     exports: {},
     require: (name) => ({
@@ -37,6 +38,7 @@ function camera({ invoke, locale = "resolve", query = "?token=session-1&locale=f
         },
       },
       "./i18n": {
+        getLocale: () => resolvedLocale,
         setLocale: (value) => { if (locale === "unsupported") throw new RangeError(`Unsupported interface locale: ${value}`); },
         whenLocaleReady: () => locale === "chunk" ? Promise.reject(new Error("Missing offline locale chunk: fr")) : Promise.resolve(),
         localeDirection: () => "ltr",
@@ -45,7 +47,7 @@ function camera({ invoke, locale = "resolve", query = "?token=session-1&locale=f
     })[name] ?? assert.fail(`Unexpected import: ${name}`),
     location: { search: query },
     document: {
-      documentElement: { lang: "en", dir: "ltr" }, title: "",
+      documentElement, title: "",
       getElementById: (id) => elements[id],
       addEventListener(type, handler) { state.listeners.set(`document:${type}`, handler); },
       createElement: () => ({
@@ -55,21 +57,26 @@ function camera({ invoke, locale = "resolve", query = "?token=session-1&locale=f
       }),
     },
     window: { addEventListener() {}, close() { state.closed++; } },
-    navigator: { mediaDevices: {
-      async getUserMedia() {
-        state.cameraStarts++;
-        elements.preview.videoWidth = 640;
-        elements.preview.videoHeight = 480;
-        return { getTracks: () => [track], getVideoTracks: () => [track] };
+    navigator: {
+      platform,
+      userAgent,
+      mediaDevices: {
+        async getUserMedia() {
+          state.cameraStarts++;
+          if (getUserMediaError) throw getUserMediaError;
+          elements.preview.videoWidth = 640;
+          elements.preview.videoHeight = 480;
+          return { getTracks: () => [track], getVideoTracks: () => [track] };
+        },
+        async enumerateDevices() { return [{ kind: "videoinput", deviceId: "camera-1" }]; },
       },
-      async enumerateDevices() { return [{ kind: "videoinput", deviceId: "camera-1" }]; },
-    } },
+    },
     console: { warn: (...parts) => state.warnings.push(parts.map(String).join(" ")) },
     URLSearchParams, DOMException, Blob, Uint8Array, Promise, Math, String, btoa,
   });
   vm.runInContext(code, context);
   return {
-    state, elements,
+    state, elements, documentElement,
     click: (id) => state.listeners.get(`${id}:click`)(),
     key: (key) => state.listeners.get("document:keydown")({ key }),
   };
@@ -138,4 +145,23 @@ test("the camera starts in English when its locale cannot be loaded or is not su
   await settle();
   assert.equal(localized.state.cameraStarts, 1);
   assert.deepEqual(localized.state.warnings, []);
+});
+
+test("system locale resolves documentElement.lang to a BCP-47 tag and camera permission guidance matches platform", async () => {
+  const denied = new DOMException("Permission denied", "NotAllowedError");
+  const mac = camera({
+    query: "?token=session-1&locale=system",
+    resolvedLocale: "de",
+    platform: "MacIntel",
+    getUserMediaError: denied,
+  });
+  await settle();
+  assert.equal(mac.documentElement.lang, "de");
+  assert.equal(mac.elements.message.textContent, "Kiwix cannot use the camera. In macOS System Settings, open Privacy & Security › Camera and allow Kiwix to use it.");
+  const win = camera({ platform: "Win32", getUserMediaError: denied });
+  await settle();
+  assert.match(win.elements.message.textContent, /Windows Settings/);
+  const linux = camera({ platform: "Linux x86_64", getUserMediaError: denied });
+  await settle();
+  assert.match(linux.elements.message.textContent, /system camera permissions/);
 });

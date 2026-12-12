@@ -2050,9 +2050,23 @@
       return JSON.stringify([pathname, suffix]);
     }
   }
+  let annotationObserver;
+  let annotationObserverActive = false;
+  let annotationResize;
+  let cachedTextIndex = null;
+  let transientTextIndexScheduled = false;
+  function invalidateTextIndex() {
+    cachedTextIndex = null;
+  }
   function textIndex() {
     if (!document.body || document.body.matches(annotationExcluded))
       return null;
+    if (annotationObserverActive) {
+      const pending = annotationObserver?.takeRecords?.();
+      if (pending?.length) annotationMutated(pending);
+    }
+    if (cachedTextIndex && cachedTextIndex.body === document.body)
+      return cachedTextIndex;
     let visited = 0;
     let section = 0;
     const walker = document.createTreeWalker(
@@ -2076,6 +2090,7 @@
       },
     );
     const nodes = [];
+    const nodeMap = new WeakMap();
     const parts = [];
     let length = 0;
     let node;
@@ -2083,16 +2098,27 @@
       if (visited > maxIndexNodes) return null;
       if (node.nodeType !== Node.TEXT_NODE) continue;
       if (length + node.nodeValue.length > maxIndexText) return null;
-      nodes.push({
+      const entry = {
         node,
         section,
         start: length,
         end: length + node.nodeValue.length,
-      });
+      };
+      nodes.push(entry);
+      nodeMap.set(node, entry);
       parts.push(node.nodeValue);
       length += node.nodeValue.length;
     }
-    return { nodes, text: parts.join("") };
+    const built = { body: document.body, nodes, nodeMap, text: parts.join("") };
+    cachedTextIndex = built;
+    if (!annotationObserverActive && !transientTextIndexScheduled) {
+      transientTextIndexScheduled = true;
+      queueMicrotask(() => {
+        transientTextIndexScheduled = false;
+        if (!annotationObserverActive) cachedTextIndex = null;
+      });
+    }
+    return built;
   }
   function indexRange(index, start, end) {
     const endpoint = (offset, inclusive) => {
@@ -2121,7 +2147,9 @@
     return range;
   }
   function boundaryOffset(index, container, offset) {
-    const entry = index.nodes.find((item) => item.node === container);
+    const entry = index.nodeMap
+      ? index.nodeMap.get(container)
+      : index.nodes.find((item) => item.node === container);
     if (entry) return entry.start + offset;
     if (!document.body.contains(container)) return null;
     const boundary = document.createRange();
@@ -2463,7 +2491,6 @@
   }
   function annotationMutated(records) {
     if (
-      !annotationItems.length ||
       records.every(
         (record) =>
           (record.target.nodeType === Node.ELEMENT_NODE &&
@@ -2477,6 +2504,8 @@
       )
     )
       return;
+    invalidateTextIndex();
+    if (!annotationItems.length) return;
     clearTimeout(annotationTimer);
     // Live ranges track text/child mutations before we can validate their
     // quotes, so clear paint immediately for structural/text changes. Pure
@@ -2494,11 +2523,20 @@
     childList: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["hidden", "open", "class", "style", "contenteditable"],
+    attributeFilter: [
+      "hidden",
+      "open",
+      "class",
+      "style",
+      "contenteditable",
+      "role",
+      "data-kiwix-annotation-ui",
+      "data-kiwix-read-aloud-ui",
+    ],
   };
-  let annotationObserver;
-  let annotationResize;
   function stopAnnotationObservation() {
+    annotationObserverActive = false;
+    cachedTextIndex = null;
     annotationObserver?.disconnect();
     annotationResize?.disconnect();
   }
@@ -2514,6 +2552,7 @@
     // Do not allocate parser MutationRecords for documents with no highlights.
     annotationObserver ??= new MutationObserver(annotationMutated);
     annotationObserver.observe(document.documentElement, annotationObserverOptions);
+    annotationObserverActive = true;
     if (typeof ResizeObserver === "function") {
       annotationResize ??= new ResizeObserver(scheduleAnnotationPaint);
       if (document.body) annotationResize.observe(document.body);
@@ -2572,6 +2611,8 @@
     style: null,
     observer: null,
     timer: 0,
+    viewportTimer: 0,
+    front: [],
     queue: [],
     index: 0,
     orderDirty: false,
@@ -2810,6 +2851,76 @@
     }
     reading.element = null;
   }
+  function prioritizeThemeViewport() {
+    themeState.viewportTimer = 0;
+    if (
+      themeState.theme === "original" ||
+      themeState.index >= themeState.queue.length
+    )
+      return;
+    const body = document.body;
+    if (!body || typeof body.getBoundingClientRect !== "function") return;
+    const viewHeight =
+      Number(window.innerHeight) ||
+      Number(document.documentElement?.clientHeight) ||
+      0;
+    if (viewHeight <= 0) return;
+    const front = [];
+    const seen = new Set();
+    const stack = [body];
+    let inspected = 0;
+    while (
+      stack.length &&
+      front.length < themeBatchLimit &&
+      inspected < 2048
+    ) {
+      const element = stack.pop();
+      if (
+        !element ||
+        element.nodeType !== Node.ELEMENT_NODE ||
+        element.hidden ||
+        insideThemeOpaque(element)
+      )
+        continue;
+      inspected++;
+      if (
+        element !== body &&
+        typeof element.getBoundingClientRect === "function"
+      ) {
+        const rect = element.getBoundingClientRect();
+        const near =
+          rect.bottom >= -viewHeight * 0.5 && rect.top <= viewHeight * 1.5;
+        if (!near && rect.height > 0) continue;
+      }
+      if (themeState.queued.has(element) && !seen.has(element)) {
+        seen.add(element);
+        front.push(element);
+      }
+      const children = element.children;
+      if (children) {
+        for (let index = children.length - 1; index >= 0; index--)
+          stack.push(children[index]);
+      }
+    }
+    if (front.length) {
+      themeState.front = front;
+      scheduleThemeScan();
+    }
+  }
+  function scheduleThemeViewportPriority() {
+    if (
+      themeState.viewportTimer ||
+      themeState.theme === "original" ||
+      themeState.index >= themeState.queue.length
+    )
+      return;
+    themeState.viewportTimer = setTimeout(prioritizeThemeViewport, 16);
+  }
+  window.addEventListener("scroll", scheduleThemeViewportPriority, {
+    passive: true,
+    capture: true,
+  });
+  window.addEventListener("hashchange", scheduleThemeViewportPriority);
   function scheduleThemeScan() {
     if (themeState.timer || themeState.theme === "original") return;
     themeState.timer = setTimeout(scanThemeChunk, 16);
@@ -2818,14 +2929,37 @@
     themeState.timer = 0;
     const batch = themeState.batch;
     batch.length = 0;
+    if (themeState.front.length) {
+      let frontIndex = 0;
+      while (
+        frontIndex < themeState.front.length &&
+        batch.length < themeBatchLimit
+      ) {
+        const element = themeState.front[frontIndex++];
+        if (!themeState.queued.delete(element)) continue;
+        if (themeReadCandidate(element)) batch.push(element);
+      }
+      themeState.front =
+        frontIndex < themeState.front.length
+          ? themeState.front.slice(frontIndex)
+          : [];
+    }
     // Order the entire pending queue, not only this chunk. A descendant can be
     // enqueued by an earlier mutation callback while its ancestor arrives later;
     // chunk-local sorting would still classify the descendant against a stale
     // backdrop. Depth is strictly smaller for every proper ancestor.
-    if (themeState.orderDirty) {
+    if (batch.length < themeBatchLimit && themeState.orderDirty) {
       const pending = themeState.index ? themeState.queue.slice(themeState.index) : themeState.queue;
       const depths = new Map();
-      for (const element of pending) depths.set(element, themeDepth(element));
+      const depthOf = (element) => {
+        if (!element) return 0;
+        const cached = depths.get(element);
+        if (cached !== undefined) return cached;
+        const depth = depthOf(element.parentElement) + 1;
+        depths.set(element, depth);
+        return depth;
+      };
+      for (const element of pending) depthOf(element);
       pending.sort((left, right) => depths.get(left) - depths.get(right));
       themeState.queue = pending;
       themeState.index = 0;
@@ -2839,7 +2973,7 @@
       batch.length < themeBatchLimit
     ) {
       const element = themeState.queue[themeState.index++];
-      themeState.queued.delete(element);
+      if (!themeState.queued.delete(element)) continue;
       if (themeReadCandidate(element)) batch.push(element);
     }
     if (batch.length) {
@@ -2872,7 +3006,7 @@
           writeThemeEdge(themeState.readings[index]);
       batch.length = 0;
     }
-    if (themeState.index < themeState.queue.length) {
+    if (themeState.front.length || themeState.index < themeState.queue.length) {
       scheduleThemeScan();
     } else {
       themeState.queue.length = 0;
@@ -2907,7 +3041,10 @@
   }
   function clearThemeMarks() {
     clearTimeout(themeState.timer);
+    clearTimeout(themeState.viewportTimer);
     themeState.timer = 0;
+    themeState.viewportTimer = 0;
+    themeState.front.length = 0;
     themeState.queue.length = 0;
     themeState.index = 0;
     themeState.orderDirty = false;
@@ -2979,13 +3116,17 @@
     }
     observeTheme();
     if (changed) {
-      if (body) enqueueThemeSubtree(body);
-      else
+      if (body) {
+        enqueueThemeSubtree(body);
+        prioritizeThemeViewport();
+      } else
         document.addEventListener(
           "DOMContentLoaded",
           () => {
-            if (themeState.theme !== "original" && document.body)
+            if (themeState.theme !== "original" && document.body) {
               enqueueThemeSubtree(document.body);
+              prioritizeThemeViewport();
+            }
           },
           { once: true },
         );
@@ -3149,10 +3290,13 @@
       "bibliography", "citations", "sources", "footnotes", "gallery", "navigation",
       "works cited", "literature",
     ]);
+    let checkedTitleParent = null;
+    let skippedTitleParent = false;
     function classTokens(node) {
       return (node.getAttribute?.("class") || "").split(/\s+/).filter(Boolean);
     }
     function nodeText(node) {
+      if (typeof node.textContent === "string") return node.textContent;
       if (node.nodeType === 3) return node.nodeValue || "";
       let value = "";
       for (const child of node.childNodes || node.children || []) value += nodeText(child);
@@ -3198,10 +3342,21 @@
           return NodeFilter.FILTER_SKIP;
         }
         if (hiddenText.has(node.parentElement)) return NodeFilter.FILTER_REJECT;
-        if (!emittedContent && pageTitle &&
-            (node.parentElement?.tagName === "B" || node.parentElement?.tagName === "STRONG") &&
-            nodeText(node.parentElement).replace(/\s+/g, " ").trim() === pageTitle)
-          return NodeFilter.FILTER_REJECT;
+        if (
+          !emittedContent &&
+          pageTitle &&
+          (node.parentElement?.tagName === "B" ||
+            node.parentElement?.tagName === "STRONG")
+        ) {
+          if (checkedTitleParent !== node.parentElement) {
+            checkedTitleParent = node.parentElement;
+            skippedTitleParent =
+              (checkedTitleParent.childNodes?.length ?? 0) <= 64 &&
+              nodeText(checkedTitleParent).replace(/\s+/g, " ").trim() ===
+                pageTitle;
+          }
+          if (skippedTitleParent) return NodeFilter.FILTER_REJECT;
+        }
         return NodeFilter.FILTER_ACCEPT;
       },
     });
@@ -4020,7 +4175,7 @@
   document.addEventListener(
     "click",
     (event) => {
-      const anchor = event.target?.closest?.("a[href]");
+      const anchor = event.target?.closest?.("a[href],area[href]");
       if (!anchor || event.defaultPrevented || event.button !== 0) return;
       let url;
       try {
@@ -4097,7 +4252,7 @@
   }
   function previewLink(event) {
     if (!event.isTrusted || !linkPreviews) return;
-    const anchor = event.target?.closest?.("a[href]");
+    const anchor = event.target?.closest?.("a[href],area[href]");
     if (!anchor || anchor === previewAnchor) return;
     clearTimeout(previewTimer);
     previewAnchor = anchor;
@@ -4122,7 +4277,7 @@
     }, 350);
   }
   function leavePreviewLink(event) {
-    if (event.target?.closest?.("a[href]") !== previewAnchor) return;
+    if (event.target?.closest?.("a[href],area[href]") !== previewAnchor) return;
     if (
       event.relatedTarget instanceof Node &&
       previewAnchor?.contains(event.relatedTarget)

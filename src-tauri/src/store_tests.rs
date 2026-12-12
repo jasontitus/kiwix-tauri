@@ -2050,6 +2050,145 @@ fn reset_saved_windows_refuses_a_saved_read_only_profile_before_touching_it() {
     assert!(!profile.0.join("store.lock").exists());
 }
 
+#[test]
+fn mobile_loader_quarantines_corrupt_default_sync_state_and_recovery_preserves_zims() {
+    let profile = Profile::new();
+    fs::create_dir_all(&profile.0).unwrap();
+    let zim_path = profile.0.join("keep-me.zim");
+    fs::write(&zim_path, b"ZIM-PAYLOAD").unwrap();
+    let path = profile.0.join("state.json");
+
+    // 1. Valid or truncated JSON with default readingSync/privateSync but corrupt settings quarantines automatically.
+    let mut damaged_default = serde_json::to_value(State::default()).unwrap();
+    damaged_default["settings"]["theme"] = serde_json::json!("not-a-theme");
+    fs::write(&path, serde_json::to_vec(&damaged_default).unwrap()).unwrap();
+    let (loaded, warnings, _) = load_mobile_state(&profile.0, &path, false, None).unwrap();
+    assert!(loaded.books.is_empty());
+    assert_eq!(warnings, vec![crate::mobile_rebase::STATE_QUARANTINED.to_owned()]);
+    assert_eq!(fs::read(&zim_path).unwrap(), b"ZIM-PAYLOAD");
+
+    let mut valid_bytes = serde_json::to_vec(&State::default()).unwrap();
+    valid_bytes.truncate(valid_bytes.len() - 1);
+    fs::write(&path, &valid_bytes).unwrap();
+    let (_, truncated_warnings, _) = load_mobile_state(&profile.0, &path, false, None).unwrap();
+    assert_eq!(truncated_warnings, vec![crate::mobile_rebase::STATE_QUARANTINED.to_owned()]);
+
+    // 2. Explicit startup recovery refuses healthy profiles, read-only profiles (without creating store.lock), and foreign versions.
+    let healthy = serde_json::to_vec(&State::default()).unwrap();
+    fs::write(&path, &healthy).unwrap();
+    assert!(quarantine_corrupt_profile(&profile.0).is_err());
+    assert_eq!(fs::read(&path).unwrap(), healthy);
+    let _ = fs::remove_file(profile.0.join("store.lock"));
+
+    let truncated_ro = br#"{"version":2,"settings":{"readOnly":true,"broken"#;
+    fs::write(&path, truncated_ro).unwrap();
+    assert_eq!(saved_read_only(&profile.0), Ok(true));
+    assert!(load_mobile_state(&profile.0, &path, false, None).is_err());
+    assert!(quarantine_corrupt_profile(&profile.0).is_err());
+    assert_eq!(fs::read(&path).unwrap(), truncated_ro);
+    assert!(!profile.0.join("store.lock").exists());
+
+    // Nested readerStorage keys named "readOnly", "version", or "readingSync" cannot spoof root policy or schema version.
+    let mut with_nested_storage = State::default();
+    with_nested_storage.reader_storage.insert(
+        "install-1".into(),
+        serde_json::json!({
+            "readOnly": "false",
+            "version": 99,
+            "readingSync": {"damaged": true}
+        }),
+    );
+    let mut nested_bytes = serde_json::to_vec(&with_nested_storage).unwrap();
+    nested_bytes.truncate(nested_bytes.len() - 1);
+    fs::write(&path, &nested_bytes).unwrap();
+    assert_eq!(saved_read_only(&profile.0), Ok(false));
+    let (_, nested_warnings, _) = load_mobile_state(&profile.0, &path, false, None).unwrap();
+    assert_eq!(nested_warnings, vec![crate::mobile_rebase::STATE_QUARANTINED.to_owned()]);
+
+    let foreign = serde_json::to_vec(&serde_json::json!({"version": STATE_VERSION + 1})).unwrap();
+    fs::write(&path, &foreign).unwrap();
+    assert!(quarantine_corrupt_profile(&profile.0).is_err());
+    assert_eq!(fs::read(&path).unwrap(), foreign);
+
+    #[cfg(unix)]
+    {
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&zim_path, &path).unwrap();
+        assert!(quarantine_corrupt_profile(&profile.0).is_err());
+        assert_eq!(fs::read(&zim_path).unwrap(), b"ZIM-PAYLOAD");
+        fs::remove_file(&path).unwrap();
+    }
+
+    fs::write(&path, b"{truncated-corrupt-profile").unwrap();
+    let archived = quarantine_corrupt_profile(&profile.0).unwrap();
+    assert!(!path.exists());
+    assert_eq!(fs::read(&archived).unwrap(), b"{truncated-corrupt-profile");
+    assert_eq!(fs::read(&zim_path).unwrap(), b"ZIM-PAYLOAD");
+
+    // Truncated string values or opening quotes inside writable "settings" never falsely trigger read-only refusal.
+    for sample in [
+        br#"{"version":2,"settings":{"readOnly":false,"theme":""#.as_slice(),
+        br#"{"version":2,"settings":{"readOnly":false,"theme":"r"#.as_slice(),
+        br#"{"version":2,"settings":{"readOnly":false,""#.as_slice(),
+    ] {
+        fs::write(&path, sample).unwrap();
+        assert_eq!(saved_read_only(&profile.0), Ok(false));
+        let archived_sample = quarantine_corrupt_profile(&profile.0).unwrap();
+        assert_eq!(fs::read(&archived_sample).unwrap(), sample);
+    }
+}
+
+#[test]
+fn scroll_only_session_updates_coalesce_while_structural_tab_changes_persist_immediately() {
+    let profile = Profile::new();
+    let store = Store::new(profile.0.clone()).unwrap();
+    let initial_tab = Tab {
+        restricted: false,
+        id: "tab-1".into(),
+        book_id: Some("book-1".into()),
+        path: "A/Page1".into(),
+        title: "Page 1".into(),
+        scroll: 0.0,
+        back: Vec::new(),
+        forward: Vec::new(),
+    };
+    store
+        .update_browsing(|state| {
+            state.tabs = vec![initial_tab.clone()];
+            state.active_tab = Some("tab-1".into());
+            Ok(())
+        })
+        .unwrap();
+    let on_disk_after_open: State =
+        serde_json::from_slice(&fs::read(profile.0.join("state.json")).unwrap()).unwrap();
+    assert_eq!(on_disk_after_open.tabs[0].scroll, 0.0);
+
+    // Scroll-only update within BROWSING_COALESCE_INTERVAL updates memory immediately and defers disk fsync.
+    store
+        .update_browsing(|state| {
+            state.tabs[0].scroll = 420.0;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.read().unwrap().tabs[0].scroll, 420.0);
+    let on_disk_coalesced: State =
+        serde_json::from_slice(&fs::read(profile.0.join("state.json")).unwrap()).unwrap();
+    assert_eq!(on_disk_coalesced.tabs[0].scroll, 0.0);
+
+    // Structural navigation writes through immediately, carrying the scroll delta too.
+    store
+        .update_browsing(|state| {
+            state.tabs[0].path = "A/Page2".into();
+            state.tabs[0].scroll = 12.0;
+            Ok(())
+        })
+        .unwrap();
+    let on_disk_navigated: State =
+        serde_json::from_slice(&fs::read(profile.0.join("state.json")).unwrap()).unwrap();
+    assert_eq!(on_disk_navigated.tabs[0].path, "A/Page2");
+    assert_eq!(on_disk_navigated.tabs[0].scroll, 12.0);
+}
+
 #[cfg(mobile)]
 fn copy_tree(source: &Path, destination: &Path) {
     fs::create_dir_all(destination).unwrap();

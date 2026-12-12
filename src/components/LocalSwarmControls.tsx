@@ -4,7 +4,7 @@ import { ArrowDownToLine, BookOpen, Radio, Square, Upload } from "lucide-react";
 import { api, capturePrivacyContext, isAndroid, isIOS, isPrivacyContextCurrent, type PrivacyContext } from "../api";
 import { formatBytes, t } from "../i18n";
 import type { Book, DownloadAdmission, DownloadJob, DownloadTarget, LocalSwarmConnection, LocalSwarmInspection, LocalSwarmPeer, LocalSwarmStatus, Settings, SharedLibraryInventory, TabLocation } from "../types";
-import { confirmAction, errorText, Modal } from "./UI";
+import { confirmAction, errorText, Modal, PagedResults } from "./UI";
 import { isSuspendedError } from "../error-visibility";
 import { SettingsSaveStatus, useSettingsAutosave } from "./SettingsAutosave";
 import { validSharingName } from "../sharing-name";
@@ -153,7 +153,9 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
           setError(t("This share changed or is no longer available. Choose the sender again."));
         }
       }
-      setStatus(value);
+      setStatus((previous) =>
+        JSON.stringify(previous) === JSON.stringify(value) ? previous : value,
+      );
       setStatusError("");
       setLoading(false);
     } catch (value) {
@@ -758,19 +760,25 @@ export default function LocalSwarmControls({ books, settings, discoveryIntent, o
             </div>
             {visibleSharedBooks.length === 0 && <p className="muted">{t("No matching archives.")}</p>}
           </div>}
-          {visibleSharedBooks.map((book) => {
-            const installed = installedSharedBooks.get(book.archiveId ?? "");
-            return <article className="localswarm-library-book" key={book.id}>
-              <label className="localswarm-library-select">
-                <input type="checkbox" aria-label={t("Select {title}", { title: book.title || book.fileName })} disabled={busy || !!installed} checked={!installed && selectedSharedBooks.has(book.id)} onChange={(event) => {
-                  const checked = event.target.checked;
-                  setSelectedSharedBooks((previous) => { const next = new Set(previous); if (checked) next.add(book.id); else next.delete(book.id); return next; });
-                }} />
-                <span className="localswarm-row-copy"><strong><bdi>{book.title || book.fileName}</bdi></strong><span className="muted">{formatBytes(book.size)}{installed && <> · {t("In library")}{!installed.available && <> · {t("File missing")}</>}</>}</span></span>
-              </label>
-              <button type="button" disabled={busy} onClick={() => downloadLibrary(book.id)}>{installed ? <BookOpen size={17} aria-hidden="true" /> : <ArrowDownToLine size={17} aria-hidden="true" />}{installed ? installed.available ? t("Open {title}", { title: installed.title }) : t("Library") : libraryDownloading === book.id ? t("Starting download…") : t("Download")}</button>
-            </article>;
-          })}
+          <PagedResults
+            items={visibleSharedBooks}
+            criteria={`${inventory.sessionId}:${sharedBookQuery}`}
+            label={inventory.name || t("Library")}
+          >
+            {(book) => {
+              const installed = installedSharedBooks.get(book.archiveId ?? "");
+              return <article className="localswarm-library-book" key={book.id}>
+                <label className="localswarm-library-select">
+                  <input type="checkbox" aria-label={t("Select {title}", { title: book.title || book.fileName })} disabled={busy || !!installed} checked={!installed && selectedSharedBooks.has(book.id)} onChange={(event) => {
+                    const checked = event.target.checked;
+                    setSelectedSharedBooks((previous) => { const next = new Set(previous); if (checked) next.add(book.id); else next.delete(book.id); return next; });
+                  }} />
+                  <span className="localswarm-row-copy"><strong><bdi>{book.title || book.fileName}</bdi></strong><span className="muted">{formatBytes(book.size)}{installed && <> · {t("In library")}{!installed.available && <> · {t("File missing")}</>}</>}</span></span>
+                </label>
+                <button type="button" disabled={busy} onClick={() => downloadLibrary(book.id)}>{installed ? <BookOpen size={17} aria-hidden="true" /> : <ArrowDownToLine size={17} aria-hidden="true" />}{installed ? installed.available ? t("Open {title}", { title: installed.title }) : t("Library") : libraryDownloading === book.id ? t("Starting download…") : t("Download")}</button>
+              </article>;
+            }}
+          </PagedResults>
           <div className="modal-actions"><button type="button" disabled={busy || pendingPeerId === selectedPeer.id} onClick={() => { const peer = selectedPeerRef.current; if (peer) { selectPeer(peer); browseLibrary(peer); } }}>{t("Refresh")}</button><button type="button" onClick={closeReceive}>{t("Close")}</button></div>
         </div> : choosingOpen ? <div className="localswarm-connection">
           {openSessions()}

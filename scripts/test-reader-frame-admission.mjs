@@ -86,7 +86,7 @@ function reader() {
       books: [{ id: "book", installationId: "installation-1" }], clearMediaCheckpoint: noop }),
     alive: ref(true), openSequence: ref(0), retainedActivation: ref(null), consentRef: ref(null),
     historyNavigationPending: ref(false), scrollPosition: ref(0), restoredDocument: ref(""),
-    restoredMediaDocument: ref(""), watchdogFrame: ref(""), resolvedKey: ref(""), reload: 0,
+    restoredMediaDocument: ref(""), appliedAppearanceRef: ref(""), watchdogFrame: ref(""), resolvedKey: ref(""), reload: 0,
     passageDocumentRef: ref(null), previewSequence: ref(0), scrollTimer: ref(undefined), bookmarkWrite: ref(false),
     settingsRef: ref({ zoom: 1, readerTheme: "original", fontFamily: "original", fontSize: 16 }),
     isMobile: true, isDesktop: false, isWindows: false, isMacos: false, isIOS: false,

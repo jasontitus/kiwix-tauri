@@ -1434,12 +1434,20 @@ pub struct Store {
     mobile_profile: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum AcquisitionPathRoot {
     Relative,
     Unix,
     Drive(u8),
     Unc,
+}
+
+/// Precomputed hashable lexical identity equivalent to comparing against
+/// [`acquisition_paths_equal`] with an empty working directory (`""`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct AcquisitionPathKey {
+    root: AcquisitionPathRoot,
+    components: Vec<String>,
 }
 
 /// Purely lexical: publication capabilities already resolved filesystem aliases before
@@ -1599,6 +1607,25 @@ fn folded_nfd_eq(left: &str, right: &str) -> bool {
     }
     let (left, right): (String, String) = (left.nfd().collect(), right.nfd().collect());
     crate::casefold::fold(&left).nfd().eq(crate::casefold::fold(&right).nfd())
+}
+
+fn folded_nfd_component_key(component: &str) -> String {
+    if component.is_ascii() {
+        return component.to_ascii_lowercase();
+    }
+    let nfd: String = component.nfd().collect();
+    crate::casefold::fold(&nfd).nfd().collect()
+}
+
+pub(crate) fn acquisition_path_key(path: &str) -> AcquisitionPathKey {
+    let (root, tail, verbatim) = acquisition_path_root(path);
+    let win32 = cfg!(windows)
+        || matches!(root, AcquisitionPathRoot::Drive(_) | AcquisitionPathRoot::Unc)
+        || path.contains('\\');
+    let components = acquisition_path_components(tail, "", !verbatim && win32, false)
+        .map(folded_nfd_component_key)
+        .collect();
+    AcquisitionPathKey { root, components }
 }
 
 /// Compare validated absolute destinations without allocating a joined path.
@@ -1788,25 +1815,46 @@ fn load_mobile_state(
         return Ok((state, Vec::new(), None));
     };
     // Establish protection before parsing/relocation, including malformed JSON
-    // carrying sync keys. False positives fail closed rather than lose history.
-    let mut has_owned_security = [b"\"readingSync\"".as_slice(), b"\"privateSync\"".as_slice()]
-        .iter().any(|key| bytes.windows(key.len()).any(|window| window == *key));
+    // carrying active sync or edition-transaction state. Default unconfigured
+    // sync blocks do not block quarantining a corrupt state file on startup.
+    let mut has_owned_security = false;
     // A profile another schema version saved is not damage: quarantining it
     // would start this older (or newer) app empty and leave the user's
     // library behind under another name. Refuse it unchanged instead.
     let mut foreign_version = false;
+    let mut json_parsed = false;
     let decoded = (|| -> Result<(State, Vec<String>, bool), String> {
         let parse_error = |error| format!("Cannot parse {}: {error}", path.display());
         let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(parse_error)?;
+        json_parsed = true;
         if let Some(error) = foreign_version_error(&value) {
             foreign_version = true;
             return Err(error);
         }
-        has_owned_security |= value.get("readingSync").is_some() || value.get("privateSync").is_some()
+        let reading_sync_owned = value.get("readingSync").is_some_and(|rs| {
+            match serde_json::from_value::<crate::reading_data::ReadingSync>(rs.clone()) {
+                Ok(parsed) => parsed.has_active_data(),
+                Err(_) => true,
+            }
+        });
+        let private_sync_owned = value.get("privateSync").is_some_and(|ps| {
+            match serde_json::from_value::<crate::private_sync::Settings>(ps.clone()) {
+                Ok(parsed) => !parsed.peers.is_empty() || parsed.listen_port != 0,
+                Err(_) => true,
+            }
+        });
+        has_owned_security |= reading_sync_owned
+            || private_sync_owned
             || ["editionIntents", "editionTransactions", "editionBindings", "referenceTransitions"]
-                .iter().any(|key| value.get(*key).is_some_and(|records|
-                    records.as_array().is_none_or(|records| !records.is_empty())))
-            || value.get("referenceRevision").is_some_and(|revision| revision.as_u64() != Some(0));
+                .iter()
+                .any(|key| {
+                    value.get(*key).is_some_and(|records| {
+                        records.as_array().is_none_or(|records| !records.is_empty())
+                    })
+                })
+            || value
+                .get("referenceRevision")
+                .is_some_and(|revision| revision.as_u64() != Some(0));
         if let Some(relocation) = relocation {
             relocation.rebase_json(crate::mobile_rebase::RecordKind::State, &mut value)?;
         }
@@ -1815,17 +1863,21 @@ fn load_mobile_state(
             .map_err(|error| format!("Invalid {}: {error}", path.display()))?;
         Ok((state, warnings, migrated || normalized))
     })();
+    let effective_read_only = read_only || bytes_indicate_read_only(&bytes);
     match decoded {
         Ok((state, warnings, write)) => {
-            let writable = !read_only && !state.settings.read_only;
+            let writable = !effective_read_only && !state.settings.read_only;
             let notice = (!warnings.is_empty()).then(|| skipped_records_notice(data_dir, &bytes, writable));
-            if write && !read_only {
+            if write && !effective_read_only {
                 persist(data_dir, &state, false).map_err(|e| e.message)?;
             }
             Ok((state, warnings, notice))
         }
-        Err(error) if has_owned_security || foreign_version => Err(error),
-        Err(error) if !read_only => {
+        Err(_) if !json_parsed && raw_foreign_version_error(&bytes).is_some() => {
+            Err(raw_foreign_version_error(&bytes).expect("checked is_some"))
+        }
+        Err(error) if (!json_parsed && raw_has_owned_security(&bytes)) || has_owned_security || foreign_version => Err(error),
+        Err(error) if !effective_read_only => {
             eprintln!("Kiwix: {error}");
             let kept = quarantine_state(data_dir)?;
             eprintln!("Kiwix: kept the unreadable state as {}", kept.display());
@@ -1837,14 +1889,208 @@ fn load_mobile_state(
     }
 }
 
+/// Depth-aware lexical scan of raw (potentially truncated/malformed) JSON bytes
+/// for an object field at either the root object (`parent_root_key == None`,
+/// `brace_depth == 1 && bracket_depth == 0`) or one named direct child object
+/// (`parent_root_key == Some(b"\"settings\"")`, `brace_depth == 2 && bracket_depth == 0`).
+/// Distinguishes object keys (preceded by `{` or `,`) from string values (preceded
+/// by `:`), so nested maps such as `readerStorage` and truncated string values can
+/// never spoof root policy or version.
+#[cfg(any(mobile, test))]
+fn scan_json_field_values<T, F>(
+    bytes: &[u8],
+    parent_root_key: Option<&[u8]>,
+    target_key: &[u8],
+    fail_closed_on_truncation: bool,
+    mut is_owned: F,
+) -> bool
+where
+    T: serde::de::DeserializeOwned,
+    F: FnMut(T) -> bool,
+{
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut active_root_key: Option<&[u8]> = None;
+    let mut prev_non_ws = 0u8;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                brace_depth += 1;
+                prev_non_ws = b'{';
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth <= 1 {
+                    active_root_key = None;
+                }
+                prev_non_ws = b'}';
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                prev_non_ws = b'[';
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                prev_non_ws = b']';
+                i += 1;
+            }
+            b'"' => {
+                let is_key = matches!(prev_non_ws, b'{' | b',');
+                let start = i;
+                i += 1;
+                let mut closed = false;
+                while i < bytes.len() {
+                    match bytes[i] {
+                        b'\\' => {
+                            i = (i + 2).min(bytes.len());
+                        }
+                        b'"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                prev_non_ws = b'"';
+                let token = &bytes[start..i];
+                let at_target_depth = match parent_root_key {
+                    None => brace_depth == 1 && bracket_depth == 0,
+                    Some(parent) => {
+                        brace_depth == 2 && bracket_depth == 0 && active_root_key == Some(parent)
+                    }
+                };
+                if !closed {
+                    if fail_closed_on_truncation
+                        && is_key
+                        && at_target_depth
+                        && token.len() >= 2
+                        && (target_key.starts_with(token) || token.starts_with(target_key))
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                if !is_key {
+                    continue;
+                }
+                let mut after = i;
+                while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                    after += 1;
+                }
+                if after >= bytes.len() {
+                    if fail_closed_on_truncation && at_target_depth && token == target_key {
+                        return true;
+                    }
+                    break;
+                }
+                if bytes[after] != b':' {
+                    continue;
+                }
+                prev_non_ws = b':';
+                let mut val_idx = after + 1;
+                while val_idx < bytes.len() && bytes[val_idx].is_ascii_whitespace() {
+                    val_idx += 1;
+                }
+                if brace_depth == 1 && bracket_depth == 0 {
+                    active_root_key = Some(token);
+                }
+                if at_target_depth && token == target_key {
+                    if val_idx >= bytes.len() {
+                        return fail_closed_on_truncation;
+                    }
+                    let mut stream =
+                        serde_json::Deserializer::from_slice(&bytes[val_idx..]).into_iter::<T>();
+                    match stream.next() {
+                        Some(Ok(parsed)) => {
+                            if is_owned(parsed) {
+                                return true;
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            if fail_closed_on_truncation {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                i = val_idx;
+            }
+            b => {
+                if !b.is_ascii_whitespace() {
+                    prev_non_ws = b;
+                }
+                i += 1;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(any(mobile, test))]
+fn raw_has_owned_security(bytes: &[u8]) -> bool {
+    scan_json_field_values::<crate::reading_data::ReadingSync, _>(
+        bytes,
+        None,
+        b"\"readingSync\"",
+        true,
+        |rs| rs.has_active_data(),
+    ) || scan_json_field_values::<crate::private_sync::Settings, _>(
+        bytes,
+        None,
+        b"\"privateSync\"",
+        true,
+        |ps| !ps.peers.is_empty() || ps.listen_port != 0,
+    ) || [
+        "\"editionIntents\"",
+        "\"editionTransactions\"",
+        "\"editionBindings\"",
+        "\"referenceTransitions\"",
+    ]
+    .iter()
+    .any(|key| {
+        scan_json_field_values::<serde_json::Value, _>(bytes, None, key.as_bytes(), true, |v| {
+            v.as_array().is_none_or(|arr| !arr.is_empty())
+        })
+    }) || scan_json_field_values::<serde_json::Value, _>(
+        bytes,
+        None,
+        b"\"referenceRevision\"",
+        true,
+        |v| v.as_u64() != Some(0),
+    )
+}
+
+#[cfg(any(mobile, test))]
+fn foreign_version_message(version: u64) -> Option<String> {
+    (version != 1 && version != u64::from(STATE_VERSION)).then(|| format!(
+        "Kiwix cannot open your saved library because a different version of Kiwix saved it (profile version {version}; this version reads version {STATE_VERSION}). Install the latest version of Kiwix to open it. Your saved library was not changed."
+    ))
+}
+
+#[cfg(any(mobile, test))]
+fn raw_foreign_version_error(bytes: &[u8]) -> Option<String> {
+    let mut found_error = None;
+    let _ = scan_json_field_values::<u64, _>(bytes, None, b"\"version\"", false, |version| {
+        if let Some(msg) = foreign_version_message(version) {
+            found_error = Some(msg);
+            return true;
+        }
+        false
+    });
+    found_error
+}
+
 /// A profile saved under another schema version, which this app must leave
 /// unchanged. `None` for versions 1 and 2, and when no version is readable.
 #[cfg(any(mobile, test))]
 fn foreign_version_error(value: &serde_json::Value) -> Option<String> {
     let version = value.get("version").and_then(serde_json::Value::as_u64)?;
-    (version != 1 && version != u64::from(STATE_VERSION)).then(|| format!(
-        "Kiwix cannot open your saved library because a different version of Kiwix saved it (profile version {version}; this version reads version {STATE_VERSION}). Install the latest version of Kiwix to open it. Your saved library was not changed."
-    ))
+    foreign_version_message(version)
 }
 
 /// Preserve an unreadable state.json under a new name in the same directory.
@@ -1852,9 +2098,26 @@ fn foreign_version_error(value: &serde_json::Value) -> Option<String> {
 #[cfg(any(mobile, test))]
 fn quarantine_state(data_dir: &Path) -> Result<PathBuf, String> {
     let source = data_dir.join("state.json");
-    let kept = data_dir.join(format!("state.unreadable-{}.json", Uuid::new_v4()));
+    let meta = fs::symlink_metadata(&source)
+        .map_err(|error| format!("Cannot inspect unreadable {}: {error}", source.display()))?;
+    if !meta.is_file() || meta.is_symlink() {
+        return Err(format!("{} must be a regular non-symlink file", source.display()));
+    }
+    #[cfg(not(windows))]
+    let parent = File::open(data_dir).ok();
+    let kept = loop {
+        let candidate = data_dir.join(format!("state.unreadable-{}.json", Uuid::new_v4()));
+        match fs::symlink_metadata(&candidate) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break candidate,
+            _ => continue,
+        }
+    };
     fs::rename(&source, &kept)
         .map_err(|error| format!("Cannot preserve unreadable {}: {error}", source.display()))?;
+    #[cfg(not(windows))]
+    if let Some(parent) = parent {
+        let _ = parent.sync_all();
+    }
     Ok(kept)
 }
 
@@ -1983,6 +2246,105 @@ pub(crate) fn reset_saved_windows(data_dir: &Path) -> Result<(), String> {
     object.insert("tabs".into(), serde_json::Value::Array(Vec::new()));
     object.insert("activeTab".into(), serde_json::Value::Null);
     write_state_value(data_dir, &value)
+}
+
+#[cfg(any(mobile, test))]
+fn read_corrupt_profile_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let metadata = match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
+        Ok(metadata) => metadata,
+    };
+    if !metadata.is_file() || metadata.is_symlink() || metadata.len() > MAX_STATE_BYTES {
+        return Err(format!("{} must be a bounded regular non-symlink file", path.display()));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| format!("Cannot open {}: {error}", path.display()))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("Cannot inspect {}: {error}", path.display()))?;
+    if !opened.is_file() {
+        return Err(format!("{} must be a regular file", path.display()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Cannot read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(format!(
+            "{} exceeds the 128 MiB state limit; the original is untouched",
+            path.display()
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+#[cfg(any(mobile, test))]
+fn bytes_indicate_read_only(bytes: &[u8]) -> bool {
+    #[derive(Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Policy {
+        read_only: bool,
+    }
+    #[derive(Deserialize)]
+    struct SavedPolicy {
+        #[serde(default)]
+        settings: Policy,
+    }
+    if let Ok(saved) = serde_json::from_slice::<SavedPolicy>(bytes) {
+        return saved.settings.read_only;
+    }
+    scan_json_field_values::<bool, _>(bytes, Some(b"\"settings\""), b"\"readOnly\"", false, |ro| ro)
+}
+
+/// Explicitly quarantine an unreadable/corrupt `state.json` from the native
+/// startup-failure recovery panel while keeping all downloaded `.zim` archives
+/// on disk untouched. Refuses read-only profiles, readable profiles, and
+/// profiles saved by another schema version.
+#[cfg(any(mobile, test))]
+pub(crate) fn quarantine_corrupt_profile(data_dir: &Path) -> Result<PathBuf, String> {
+    let path = data_dir.join("state.json");
+    let Some(pre_bytes) = read_corrupt_profile_bytes(&path)? else {
+        return Err("No saved profile file exists".into());
+    };
+    if bytes_indicate_read_only(&pre_bytes) {
+        return Err("Read-only mode is enabled; the saved profile was not reset".into());
+    }
+    let lock_path = data_dir.join("store.lock");
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("Cannot open process lock {}: {error}", lock_path.display()))?;
+    FileExt::try_flock_exclusive(&lock_file)
+        .map_err(|error| format!("Another Kiwix instance is using this profile: {error}"))?;
+    let Some(bytes) = read_corrupt_profile_bytes(&path)? else {
+        return Err("No saved profile file exists".into());
+    };
+    if bytes_indicate_read_only(&bytes) {
+        return Err("Read-only mode is enabled; the saved profile was not reset".into());
+    }
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        if let Some(error) = foreign_version_error(&value) {
+            return Err(error);
+        }
+        if state_from_value(value).is_ok() {
+            return Err("The saved profile is readable and does not need to be archived".into());
+        }
+    } else if let Some(error) = raw_foreign_version_error(&bytes) {
+        return Err(error);
+    }
+    quarantine_state(data_dir)
 }
 
 /// Replace `state.json` atomically with an edited JSON document, matching the
@@ -3268,28 +3630,13 @@ pub(crate) fn saved_theme_hint(data_dir: &Path) -> Option<String> {
         .then_some(hint.settings.theme)
 }
 
-#[cfg(mobile)]
+#[cfg(any(mobile, test))]
 fn saved_read_only(data_dir: &Path) -> Result<bool, String> {
-    #[derive(Default, Deserialize)]
-    #[serde(rename_all = "camelCase", default)]
-    struct Policy {
-        read_only: bool,
-    }
-    #[derive(Deserialize)]
-    struct SavedPolicy {
-        #[serde(default)]
-        settings: Policy,
-    }
     let path = data_dir.join("state.json");
-    let Some(bytes) = state_bytes(&path)? else {
+    let Some(bytes) = read_corrupt_profile_bytes(&path)? else {
         return Ok(false);
     };
-    // An unreadable policy cannot be honored; open writable so the profile can
-    // be quarantined and repaired instead of denying startup.
-    let Ok(saved) = serde_json::from_slice::<SavedPolicy>(&bytes) else {
-        return Ok(false);
-    };
-    Ok(saved.settings.read_only)
+    Ok(bytes_indicate_read_only(&bytes))
 }
 
 /// Read `state.json` through a bounded, no-follow descriptor. `Ok(None)` means
@@ -3525,13 +3872,42 @@ fn copy_browsing(source: &State, target: &mut State) {
 /// a repeatable position refresh may write later (history and search history).
 /// Every other field must still be durable before the command returns, so a
 /// deferred write can never hide a bookmark, tab, settings or sync edit.
+fn tabs_differ_only_in_scroll(before: &[Tab], after: &[Tab]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(a, b)| {
+            a.id == b.id
+                && a.restricted == b.restricted
+                && a.book_id == b.book_id
+                && a.path == b.path
+                && a.title == b.title
+                && a.back == b.back
+                && a.forward == b.forward
+        })
+}
+
+fn windows_differ_only_in_scroll(
+    before: &HashMap<String, WindowSession>,
+    after: &HashMap<String, WindowSession>,
+) -> bool {
+    before.len() == after.len()
+        && before.iter().all(|(label, a)| {
+            after.get(label).is_some_and(|b| {
+                a.active_tab == b.active_tab
+                    && a.geometry == b.geometry
+                    && a.native_tab == b.native_tab
+                    && a.active_surface == b.active_surface
+                    && tabs_differ_only_in_scroll(&a.tabs, &b.tabs)
+            })
+        })
+}
+
 fn telemetry_only_change(before: &State, after: &State) -> bool {
     after.version == before.version
         && after.books == before.books
         && after.bookmarks == before.bookmarks
-        && after.tabs == before.tabs
+        && tabs_differ_only_in_scroll(&before.tabs, &after.tabs)
         && after.active_tab == before.active_tab
-        && after.windows == before.windows
+        && windows_differ_only_in_scroll(&before.windows, &after.windows)
         && after.reader_storage == before.reader_storage
         && after.consumed_acquisitions == before.consumed_acquisitions
         && after.edition_intents == before.edition_intents

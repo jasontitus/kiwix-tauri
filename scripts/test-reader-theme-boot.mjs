@@ -193,6 +193,11 @@ function reader(dataset, originalFont = "", annotations = false, nested = false)
       for (const observer of textObservers())
         observer.callback([{ type: "characterData", target: text, addedNodes: [], removedNodes: [] }]);
     },
+    stepTimers() {
+      const callbacks = [...timers.values()];
+      timers.clear();
+      for (const callback of callbacks) callback();
+    },
     flushTimers() {
       for (let budget = 100; timers.size && budget > 0; budget--) {
         const callbacks = [...timers.values()];
@@ -486,4 +491,81 @@ test("pagehide suspends annotation observation and ready reconnects only retaine
   assert.equal(frame.highlights.has("kiwix-passages"), false);
   frame.readyAgain();
   assert.equal(frame.activeTextObservers, 0, "empty navigation state stays unobserved");
+});
+
+test("image-map area[href] links obey external-link, unsupported-scheme, and link-preview rules", () => {
+  const frame = reader({}, "", true);
+  frame.start("Map");
+  frame.command({ command: "link-previews", enabled: true });
+  let prevented = false;
+  const makeArea = (url, target = "") => ({
+    localName: "area",
+    namespaceURI: "http://www.w3.org/1999/xhtml",
+    url,
+    target,
+    isConnected: true,
+    contains: () => false,
+    closest: (selector) => (selector.includes("area[href]") ? currentArea : null),
+  });
+  // Use a real area mock whose nativeAreaHref getter returns `this.url`.
+  let currentArea = makeArea("https://example.org/place");
+  for (const callback of frame.listeners.get("click") ?? []) {
+    callback({
+      target: currentArea,
+      button: 0,
+      defaultPrevented: false,
+      isTrusted: true,
+      preventDefault() { prevented = true; },
+    });
+  }
+  assert.equal(prevented, true);
+  assert.equal(frame.messages.at(-1)?.type, "external-link");
+  assert.equal(frame.messages.at(-1)?.url, "https://example.org/place");
+
+  currentArea = makeArea("http://archive.localhost:8123/article-2");
+  for (const callback of frame.listeners.get("pointerover") ?? []) {
+    callback({ target: currentArea, isTrusted: true });
+  }
+  frame.flushTimers();
+  assert.equal(frame.messages.at(-1)?.type, "article-preview");
+  assert.equal(frame.messages.at(-1)?.url, "http://archive.localhost:8123/article-2");
+});
+
+test("viewport theme prioritization themes visible containers ahead of offscreen subtrees while preserving ancestor-before-child order", () => {
+  const frame = reader({}, "", true);
+  frame.start("");
+  // Build 300 offscreen paragraphs above the fold and 1 visible section + child paragraph in the viewport.
+  const makeNode = (tag, parent, top, bottom) => {
+    const node = {
+      nodeType: 1,
+      tagName: tag,
+      parentElement: parent,
+      style: {},
+      dataset: {},
+      children: [],
+      isConnected: true,
+      hidden: false,
+      hasAttribute: () => false,
+      getBoundingClientRect: () => ({ top, bottom, height: bottom - top, width: 600 }),
+    };
+    parent.children.push(node);
+    return node;
+  };
+  frame.document.body.getBoundingClientRect = () => ({ top: -10000, bottom: 10000, height: 20000, width: 800 });
+  frame.document.documentElement.clientHeight = 800;
+  for (let index = 0; index < 300; index++) {
+    makeNode("P", frame.document.body, -9000 + index * 20, -8985 + index * 20);
+  }
+  const visibleSection = makeNode("SECTION", frame.document.body, 100, 300);
+  const visibleParagraph = makeNode("P", visibleSection, 120, 180);
+
+  // Switch to dark theme and step ONLY the first 16ms chunk: visible nodes
+  // after 300 offscreen siblings (> themeBatchLimit = 256) must already be themed.
+  frame.command({ command: "appearance", theme: "dark", fontFamily: "original", fontSize: 16 });
+  frame.stepTimers();
+  assert.equal(visibleSection.dataset.kiwixInk, "", "visible container themed in first chunk");
+  assert.equal(visibleParagraph.dataset.kiwixInk, "", "visible child themed in first chunk");
+  assert.equal(frame.document.body.children[299].dataset.kiwixInk, undefined, "offscreen tail deferred to next chunk");
+  frame.flushTimers();
+  assert.equal(frame.document.body.children[299].dataset.kiwixInk, "", "offscreen tail themed after background chunks");
 });

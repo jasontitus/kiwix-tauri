@@ -40,8 +40,10 @@ export default function IncomingArchiveDialog({
     <Modal title={title} onClose={onCancel}>
       <p>{sessionOnly
         ? t("Nothing will be added to your saved library. Access ends when this session closes.")
-        : t("Your files will stay in their current location. No additional copy will be saved.")}</p>
-      {chooseOriginals && <p>{t("To keep files in their current location, choose them in Files instead.")}</p>}
+        : chooseOriginals
+          ? t("To keep files in their current location, choose them in Files instead.")
+          : t("Your files will stay in their current location. No additional copy will be saved.")}</p>
+      {sessionOnly && chooseOriginals && <p>{t("To keep files in their current location, choose them in Files instead.")}</p>}
       {!sessionOnly && (
         <details>
           <summary>{t("Storage options")}</summary>

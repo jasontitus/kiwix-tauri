@@ -118,7 +118,7 @@ function bridge() {
     stopSpeech() {}, resetReadingPan() {}, resetReadAloud() {}, paintAnnotations() {}, selectionReport() {},
     headingFragment: () => false, toc: () => [],
     annotationItems: [], annotationReceiving: false, annotationUrl: "", annotationRanges: [],
-    annotationObserver: undefined, annotationResize: undefined,
+    annotationObserver: undefined, annotationObserverActive: false, cachedTextIndex: null, annotationResize: undefined,
   });
   vm.runInContext(`"use strict";
     ${[...bridgeFunctions.values()].map((node) => node.getText(tree)).join("\n")}

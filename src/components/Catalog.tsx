@@ -49,6 +49,7 @@ interface Props {
   onError: (e: unknown) => void;
   onDownload: (target: DownloadTarget, admission: DownloadAdmission) => void;
   onOpenBook: (book: Book) => void;
+  onManageEditions?: () => void;
 }
 type CatalogFacets = {
   languages: FacetChoice[];
@@ -245,6 +246,28 @@ function CatalogCacheNotice({
     </p>
   );
 }
+function buildCatalogFilterURL(
+  baseURL: string | null,
+  query: string,
+  filters: ArchiveFilters,
+): string | null {
+  if (!baseURL) return null;
+  const next = new URL(baseURL);
+  if (query.trim()) next.searchParams.set("q", query.trim());
+  if (filters.languages.length)
+    next.searchParams.set("lang", filters.languages.join(","));
+  if (filters.categories.length)
+    next.searchParams.set("category", filters.categories.join(","));
+  const tags = filters.content.filter(
+    (tag) =>
+      filters.content.filter(
+        (other) => other.split(":")[0] === tag.split(":")[0],
+      ).length === 1,
+  );
+  if (tags.length) next.searchParams.set("tag", tags.join(";"));
+  return next.href;
+}
+
 export default function Catalog(props: Props) {
   // Retire query, pagination, and pending navigation before a new mode can
   // automatically fetch and persist the previous private browsing state.
@@ -255,7 +278,7 @@ export default function Catalog(props: Props) {
     />
   );
 }
-function CatalogSession({ settings, privacyGeneration, onError, onDownload, books, onOpenBook }: Props) {
+function CatalogSession({ settings, privacyGeneration, onError, onDownload, books, onOpenBook, onManageEditions }: Props) {
   const [query, setQuery] = useState("");
   const [filters, setStoredFilters] = useArchiveFilters(
     settings,
@@ -291,8 +314,18 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
   const sourceRef = useRef(source);
   const sourceRevision = useRef(0);
   const baseURL = useMemo(() => catalogURL(source)?.href ?? null, [source]);
-  const [url, setUrl] = useState(() => catalogURL(settings.catalogUrl)?.href ?? null);
+  const [url, setUrl] = useState(() =>
+    buildCatalogFilterURL(catalogURL(settings.catalogUrl)?.href ?? null, query, filters),
+  );
   const [trail, setTrail] = useState<string[]>([]);
+  const queryRef = useRef(query);
+  queryRef.current = query;
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const urlRef = useRef(url);
+  urlRef.current = url;
+  const trailRef = useRef(trail);
+  trailRef.current = trail;
   const [page, setPage] = useState<CatalogPage | null>(null);
   const [busy, setBusy] = useState(true);
   const [error, setError] = useState("");
@@ -353,7 +386,14 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
     sourceRevision.current++;
     setRetry((n) => n + 1);
     setSource(next);
-    setUrl(catalogURL(next)?.href ?? null);
+    const nextUrl = buildCatalogFilterURL(
+      catalogURL(next)?.href ?? null,
+      queryRef.current,
+      filtersRef.current,
+    );
+    urlRef.current = nextUrl;
+    trailRef.current = [];
+    setUrl(nextUrl);
     setPage(null);
     setTrail([]);
     setDetail(null);
@@ -362,29 +402,18 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
   useEffect(() => {
     changeSource(settings.catalogUrl);
   }, [settings.catalogUrl, changeSource]);
-  const filterURL = useMemo(() => {
-    if (!baseURL) return null;
-    const next = new URL(baseURL);
-    if (query.trim()) next.searchParams.set("q", query.trim());
-    if (filters.languages.length)
-      next.searchParams.set("lang", filters.languages.join(","));
-    if (filters.categories.length)
-      next.searchParams.set("category", filters.categories.join(","));
-    const tags = filters.content.filter(
-      (tag) =>
-        filters.content.filter(
-          (other) => other.split(":")[0] === tag.split(":")[0],
-        ).length === 1,
-    );
-    if (tags.length) next.searchParams.set("tag", tags.join(";"));
-    return next.href;
-  }, [baseURL, query, filters]);
+  const filterURL = useMemo(
+    () => buildCatalogFilterURL(baseURL, query, filters),
+    [baseURL, query, filters],
+  );
   useEffect(() => {
+    if (!filterURL || (urlRef.current === filterURL && trailRef.current.length === 0))
+      return;
     const timer = window.setTimeout(() => {
-      if (filterURL) {
-        setUrl(filterURL);
-        setTrail([]);
-      }
+      urlRef.current = filterURL;
+      trailRef.current = [];
+      setUrl(filterURL);
+      setTrail([]);
     }, 350);
     return () => window.clearTimeout(timer);
   }, [filterURL]);
@@ -839,11 +868,17 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
               </button>
               <button
                 type="button"
-                onClick={() =>
+                onClick={() => {
+                  const reducedMotion =
+                    typeof window.matchMedia === "function" &&
+                    window.matchMedia("(prefers-reduced-motion: reduce)").matches;
                   document
                     .getElementById("main-content")
-                    ?.scrollTo({ top: 0, behavior: "smooth" })
-                }
+                    ?.scrollTo({
+                      top: 0,
+                      behavior: reducedMotion ? "auto" : "smooth",
+                    });
+                }}
               >
                 <ArrowUp size={16} />
                 {t("Back to top")}
@@ -884,6 +919,17 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
               <ExternalLink size={17} />
               {t("Online preview")}
             </button>
+            {installedDetail && !installedDetail.exact && onManageEditions && (
+              <button
+                type="button"
+                onClick={() => {
+                  setDetail(null);
+                  onManageEditions();
+                }}
+              >
+                {t("Archive editions")}
+              </button>
+            )}
             {installedDetail?.exact ? (
               <button
                 className="primary"

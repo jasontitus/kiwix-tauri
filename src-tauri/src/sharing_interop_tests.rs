@@ -426,7 +426,7 @@ async fn bootstrap_limits_pin_attempts_and_bodies_without_reflecting_credentials
     let response = library_request(State(state.clone()), Method::POST, uri.clone(), headers(), Body::from(r#"{"pin":"493781"}"#)).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(response.headers()["retry-after"], "30");
-    *state.session.attempts.lock().unwrap() = PinAttempts { next: Instant::now() - PIN_WINDOW, remaining: 0, lockout: PIN_WINDOW };
+    *state.session.attempts.lock().unwrap() = PinAttempts { next: Instant::now() - PIN_WINDOW, active_until: Instant::now() - PIN_WINDOW, remaining: 0, lockout: PIN_WINDOW };
     assert_eq!(library_request(State(state.clone()), Method::POST, uri.clone(), headers(), Body::from(r#"{"pin":"493781"}"#)).await.status(), StatusCode::OK);
     for body in [r#"{"pin":"493781","other":true}"#, r#"{"pin":"493781","pin":"493781"}"#, r#"{"pin":1234}"#] {
         let response = library_request(State(state.clone()), Method::POST, uri.clone(), headers(), Body::from(body)).await;
@@ -676,6 +676,29 @@ fn pin_lockout_escalates_and_a_success_restores_the_budget() {
     }
 }
 
+#[test]
+fn pin_attempts_isolate_distinct_clients_and_group_ipv6_64_prefixes() {
+    let session = SharingSession::new(Some("493781"), None).unwrap();
+    let noisy_peer: IpAddr = "192.168.1.50".parse().unwrap();
+    let honest_peer: IpAddr = "192.168.1.51".parse().unwrap();
+    for _ in 0..PIN_ATTEMPTS {
+        assert!(session.attempt_for(Some(noisy_peer)));
+    }
+    assert!(!session.attempt_for(Some(noisy_peer)), "noisy client locked out");
+    assert!(session.attempt_for(Some(honest_peer)), "other LAN client unaffected");
+
+    // Two SLAAC addresses inside the same IPv6 /64 share one client budget.
+    let slaac_a: IpAddr = "2001:db8:abcd:0012::1".parse().unwrap();
+    let slaac_b: IpAddr = "2001:db8:abcd:0012:dead:beef:cafe:9999".parse().unwrap();
+    let other_v6: IpAddr = "2001:db8:abcd:0013::1".parse().unwrap();
+    for i in 0..PIN_ATTEMPTS {
+        let ip = if i % 2 == 0 { slaac_a } else { slaac_b };
+        assert!(session.attempt_for(Some(ip)));
+    }
+    assert!(!session.attempt_for(Some(slaac_b)), "same /64 shares lockout");
+    assert!(session.attempt_for(Some(other_v6)), "distinct /64 unaffected");
+}
+
 #[tokio::test]
 async fn shutdown_joins_retired_book_listener_tasks() {
     let root = std::env::temp_dir().canonicalize().unwrap().join(format!("kiwix-retired-hosts-{}", Uuid::new_v4()));
@@ -709,4 +732,31 @@ async fn shutdown_joins_retired_book_listener_tasks() {
     assert!(state.hosts.ensure(&[], &[]).is_err());
     drop(state);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pin_rate_limiter_resists_256_client_lru_eviction_and_frees_on_success() {
+    let session = SharingSession::new(Some("123456"), None).unwrap();
+    let victim_client = Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+    for _ in 0..PIN_ATTEMPTS {
+        assert!(session.attempt_for(victim_client));
+    }
+    assert!(!session.attempt_for(victim_client));
+
+    // Fill the remaining 255 buckets with distinct clients making failed attempts.
+    for i in 1..MAX_PIN_CLIENT_BUCKETS {
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 1, (i / 256) as u8, (i % 256) as u8));
+        assert!(session.attempt_for(Some(ip)));
+    }
+    // Bucket 257+ must fail closed instead of evicting victim_client's active lockout.
+    let overflow_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1)));
+    assert!(!session.attempt_for(overflow_ip));
+    assert!(session.retry_after_for(overflow_ip) >= 1);
+    assert!(!session.attempt_for(victim_client));
+
+    // A client that successfully authenticates frees its penalty slot immediately.
+    let legit_ip = Some(IpAddr::V4(Ipv4Addr::new(10, 1, 0, 1)));
+    session.succeeded_for(legit_ip);
+    assert!(session.attempt_for(overflow_ip));
+    assert!(!session.attempt_for(victim_client));
 }

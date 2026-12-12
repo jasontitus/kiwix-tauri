@@ -42,6 +42,8 @@ interface Props {
   onOpen: (location: TabLocation) => void;
   webSharingIntent?: number;
   onWebSharingShown?: () => void;
+  editionUpdatesIntent?: number;
+  onEditionUpdatesShown?: () => void;
   onRefresh: () => void;
   onError: (error: unknown) => void;
   onDownload: (target: DownloadTarget, admission: DownloadAdmission) => void;
@@ -173,6 +175,8 @@ export default function Settings({
   onOpen,
   webSharingIntent = 0,
   onWebSharingShown,
+  editionUpdatesIntent = 0,
+  onEditionUpdatesShown,
   onRefresh,
   onError,
   onDownload,
@@ -959,6 +963,8 @@ export default function Settings({
       <AdvancedSettings
         settings={settings}
         books={books}
+        editionUpdatesIntent={editionUpdatesIntent}
+        onEditionUpdatesShown={onEditionUpdatesShown}
         onError={onError}
         onRefresh={onRefresh}
         onDownload={onDownload}

@@ -762,6 +762,7 @@ struct StartupFailure {
 fn startup_failure_actions() -> Value {
     json!([
         {"label": "Reset saved window state", "action": "reset_window_state"},
+        {"label": "Archive damaged profile (keep ZIM files)", "action": "quarantine_corrupt_profile"},
         {"label": "Quit", "action": "quit"}
     ])
 }
@@ -822,6 +823,15 @@ fn startup_failure(app: tauri::AppHandle, action: String) -> Result<Value, Strin
             Ok(json!({
                 "ok": true,
                 "message": "Saved window state was reset. Quit Kiwix and open it again."
+            }))
+        }
+        "quarantine_corrupt_profile" => {
+            let data_dir = failure.data_dir.clone().ok_or("The application storage location is unavailable")?;
+            let kept = crate::store::quarantine_corrupt_profile(&data_dir)?;
+            let name = kept.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_else(|| "backup".into());
+            Ok(json!({
+                "ok": true,
+                "message": format!("Damaged profile was archived as {name} (downloaded ZIM files were kept). Quit Kiwix and open it again.")
             }))
         }
         _ => Err("Unknown startup action".into()),

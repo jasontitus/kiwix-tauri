@@ -200,6 +200,20 @@ impl Default for ReadingSync {
     }
 }
 impl ReadingSync {
+    #[cfg(any(mobile, test))]
+    pub(crate) fn has_active_data(&self) -> bool {
+        self.enabled
+            || self.counter > 0
+            || self.categories.bookmarks
+            || self.categories.positions
+            || self.tracked_categories.bookmarks
+            || self.tracked_categories.positions
+            || !self.retired_replicas.is_empty()
+            || !self.projection_ids.is_empty()
+            || !self.bookmarks.is_empty()
+            || !self.positions.is_empty()
+    }
+
     fn stamp(&mut self) -> Result<Version<()>, String> {
         self.counter = self.counter.checked_add(1).ok_or(FULL)?;
         Ok(Version { dot: Dot { replica: self.replica_id.clone(), counter: self.counter }, device_name: self.device_name.clone(), value: () })

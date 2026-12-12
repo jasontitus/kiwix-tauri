@@ -122,3 +122,136 @@ test("a dismissed continuation cannot append results or reopen the popup", async
   assert.deepEqual(Array.from(app.context.suggestions), []);
   assert.equal(app.context.suggestionToken, null);
 });
+
+test("suggestions fall back to all available books when no subset is selected", async () => {
+  const app = shell();
+  app.context.selected = [];
+  app.context.books = [
+    { id: "wiki-en", available: true },
+    { id: "missing", available: false },
+    { id: "wiktionary", available: true },
+  ];
+  app.focus();
+  app.tick();
+  assert.equal(app.pending.length, 1);
+  assert.deepEqual(Array.from(app.pending[0].parameters.bookIds), ["wiki-en", "wiktionary"]);
+
+  await app.finish(0, page("Animal"));
+  assert.equal(app.context.suggestionOpen, true);
+  // Replacing books with a fresh array reference of identical available IDs does not tear down open suggestions.
+  app.context.books = [
+    { id: "wiki-en", available: true },
+    { id: "missing", available: false },
+    { id: "wiktionary", available: true },
+  ];
+  app.focus();
+  assert.equal(app.context.suggestionOpen, true);
+  assert.equal(app.pending.length, 1);
+});
+
+test("UnifiedSearch debounces live article suggestions and retires them on privacy cutover or unmount", async () => {
+  const unifiedSource = await readFile(new URL("../src/components/UnifiedSearch.tsx", import.meta.url), "utf8");
+  const unifiedTree = ts.createSourceFile("UnifiedSearch.tsx", unifiedSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const effects = [];
+  function findEffects(node) {
+    if (ts.isCallExpression(node) && node.expression.getText(unifiedTree) === "useEffect") {
+      effects.push(node.arguments[0].getText(unifiedTree));
+    }
+    ts.forEachChild(node, findEffects);
+  }
+  findEffects(unifiedTree);
+  assert.equal(effects.length, 2);
+
+  let nextTimer = 0;
+  const timers = new Map();
+  const pending = [];
+  let prefListener = null;
+  let disposed = 0;
+  let cancelled = 0;
+  let currentGeneration = 1;
+  const code = ts.transpileModule(
+    `globalThis.mountEffect = ${effects[0]};\nglobalThis.queryEffect = ${effects[1]};`,
+    { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+  ).outputText;
+
+  const ctx = vm.createContext({
+    ARTICLE_SUGGEST_DEBOUNCE_MS: 160,
+    ARTICLE_SUGGEST_LIMIT: 20,
+    sections: { articles: true },
+    trimmedQuery: "curie",
+    availableBookIds: ["wiki-en"],
+    matchingArticles: [],
+    articlesLoading: false,
+    searchRequest: { current: null },
+    articleRequestId: { current: 0 },
+    alive: { current: true },
+    setMatchingArticles(v) { ctx.matchingArticles = v; },
+    setArticlesLoading(v) { ctx.articlesLoading = v; },
+    createSearchRequest() {
+      return {
+        suggest(parameters, privacy) {
+          return new Promise((resolve) => pending.push({ parameters, privacy, resolve }));
+        },
+        async cancel() { cancelled++; },
+        async dispose() { disposed++; },
+      };
+    },
+    subscribeReaderPreferences(fn) {
+      prefListener = fn;
+      return () => { prefListener = null; };
+    },
+    capturePrivacyContext: () => ({ generation: currentGeneration }),
+    isPrivacyContextCurrent: (p) => p.generation === currentGeneration,
+    diagnostics: { record(err) { throw err; } },
+    ERROR_SITES: { "library.suggestion-refresh": "recoverable" },
+    window: {
+      setTimeout(cb) { const id = ++nextTimer; timers.set(id, cb); return id; },
+      clearTimeout(id) { timers.delete(id); },
+    },
+  });
+  vm.runInContext(code, ctx);
+  const unmount = ctx.mountEffect();
+  let cleanupQuery = ctx.queryEffect();
+  assert.equal(ctx.articlesLoading, true);
+  for (const cb of [...timers.values()]) cb();
+  timers.clear();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].parameters.prefix, "curie");
+
+  pending[0].resolve({ suggestions: [{ bookId: "wiki-en", path: "A/Marie_Curie", title: "Marie Curie" }], nextToken: null });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ctx.matchingArticles.length, 1);
+  assert.equal(ctx.articlesLoading, false);
+
+  // Privacy transition immediately clears live article suggestions and cancels any active query.
+  currentGeneration = 2;
+  prefListener();
+  assert.equal(ctx.matchingArticles.length, 0);
+  assert.ok(cancelled >= 1);
+
+  // Multibyte CJK paste is truncated to <= 512 UTF-8 bytes on a code-point boundary,
+  // and KIWIX_SUSPENDED lifecycle rejections are never recorded in diagnostics.
+  cleanupQuery?.();
+  ctx.trimmedQuery = "漢字".repeat(120); // 240 chars = 720 UTF-8 bytes
+  cleanupQuery = ctx.queryEffect();
+  for (const cb of [...timers.values()]) cb();
+  timers.clear();
+  assert.equal(pending.length, 2);
+  assert.ok(Buffer.byteLength(pending[1].parameters.prefix, "utf8") <= 512);
+  assert.equal(Buffer.byteLength(pending[1].parameters.prefix, "utf8"), 510);
+
+  // Reject a fresh query with KIWIX_SUSPENDED; diagnostics.record throws if invoked.
+  let pendingReject;
+  ctx.searchRequest.current.suggest = () => new Promise((_, reject) => { pendingReject = reject; });
+  cleanupQuery?.();
+  ctx.trimmedQuery = "suspended";
+  cleanupQuery = ctx.queryEffect();
+  for (const cb of [...timers.values()]) cb();
+  timers.clear();
+  pendingReject(Object.assign(new Error("Suspended"), { code: "KIWIX_SUSPENDED" }));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  cleanupQuery?.();
+  unmount();
+  assert.equal(disposed, 1);
+});

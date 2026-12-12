@@ -3044,8 +3044,13 @@ export default function Reader(props: ReaderProps) {
     const rate = adjustedSpeechRate(previousRate, direction);
     if (rate !== previousRate) updateSpeech({ rate });
   }, [updateSpeech]);
+  const appliedAppearanceRef = useRef("");
   useEffect(() => {
     if (!frameReady) return;
+    const sessionId = activeFrame.current?.sessionId ?? "";
+    const signature = `${sessionId}|${readerSettings.zoom}|${readerSettings.readerTheme}|${readerSettings.fontFamily}|${readerSettings.fontSize}|${readerSettings.readerWidth}`;
+    if (sessionId && appliedAppearanceRef.current === signature) return;
+    appliedAppearanceRef.current = signature;
     send({ command: "zoom", value: readerSettings.zoom });
     send({
       command: "appearance",
@@ -4111,13 +4116,15 @@ export default function Reader(props: ReaderProps) {
                     typeof voice.default === "boolean",
                 ),
             ));
-          send({ command: "zoom", value: settingsRef.current.zoom });
+          const currentSettings = settingsRef.current;
+          appliedAppearanceRef.current = `${session.sessionId}|${currentSettings.zoom}|${currentSettings.readerTheme}|${currentSettings.fontFamily}|${currentSettings.fontSize}|${currentSettings.readerWidth}`;
+          send({ command: "zoom", value: currentSettings.zoom });
           send({
             command: "appearance",
-            theme: settingsRef.current.readerTheme,
-            fontFamily: settingsRef.current.fontFamily,
-            fontSize: settingsRef.current.fontSize,
-            width: settingsRef.current.readerWidth,
+            theme: currentSettings.readerTheme,
+            fontFamily: currentSettings.fontFamily,
+            fontSize: currentSettings.fontSize,
+            width: currentSettings.readerWidth,
           });
           if (latest.current.settings.expandSections)
             send({ command: "expand-sections" });

@@ -745,27 +745,30 @@ impl Service {
                 let service = self.clone();
                 let request_cancel = cancel.clone();
                 let result = blocking(move || {
-                    let mut archives = Vec::new();
-                    let mut dictionaries = Vec::new();
                     let spelling_enabled = state.settings.spelling_enabled
                         && !state.settings.private_mode
                         && !state.settings.read_only;
-                    for book in state.books.into_iter().filter(|book| {
-                        book.available && (requested.is_empty() || requested.contains(&book.metadata.id))
-                    }) {
-                        crate::search::check_cancel(&cancel)?;
-                        let id = book.metadata.id.clone();
-                        let spelling_book = spelling_enabled.then(|| (
-                            book.installation_id.clone(), book.metadata.clone()
-                        ));
-                        let archive = service.archive_for_book(book);
-                        crate::search::check_cancel(&cancel)?;
-                        if let (Some((installation, metadata)), Ok(reader)) = (spelling_book, &archive) {
-                            dictionaries.push((id.clone(), installation, metadata, reader.clone()));
-                        }
-                        archives.push((id, archive));
-                    }
-                    let mut result = crate::search::run(archives, &query, mode, offset, limit, show_snippets, &cancel)?;
+                    let matching_books: Vec<_> = state
+                        .books
+                        .into_iter()
+                        .filter(|book| {
+                            book.available
+                                && (requested.is_empty() || requested.contains(&book.metadata.id))
+                        })
+                        .collect();
+                    let ids: Vec<String> = matching_books
+                        .iter()
+                        .map(|book| book.metadata.id.clone())
+                        .collect();
+                    let mut result = crate::search::run_lazy(
+                        &ids,
+                        |index| service.archive_for_book(matching_books[index].clone()),
+                        &query,
+                        mode,
+                        (offset, limit),
+                        show_snippets,
+                        &cancel,
+                    )?;
                     let count = result["hits"].as_array().map_or(0, Vec::len);
                     let total = result["total"]
                         .as_u64()
@@ -777,20 +780,26 @@ impl Service {
                     }
                     let mut corrections = Vec::new();
                     let mut statuses = Vec::new();
-                    if count == 0
-                        && total == 0
-                        && state.settings.spelling_enabled
-                        && !state.settings.private_mode
-                        && !state.settings.read_only
-                    {
-                        for (id, installation, metadata, archive) in &dictionaries {
+                    let mut checked_installations = Vec::new();
+                    if count == 0 && total == 0 && spelling_enabled {
+                        for book in &matching_books {
                             crate::search::check_cancel(&cancel)?;
+                            let Ok(archive) = service.archive_for_book(book.clone()) else {
+                                continue;
+                            };
+                            checked_installations.push((
+                                book.metadata.id.clone(),
+                                book.installation_id.clone(),
+                            ));
+                            let id = &book.metadata.id;
+                            let installation = &book.installation_id;
+                            let metadata = &book.metadata;
                             let spelling = (|| -> Result<_, String> {
-                                let identity = crate::spelling::Identity::from_archive(archive, metadata, installation)?;
+                                let identity = crate::spelling::Identity::from_archive(&archive, metadata, installation)?;
                                 let status = service.spelling.status(&identity)?;
                                 crate::search::check_cancel(&cancel)?;
                                 let values = service.spelling.corrections(&identity, &query, total, true, &cancel);
-                                identity.confirm(archive)?;
+                                identity.confirm(&archive)?;
                                 Ok((value(status)?, values))
                             })();
                             let values = spelling.and_then(|(status, values)| {
@@ -817,9 +826,13 @@ impl Service {
                     if !statuses.is_empty() {
                         // The archive may have been replaced during dictionary I/O.
                         let live = service.store.read()?;
-                        if dictionaries.iter().any(|(id, installation, _, _)| !live.books.iter().any(|book|
-                            book.available && book.metadata.id == *id && book.installation_id == *installation))
-                        {
+                        if checked_installations.iter().any(|(id, installation)| {
+                            !live.books.iter().any(|book| {
+                                book.available
+                                    && book.metadata.id == *id
+                                    && book.installation_id == *installation
+                            })
+                        }) {
                             return Err("The archive installation changed or is unavailable; open it again".into());
                         }
                     }
@@ -906,7 +919,7 @@ impl Service {
                     Some(value) => value.as_str().ok_or("Invalid window surface")?,
                 };
                 crate::store::validate_active_surface(surface)?;
-                let _window = self.active_window_guard(&label)?;
+                self.ensure_window_active(&label)?;
                 // A window created by the explicit restore reports an empty
                 // session before its snapshot arrives; keep the restored tabs
                 // until the shell hydrates and saves them for real.
@@ -929,24 +942,34 @@ impl Service {
                 } else if let Ok(mut pending) = self.restored_windows.lock() {
                     pending.remove(&label);
                 }
-                let saved_tabs = self.store.update(|state| {
-                    state.translate_reference_tabs(&mut tabs, reference_revision)?;
-                    let window = state.windows.entry(label.clone()).or_default();
-                    window.tabs = tabs.clone();
-                    window.active_tab = active.clone();
-                    window.active_surface = surface.into();
-                    if label == "main" {
-                        state.tabs = tabs.clone();
-                        state.active_tab = active.clone();
-                    }
-                    Ok(tabs)
-                })?;
+                let surface = surface.to_owned();
+                let service_for_save = self.clone();
+                let label_for_save = label.clone();
+                let active_for_save = active.clone();
+                let surface_for_save = surface.clone();
+                let saved_tabs = blocking(move || {
+                    let _window = service_for_save.active_window_guard(&label_for_save)?;
+                    let saved = service_for_save.store.update_browsing(|state| {
+                        state.translate_reference_tabs(&mut tabs, reference_revision)?;
+                        let window = state.windows.entry(label_for_save.clone()).or_default();
+                        window.tabs = tabs.clone();
+                        window.active_tab = active_for_save.clone();
+                        window.active_surface = surface_for_save;
+                        if label_for_save == "main" {
+                            state.tabs = tabs.clone();
+                            state.active_tab = active_for_save.clone();
+                        }
+                        Ok(tabs)
+                    })?;
+                    #[cfg(desktop)]
+                    service_for_save.refresh_session_snapshot();
+                    Ok::<_, String>(saved)
+                })
+                .await?;
                 #[cfg(desktop)]
-                self.apply_window_title(&label, surface, &saved_tabs, active.as_deref());
+                self.apply_window_title(&label, &surface, &saved_tabs, active.as_deref());
                 #[cfg(not(desktop))]
                 let _ = saved_tabs;
-                #[cfg(desktop)]
-                self.refresh_session_snapshot();
                 Ok(Value::Null)
             }
             "record_visit" => {

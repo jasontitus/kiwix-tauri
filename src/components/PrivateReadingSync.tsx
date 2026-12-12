@@ -71,7 +71,7 @@ export default function PrivateReadingSync({
   const [error, setError] = useState("");
   const [statusError, setStatusError] = useState("");
   const [notice, setNotice] = useState("");
-  const [foreground, setForeground] = useState(() => document.visibilityState === "visible" && document.hasFocus());
+  const [foreground, setForeground] = useState(() => document.visibilityState === "visible");
   const alive = useRef(false);
   const pending = useRef(false);
   const revision = useRef(0);
@@ -84,7 +84,7 @@ export default function PrivateReadingSync({
 
   function context(): PrivacyContext | null {
     const privacy = capturePrivacyContext();
-    return alive.current && privacy && !privacy.privateMode && !privacy.readOnly && document.visibilityState === "visible" && document.hasFocus() ? privacy : null;
+    return alive.current && privacy && !privacy.privateMode && !privacy.readOnly && document.visibilityState === "visible" ? privacy : null;
   }
   function current(privacy: PrivacyContext, operation: number): boolean {
     return alive.current && revision.current === operation && isPrivacyContextCurrent(privacy) && !!context();
@@ -114,7 +114,7 @@ export default function PrivateReadingSync({
       if (cancelSession) cancelOwned();
     }
     function activity() {
-      const active = document.visibilityState === "visible" && document.hasFocus();
+      const active = document.visibilityState === "visible";
       setForeground(active);
       if (!active) {
         if (ownedSession.current) ownedSession.current.hidden = true;
@@ -125,16 +125,12 @@ export default function PrivateReadingSync({
       if (statusPrivacy.current && !isPrivacyContextCurrent(statusPrivacy.current)) retire();
     });
     document.addEventListener("visibilitychange", activity);
-    window.addEventListener("focus", activity);
-    window.addEventListener("blur", activity);
     return () => {
       alive.current = false;
       revision.current++;
       cancelOwned();
       unsubscribe();
       document.removeEventListener("visibilitychange", activity);
-      window.removeEventListener("focus", activity);
-      window.removeEventListener("blur", activity);
     };
   }, []);
 
@@ -165,7 +161,9 @@ export default function PrivateReadingSync({
         const next = await privateSyncRequest("private_sync_status", {}, privacy);
         if (active && current(privacy, operation) && !pending.current) {
           statusPrivacy.current = privacy;
-          setStatus(next);
+          setStatus((previous) =>
+            previous && JSON.stringify(previous) === JSON.stringify(next) ? previous : next,
+          );
           setStatusError("");
           const owned = ownedSession.current;
           if (owned && next.session?.id === owned.id) owned.phase = next.session.phase;

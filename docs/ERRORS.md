@@ -365,6 +365,8 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/catalog.rs | Invalid URL: {e} |  |
 | src-tauri/src/catalog.rs | Invalid magnet URL: {e} |  |
 | src-tauri/src/catalog.rs | Invalid magnet acquisition link |  |
+| src-tauri/src/catalog.rs | Malformed OPDS XML: {e} |  |
+| src-tauri/src/catalog.rs | Malformed facet XML: {e} |  |
 | src-tauri/src/catalog.rs | Next link has no href |  |
 | src-tauri/src/catalog.rs | Response exceeds {maximum} bytes |  |
 | src-tauri/src/catalog.rs | The BitTorrent download link is too large |  |
@@ -1771,6 +1773,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/mobile.rs | activityState |  |
 | src-tauri/src/mobile.rs | app-entry |  |
 | src-tauri/src/mobile.rs | background-download-recovery |  |
+| src-tauri/src/mobile.rs | backup |  |
 | src-tauri/src/mobile.rs | batches |  |
 | src-tauri/src/mobile.rs | checkpoint-expired |  |
 | src-tauri/src/mobile.rs | checkpoint-retiring |  |
@@ -2721,6 +2724,8 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/sandbox.rs | The path is not valid UTF-8 |  |
 | src-tauri/src/sandbox.rs | The saved bookmark is corrupt |  |
 | src-tauri/src/sandbox.rs | The system refused access |  |
+| src-tauri/src/search.rs | Archive handle unavailable for pagination |  |
+| src-tauri/src/search.rs | Archive slot already consumed |  |
 | src-tauri/src/search.rs | Search was cancelled |  |
 | src-tauri/src/search.rs | Unknown search mode |  |
 | src-tauri/src/search.rs | hasMore |  |
@@ -3193,6 +3198,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/spelling.rs | Spelling load identity changed |  |
 | src-tauri/src/spelling.rs | Spelling scratch file changed |  |
 | src-tauri/src/spelling.rs | Spelling staging file changed during validation |  |
+| src-tauri/src/spelling.rs | Spelling worker panicked |  |
 | src-tauri/src/spelling.rs | The published spelling file changed before recovery |  |
 | src-tauri/src/spelling.rs | The spelling index could not be saved and recovery could not be confirmed. Check the spelling folder, available space and permissions before retrying. Previous backup name, if present: {}. {error}. Recovery: {recovery} |  |
 | src-tauri/src/spelling.rs | The spelling index could not be saved. Check available space and permissions, then retry. {error} |  |
@@ -3229,6 +3235,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/store.rs | Bookmark ID must be nonempty and contain no control characters |  |
 | src-tauri/src/store.rs | Cannot inspect saved policy in {}: {error} |  |
 | src-tauri/src/store.rs | Cannot inspect saved policy in {}: {error}. The original is untouched. |  |
+| src-tauri/src/store.rs | Cannot inspect {}: {error} |  |
 | src-tauri/src/store.rs | Cannot open {}: read-only startup requires an existing initialized profile |  |
 | src-tauri/src/store.rs | Cannot open {}: {error} |  |
 | src-tauri/src/store.rs | Cannot open {}: {e} |  |
@@ -3254,6 +3261,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/store.rs | Library entry in shell payload is missing {key} |  |
 | src-tauri/src/store.rs | Library entry in shell payload is not an object |  |
 | src-tauri/src/store.rs | Library filter selections are invalid or too large |  |
+| src-tauri/src/store.rs | No saved profile file exists |  |
 | src-tauri/src/store.rs | Pin at most {} library archives at a time |  |
 | src-tauri/src/store.rs | Pinned archives must be unique |  |
 | src-tauri/src/store.rs | Pinned archives require a nonempty archive identity |  |
@@ -3264,6 +3272,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/store.rs | Private reading sync is unavailable in private or read-only mode |  |
 | src-tauri/src/store.rs | Profile no longer identifies this application's retained process lock |  |
 | src-tauri/src/store.rs | Provider source required |  |
+| src-tauri/src/store.rs | Read-only mode is enabled; the saved profile was not reset |  |
 | src-tauri/src/store.rs | Read-only mode is enabled; the saved window layout was not reset |  |
 | src-tauri/src/store.rs | Read-only mode prevents saving files |  |
 | src-tauri/src/store.rs | Recent searches exceed the supported history bounds |  |
@@ -3284,6 +3293,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/store.rs | Tab paths cannot contain NUL |  |
 | src-tauri/src/store.rs | The highlight no longer exists |  |
 | src-tauri/src/store.rs | The profile relocation is incomplete. Keep the profile writable and try again after the remaining files are repaired. |  |
+| src-tauri/src/store.rs | The saved profile is readable and does not need to be archived |  |
 | src-tauri/src/store.rs | The saved reading list is damaged. Its causal sync history was preserved; restore or repair this profile before syncing so recovery cannot become a deletion |  |
 | src-tauri/src/store.rs | The saved session exceeds the supported size |  |
 | src-tauri/src/store.rs | The saved session exceeds the supported size of {MAX_SESSION_BYTES} bytes. The previous saved session was retained. |  |
@@ -3302,8 +3312,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/store.rs | Unknown window surface |  |
 | src-tauri/src/store.rs | Unsupported saved-session version |  |
 | src-tauri/src/store.rs | activeTab must identify an existing tab in its window |  |
-| src-tauri/src/store.rs | editionBindings |  |
-| src-tauri/src/store.rs | editionTransactions |  |
+| src-tauri/src/store.rs | checked is_some |  |
 | src-tauri/src/store.rs | locale must be a nonempty language tag of at most 128 bytes |  |
 | src-tauri/src/store.rs | mainPath |  |
 | src-tauri/src/store.rs | privateSync |  |
@@ -3318,6 +3327,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/store.rs | {} exceeds the 128 MiB state limit; the original is untouched |  |
 | src-tauri/src/store.rs | {} must be a bounded regular non-symlink file |  |
 | src-tauri/src/store.rs | {} must be a regular file |  |
+| src-tauri/src/store.rs | {} must be a regular non-symlink file |  |
 | src-tauri/src/timestamps.rs | 60 |  |
 | src-tauri/src/timestamps.rs | :59 |  |
 | src-tauri/src/timestamps.rs | Invalid mail date offset |  |

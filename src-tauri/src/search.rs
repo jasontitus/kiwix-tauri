@@ -192,26 +192,62 @@ pub fn run(
     show_snippets: bool,
     cancel: &CancellationToken,
 ) -> Result<Value, String> {
+    let ids: Vec<String> = archives.iter().map(|(id, _)| id.clone()).collect();
+    let slots: Vec<std::sync::Mutex<Option<Result<Archive, String>>>> = archives
+        .into_iter()
+        .map(|(_, res)| std::sync::Mutex::new(Some(res)))
+        .collect();
+    run_lazy(
+        &ids,
+        |index| {
+            slots[index]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_else(|| Err("Archive slot already consumed".into()))
+        },
+        query,
+        mode,
+            (offset, limit),
+            show_snippets,
+            cancel,
+        )
+    }
+
+    pub fn run_lazy<O>(
+        ids: &[String],
+        open: O,
+        query: &str,
+        mode: Mode,
+        (offset, limit): (u32, u32),
+        show_snippets: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Value, String>
+where
+    O: Fn(usize) -> Result<Archive, String> + Sync,
+{
     check_cancel(cancel)?;
     // A caller-supplied limit must never
     // reserve or request an unbounded page.
     let limit = limit.clamp(1, PAGE);
     if mode == Mode::Combined {
-        return run_combined(archives, query, offset, limit, show_snippets, cancel);
+        return run_combined_lazy(ids, &open, query, offset, limit, show_snippets, cancel);
     }
     let fulltext = mode == Mode::Fulltext;
     let mut errors = Vec::new();
     let mut total = 0u64;
     let first_page = offset.saturating_add(limit).clamp(1, PAGE);
-    if archives.len() == 1 {
+    if ids.len() == 1 {
         let mut hits = Vec::with_capacity(limit as usize);
-        let (id, result) = archives.into_iter().next().unwrap();
-        let page = result.and_then(|archive| archive.search_cancellable(query, fulltext, offset, limit, show_snippets, cancel));
+        let id = &ids[0];
+        let page = open(0).and_then(|archive| {
+            archive.search_cancellable(query, fulltext, offset, limit, show_snippets, cancel)
+        });
         check_cancel(cancel)?;
         match page {
             Ok(page) => {
                 total = page.total;
-                append_rows(&mut hits, &id, offset, page.hits, show_snippets, cancel)?;
+                append_rows(&mut hits, id, offset, page.hits, show_snippets, cancel)?;
             }
             Err(error) => errors.push(json!({"bookId":id,"error":error})),
         }
@@ -221,14 +257,17 @@ pub fn run(
     let mut cursors = Vec::new();
     let mut heap = BinaryHeap::new();
     let mut selected = Vec::with_capacity(limit as usize);
-    let initial = rank_initial_parallel(&archives, cancel, |archive, cancel| {
+    let initial = eval_books_parallel(ids.len(), cancel, |index, cancel| {
+        let archive = open(index)?;
         let page = archive.rank_cancellable(query, fulltext, 0, first_page, show_snippets, cancel)?;
-        Ok((archive.clone(), page))
+        // Release zero-hit archives immediately so bounded archive caches are not pinned.
+        let retained = (!page.hits.is_empty()).then_some(archive);
+        Ok((retained, page))
     })?;
-    for (id, page) in archives.into_iter().map(|(id, _)| id).zip(initial) {
+    for (id, page) in ids.iter().cloned().zip(initial) {
         check_cancel(cancel)?;
         match page {
-            Ok((archive, page)) => {
+            Ok((Some(archive), page)) => {
                 total = total.saturating_add(page.total);
                 let count = page.hits.len() as u32;
                 let mut cursor = Cursor {
@@ -246,6 +285,9 @@ pub fn run(
                     });
                 }
                 cursors.push(cursor);
+            }
+            Ok((None, page)) => {
+                total = total.saturating_add(page.total);
             }
             Err(error) => errors.push(json!({"bookId":id,"error":error})),
         }
@@ -417,48 +459,39 @@ fn collect_combined(
 /// Evaluate one read-only operation per archive in bounded parallel threads
 /// while preserving the exact input archive order (deterministic ranking & error
 /// ordering) and stopping promptly on cancellation.
-fn rank_initial_parallel<T, F>(
-    archives: &[(String, Result<Archive, String>)],
+fn eval_books_parallel<T, F>(
+    count: usize,
     cancel: &CancellationToken,
     work: F,
 ) -> Result<Vec<Result<T, String>>, String>
 where
     T: Send,
-    F: Fn(&Archive, &CancellationToken) -> Result<T, String> + Sync,
+    F: Fn(usize, &CancellationToken) -> Result<T, String> + Sync,
 {
     const MAX_WORKERS: usize = 4;
-    if archives.len() <= 1 {
-        let mut results = Vec::with_capacity(archives.len());
-        for (_, archive) in archives {
+    if count <= 1 {
+        let mut results = Vec::with_capacity(count);
+        for index in 0..count {
             check_cancel(cancel)?;
-            results.push(
-                archive
-                    .as_ref()
-                    .map_err(Clone::clone)
-                    .and_then(|archive| work(archive, cancel)),
-            );
+            results.push(work(index, cancel));
             check_cancel(cancel)?;
         }
         return Ok(results);
     }
     check_cancel(cancel)?;
-    let workers = archives.len().min(MAX_WORKERS);
+    let workers = count.min(MAX_WORKERS);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let slots: Vec<std::sync::Mutex<Option<Result<T, String>>>> =
-        (0..archives.len()).map(|_| std::sync::Mutex::new(None)).collect();
+        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
     let run_worker = || loop {
         if cancel.is_cancelled() {
             break;
         }
         let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if index >= archives.len() {
+        if index >= count {
             break;
         }
-        let result = archives[index]
-            .1
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|archive| work(archive, cancel));
+        let result = work(index, cancel);
         *slots[index]
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some(result);
@@ -484,36 +517,125 @@ where
         .collect())
 }
 
-fn run_combined(
-    archives: Vec<(String, Result<Archive, String>)>,
+struct CombinedBookInit {
+    archive: Option<Archive>,
+    has_fulltext: bool,
+    fulltext_page: Option<Result<SearchResults<RankedHit>, String>>,
+    title_page: Result<SearchResults<RankedHit>, String>,
+}
+
+fn run_combined_lazy<O>(
+    ids: &[String],
+    open: &O,
     query: &str,
     offset: u32,
     limit: u32,
     show_snippets: bool,
     cancel: &CancellationToken,
-) -> Result<Value, String> {
+) -> Result<Value, String>
+where
+    O: Fn(usize) -> Result<Archive, String> + Sync,
+{
+    let first_page = offset.saturating_add(limit).clamp(1, PAGE);
+    let initial = eval_books_parallel(ids.len(), cancel, |book, cancel| {
+        let archive = open(book)?;
+        let (has_fulltext, _) = archive.search_capabilities_cancellable(cancel)?;
+        let fulltext_page = if has_fulltext {
+            let res = archive.rank_cancellable(query, true, 0, first_page, show_snippets, cancel);
+            check_cancel(cancel)?;
+            Some(res)
+        } else {
+            None
+        };
+        let title_page =
+            archive.rank_cancellable(query, false, 0, first_page, show_snippets, cancel);
+        check_cancel(cancel)?;
+        let has_hits = fulltext_page
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_ok_and(|p| !p.hits.is_empty()))
+            || title_page.as_ref().is_ok_and(|p| !p.hits.is_empty());
+        // Drop zero-hit archives right away so bounded archive caches stay small.
+        Ok(CombinedBookInit {
+            archive: has_hits.then_some(archive),
+            has_fulltext,
+            fulltext_page,
+            title_page,
+        })
+    })?;
+
     let mut streams = Vec::new();
     let mut errors = Vec::new();
-    let capabilities = rank_initial_parallel(&archives, cancel, |archive, cancel| {
-        archive.search_capabilities_cancellable(cancel)
-    })?;
-    for (book, ((id, _), cap)) in archives.iter().zip(capabilities).enumerate() {
+    let mut retained: Vec<Option<Archive>> = Vec::with_capacity(ids.len());
+    let mut prefetched_ft: Vec<Option<Result<SearchResults<RankedHit>, String>>> =
+        Vec::with_capacity(ids.len());
+    let mut prefetched_title: Vec<Option<Result<SearchResults<RankedHit>, String>>> =
+        Vec::with_capacity(ids.len());
+
+    for (book, (id, init)) in ids.iter().zip(initial).enumerate() {
         check_cancel(cancel)?;
-        match cap {
-            Ok((fulltext, _)) => streams.extend(sources(book, fulltext)),
-            Err(error) => errors.push(json!({"bookId":id,"error":error})),
+        match init {
+            Ok(init) => {
+                streams.extend(sources(book, init.has_fulltext));
+                retained.push(init.archive);
+                prefetched_ft.push(init.fulltext_page);
+                prefetched_title.push(Some(init.title_page));
+            }
+            Err(error) => {
+                retained.push(None);
+                prefetched_ft.push(None);
+                prefetched_title.push(None);
+                errors.push(json!({"bookId":id,"error":error}));
+            }
         }
     }
-    let page = collect_combined(&streams, offset, limit, cancel, |source, offset, limit, cancel| {
-        archives[source.book].1.as_ref().map_err(Clone::clone)?
-            .rank_cancellable(query, source.fulltext, offset, limit, show_snippets, cancel)
-    })?;
-    let hits = render_ranked(page.hits, |book| {
-        let (id, archive) = &archives[book];
-        (id.as_str(), archive.as_ref().expect("A ranked hit has a retained archive"))
-    }, query, show_snippets, &mut errors, cancel)?;
+
+    let page = collect_combined(
+        &streams,
+        offset,
+        limit,
+        cancel,
+        |source, page_offset, page_limit, cancel| {
+            if page_offset == 0 && page_limit == first_page {
+                let slot = if source.fulltext {
+                    &mut prefetched_ft[source.book]
+                } else {
+                    &mut prefetched_title[source.book]
+                };
+                if let Some(res) = slot.take() {
+                    return res;
+                }
+            }
+            let archive = retained[source.book]
+                .as_ref()
+                .ok_or_else(|| "Archive handle unavailable for pagination".to_string())?;
+            archive.rank_cancellable(
+                query,
+                source.fulltext,
+                page_offset,
+                page_limit,
+                show_snippets,
+                cancel,
+            )
+        },
+    )?;
+
+    let hits = render_ranked(
+        page.hits,
+        |book| {
+            (
+                ids[book].as_str(),
+                retained[book]
+                    .as_ref()
+                    .expect("A ranked hit has a retained archive"),
+            )
+        },
+        query,
+        show_snippets,
+        &mut errors,
+        cancel,
+    )?;
     for (book, error) in page.errors {
-        errors.push(json!({"bookId":archives[book].0,"error":error}));
+        errors.push(json!({"bookId":ids[book],"error":error}));
     }
     check_cancel(cancel)?;
     Ok(json!({"hasMore":page.has_more,"hits":hits,"total":page.total,"errors":errors}))
@@ -1158,5 +1280,51 @@ mod tests {
             run(scope(), &query, Mode::Title, 0, 10, true, &cancelled),
             Err("Search cancelled".into())
         );
+    }
+
+    #[test]
+    fn lazy_search_drops_zero_hit_archives_within_worker_concurrency() {
+        #[derive(Debug)]
+        struct LeaseTracker {
+            live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Drop for LeaseTracker {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/indexed_search.zim");
+        let base = Archive::open(&fixture).unwrap();
+        let ids: Vec<String> = (0..12).map(|i| format!("book-{i}")).collect();
+        let cancel = CancellationToken::new();
+        for mode in [Mode::Combined, Mode::Fulltext, Mode::Title] {
+            let live = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let res = run_lazy(
+                &ids,
+                |_| {
+                    let cur = live.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, std::sync::atomic::Ordering::SeqCst);
+                    let mut cloned = base.clone();
+                    cloned.attach_test_scope(std::sync::Arc::new(LeaseTracker {
+                        live: live.clone(),
+                    }));
+                    Ok(cloned)
+                },
+                "zzzxqnonexistenttoken9911",
+                mode,
+                (0, 20),
+                true,
+                &cancel,
+            )
+            .unwrap();
+            assert_eq!(res["hits"].as_array().unwrap().len(), 0);
+            assert_eq!(live.load(std::sync::atomic::Ordering::SeqCst), 0);
+            assert!(
+                peak.load(std::sync::atomic::Ordering::SeqCst) <= 4,
+                "peak live zero-hit archive handles exceeded worker bound: {}",
+                peak.load(std::sync::atomic::Ordering::SeqCst)
+            );
+        }
     }
 }

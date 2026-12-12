@@ -21,6 +21,80 @@ use tokio_util::sync::CancellationToken;
 use zimru::archive::PositionedInput;
 use zimru::{Archive as Zim, ArchiveLimits, ClusterReadLimits, Entry, Error as ZimError, Item};
 
+#[derive(Debug, Default)]
+struct ReaderGate {
+    locked: std::sync::Mutex<bool>,
+    ready: std::sync::Condvar,
+}
+
+struct ReaderGateGuard<'a>(&'a ReaderGate);
+
+impl Drop for ReaderGateGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut locked) = self.0.locked.lock() {
+            *locked = false;
+            self.0.ready.notify_one();
+        }
+    }
+}
+
+impl ReaderGate {
+    #[cfg(test)]
+    fn lock(&self) -> Result<ReaderGateGuard<'_>, String> {
+        self.acquire(None)
+    }
+
+    fn acquire_with(
+        &self,
+        reason: &str,
+        stopped: impl Fn() -> bool,
+    ) -> Result<ReaderGateGuard<'_>, String> {
+        let unavailable = || "Archive reader unavailable. Reopen the archive.".to_string();
+        let mut locked = self.locked.lock().map_err(|_| unavailable())?;
+        loop {
+            if stopped() {
+                if !*locked {
+                    self.ready.notify_one();
+                }
+                return Err(reason.into());
+            }
+            if !*locked {
+                *locked = true;
+                return Ok(ReaderGateGuard(self));
+            }
+            let (next, _) = self
+                .ready
+                .wait_timeout(locked, std::time::Duration::from_millis(2))
+                .map_err(|_| unavailable())?;
+            locked = next;
+        }
+    }
+
+    fn acquire(
+        &self,
+        cancel: Option<(&CancellationToken, &'static str)>,
+    ) -> Result<ReaderGateGuard<'_>, String> {
+        match cancel {
+            None => {
+                let unavailable = || "Archive reader unavailable. Reopen the archive.".to_string();
+                let mut locked = self.locked.lock().map_err(|_| unavailable())?;
+                while *locked {
+                    locked = self.ready.wait(locked).map_err(|_| unavailable())?;
+                }
+                *locked = true;
+                Ok(ReaderGateGuard(self))
+            }
+            Some((token, reason)) => self.acquire_with(reason, || token.is_cancelled()),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum StreamSource {
+    Direct { file_offset: u64, size: u64 },
+    Blob(zimru::Blob),
+}
+
 /// Acquire the archive or search-cache lock, allowing synchronous workers to
 /// withdraw while queued. The uncontended path takes the lock immediately.
 pub(super) fn archive_lock<'a, T>(
@@ -641,6 +715,16 @@ impl RetainedItem<'_> {
         self.index
     }
 
+    pub(crate) fn stream_source(&self) -> StreamSource {
+        match &self.content {
+            ItemContent::Direct { file_offset, size } => StreamSource::Direct {
+                file_offset: *file_offset,
+                size: *size,
+            },
+            ItemContent::Blob(blob) => StreamSource::Blob(blob.clone()),
+        }
+    }
+
     /// Read an item range from the already-resolved payload, preserving the
     /// clamping and error semantics of [`item_range`].
     pub(crate) fn read_range(&self, offset: u64, length: u64) -> Result<Vec<u8>, String> {
@@ -876,7 +960,7 @@ pub struct Archive {
     search_reader: Arc<SearchReader>,
     archive: Zim,
     parts: Arc<Parts>,
-    read_lock: Arc<std::sync::Mutex<()>>,
+    read_lock: Arc<ReaderGate>,
     #[cfg(test)]
     lock_acquisitions: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(windows)]
@@ -1010,7 +1094,7 @@ impl Archive {
             search_reader: Arc::new(SearchReader::new(parts.clone(), archive.clone())),
             archive,
             parts,
-            read_lock: Arc::new(std::sync::Mutex::new(())),
+            read_lock: Arc::new(ReaderGate::default()),
             #[cfg(test)]
             lock_acquisitions: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             #[cfg(windows)]
@@ -1025,8 +1109,8 @@ impl Archive {
     fn lock_reader(
         &self,
         cancel: Option<(&CancellationToken, &'static str)>,
-    ) -> Result<std::sync::MutexGuard<'_, ()>, String> {
-        let guard = archive_lock(&self.read_lock, cancel)?;
+    ) -> Result<ReaderGateGuard<'_>, String> {
+        let guard = self.read_lock.acquire(cancel)?;
         #[cfg(test)]
         self.lock_acquisitions
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1037,6 +1121,11 @@ impl Archive {
     pub(crate) fn lock_acquisitions(&self) -> u64 {
         self.lock_acquisitions
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attach_test_scope(&mut self, scope: Arc<dyn std::fmt::Debug + Send + Sync>) {
+        self._scope = Some(scope);
     }
 
     fn with_unchanged<T>(
@@ -1147,6 +1236,65 @@ impl Archive {
     ///
     /// The lock wait observes `cancel`, so reader retirement can withdraw a
     /// queued streaming read.
+    /// Read a continuation chunk from an already-resolved [`StreamSource`]
+    /// without re-acquiring the decoder lock or re-decompressing compressed
+    /// clusters, while still verifying retained archive file identity and bounds.
+    pub(crate) fn read_stream_chunk(
+        &self,
+        source: &StreamSource,
+        offset: u64,
+        length: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>, String> {
+        if cancel.is_cancelled() {
+            return Err("Reading stopped. Reload the article".into());
+        }
+        if length > MAX_READ_LENGTH {
+            return Err("Archive read exceeds 16 MiB range limit; use successive ranges".into());
+        }
+        self.parts.unchanged()?;
+        let out = match source {
+            StreamSource::Blob(blob) => {
+                let start = usize::try_from(offset)
+                    .ok()
+                    .filter(|n| *n <= blob.data().len())
+                    .ok_or("Invalid archive argument: Archive read offset exceeds item size")?;
+                let count = (length as usize).min(blob.data().len() - start);
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(count)
+                    .map_err(|_| "Unable to allocate archive range")?;
+                bytes.extend_from_slice(&blob.data()[start..start + count]);
+                bytes
+            }
+            StreamSource::Direct { file_offset, size } => {
+                let remaining = size.checked_sub(offset).ok_or(
+                    "Invalid archive argument: Archive read offset exceeds item size",
+                )?;
+                let count = remaining.min(length) as usize;
+                let mut bytes = Vec::new();
+                bytes
+                    .try_reserve_exact(count)
+                    .map_err(|_| "Unable to allocate archive range")?;
+                bytes.resize(count, 0);
+                let at = file_offset
+                    .checked_add(offset)
+                    .ok_or("Archive item offset overflow")?;
+                if self
+                    .archive
+                    .read_at(at, &mut bytes)
+                    .map_err(archive_error)?
+                    != count
+                {
+                    return Err(format!("{MALFORMED_ARCHIVE}: Truncated archive item range"));
+                }
+                bytes
+            }
+        };
+        self.parts.unchanged()?;
+        Ok(out)
+    }
+
     pub(crate) fn read_index_cancellable(
         &self,
         index: u32,
@@ -1301,7 +1449,7 @@ impl Archive {
     pub(crate) fn spelling_titles(
         &self, offset: u32, limit: u32, cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<TitleBatch, String> {
-        let _guard = interruptible_lock(&self.read_lock, "Spelling indexing cancelled", ||
+        let _guard = self.read_lock.acquire_with("Spelling indexing cancelled", ||
             cancel.load(std::sync::atomic::Ordering::Acquire))?;
         self.with_retained_parts(|z| crate::archive_metadata::title_batch(z, offset, limit))
     }
@@ -2064,5 +2212,50 @@ mod tests {
         let message = archive_open_error(&path, "Native archive error: libzim internal detail");
         assert_eq!(message, ARCHIVE_OPEN_FAILED);
         assert!(!message.contains("libzim"));
+    }
+
+    #[test]
+    fn reader_gate_forwards_wakeup_when_cancelled_waiter_aborts() {
+        // Repeat several rounds so Condvar queue ordering deterministically hits
+        // the cancelled waiter before the non-cancellable waiter.
+        for _ in 0..16 {
+            let gate = Arc::new(ReaderGate::default());
+            let holder = gate.lock().unwrap();
+            let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+            let gate_c = gate.clone();
+            let cancel_c = cancelled.clone();
+            let (c_entered_tx, c_entered_rx) = std::sync::mpsc::channel();
+            let waiter_c = std::thread::spawn(move || {
+                let first_poll = std::sync::atomic::AtomicBool::new(true);
+                gate_c
+                    .acquire_with("cancelled", || {
+                        if first_poll.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                            let _ = c_entered_tx.send(());
+                        }
+                        cancel_c.load(std::sync::atomic::Ordering::SeqCst)
+                    })
+                    .err()
+            });
+            c_entered_rx.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+
+            let gate_b = gate.clone();
+            let (b_done_tx, b_done_rx) = std::sync::mpsc::channel();
+            let waiter_b = std::thread::spawn(move || {
+                let _guard = gate_b.acquire(None).unwrap();
+                let _ = b_done_tx.send(());
+            });
+            std::thread::sleep(std::time::Duration::from_millis(1));
+
+            cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(holder);
+
+            assert_eq!(waiter_c.join().unwrap().as_deref(), Some("cancelled"));
+            b_done_rx
+                .recv_timeout(std::time::Duration::from_millis(250))
+                .expect("non-cancellable waiter must not lose Condvar wakeup baton");
+            waiter_b.join().unwrap();
+        }
     }
 }

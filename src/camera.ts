@@ -3,7 +3,7 @@
 // capture session that opened it is live, takes one photo, hands it to the app
 // and closes. Archive pages never reach this window.
 import { invoke } from "@tauri-apps/api/core";
-import { setLocale, t, whenLocaleReady, localeDirection } from "./i18n";
+import { getLocale, setLocale, t, whenLocaleReady, localeDirection } from "./i18n";
 
 const params = new URLSearchParams(location.search);
 const token = params.get("token") ?? "";
@@ -36,8 +36,14 @@ function say(text: string) {
 
 function failure(error: unknown): string {
   const name = error instanceof DOMException ? error.name : "";
-  if (name === "NotAllowedError" || name === "SecurityError")
-    return t("Kiwix cannot use the camera. In Windows Settings, open Privacy & security › Camera and allow desktop apps to use it.");
+  if (name === "NotAllowedError" || name === "SecurityError") {
+    const agent = `${navigator.platform ?? ""} ${navigator.userAgent ?? ""}`;
+    if (/Mac/i.test(agent))
+      return t("Kiwix cannot use the camera. In macOS System Settings, open Privacy & Security › Camera and allow Kiwix to use it.");
+    if (/Win/i.test(agent))
+      return t("Kiwix cannot use the camera. In Windows Settings, open Privacy & security › Camera and allow desktop apps to use it.");
+    return t("Kiwix cannot use the camera. Check your system camera permissions and allow Kiwix to use it.");
+  }
   if (name === "NotFoundError" || name === "OverconstrainedError")
     return t("No camera was found. Cancel and choose a file instead.");
   if (name === "NotReadableError")
@@ -153,7 +159,7 @@ void whenLocaleReady().then(() => localeSelected, (error) => {
   return false;
 }).then((localized) => {
   if (localized) {
-    document.documentElement.lang = params.get("locale") || document.documentElement.lang;
+    document.documentElement.lang = getLocale() || document.documentElement.lang;
     document.documentElement.dir = localeDirection();
   }
   document.title = t("Kiwix — Camera");

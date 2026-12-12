@@ -412,6 +412,17 @@ impl axum::serve::Listener for SharingListener {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PeerAddr(SocketAddr);
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, SharingListener>>
+    for PeerAddr
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, SharingListener>) -> Self {
+        Self(*stream.remote_addr())
+    }
+}
+
 /// The index just past an HTTP/1 request head terminator, tolerating a bare
 /// line feed so a hand-written client is not misclassified.
 fn request_head_end(head: &[u8]) -> Option<usize> {
@@ -1422,32 +1433,76 @@ struct LibraryIndex {
     session: Arc<SharingSession>,
 }
 
+const MAX_PIN_CLIENT_BUCKETS: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinClientKey {
+    V4([u8; 4]),
+    V6Prefix([u8; 8]),
+}
+
+impl PinClientKey {
+    fn from_ip(ip: IpAddr) -> Self {
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => Self::V4(v4.octets()),
+            IpAddr::V6(v6) => {
+                let octets = v6.octets();
+                let mut prefix = [0u8; 8];
+                prefix.copy_from_slice(&octets[..8]);
+                Self::V6Prefix(prefix)
+            }
+        }
+    }
+}
+
 struct SharingSession {
     id: String,
     pin_hash: Option<[u8; 32]>,
     attempts: Mutex<PinAttempts>,
+    peer_attempts: Mutex<VecDeque<(PinClientKey, PinAttempts)>>,
     selected: Option<HashMap<String, Book>>,
 }
 
 /// One protected session's failed-PIN budget. A spent budget locks the form for
 /// an escalating window instead of resetting on a fixed timer, and a successful
 /// unlock restores the initial budget.
-struct PinAttempts { next: Instant, remaining: usize, lockout: Duration }
+struct PinAttempts {
+    next: Instant,
+    active_until: Instant,
+    remaining: usize,
+    lockout: Duration,
+}
 impl PinAttempts {
-    fn new() -> Self { Self { next: Instant::now(), remaining: PIN_ATTEMPTS, lockout: PIN_WINDOW } }
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            next: now,
+            active_until: now,
+            remaining: PIN_ATTEMPTS,
+            lockout: PIN_WINDOW,
+        }
+    }
     fn attempt(&mut self) -> bool {
         let now = Instant::now();
-        if now < self.next { return false; }
+        if now < self.next {
+            return false;
+        }
         if self.remaining == 0 {
             // The previous budget is spent: escalate before refilling it.
             self.lockout = (self.lockout * 2).min(PIN_LOCKOUT_MAX);
             self.remaining = PIN_ATTEMPTS;
         }
         self.remaining -= 1;
-        if self.remaining == 0 { self.next = now + self.lockout; }
+        if self.remaining == 0 {
+            self.next = now + self.lockout;
+        }
+        // Keep failed-attempt history non-evictable across at least one full lockout window.
+        self.active_until = self.next.max(now) + self.lockout;
         true
     }
-    fn succeeded(&mut self) { *self = Self::new(); }
+    fn succeeded(&mut self) {
+        *self = Self::new();
+    }
     fn retry_after(&self) -> u64 {
         let millis = self.next.saturating_duration_since(Instant::now()).as_millis();
         u64::try_from(millis.div_ceil(1000)).unwrap_or(u64::MAX).max(1)
@@ -1462,7 +1517,13 @@ impl SharingSession {
         }
         let id = Uuid::new_v4().simple().to_string();
         let pin_hash = pin.map(|pin| Self::hash_pin(&id, pin));
-        Ok(Self { id, pin_hash, attempts: Mutex::new(PinAttempts::new()), selected })
+        Ok(Self {
+            id,
+            pin_hash,
+            attempts: Mutex::new(PinAttempts::new()),
+            peer_attempts: Mutex::new(VecDeque::new()),
+            selected,
+        })
     }
 
     fn hash_pin(id: &str, pin: &str) -> [u8; 32] {
@@ -1478,18 +1539,78 @@ impl SharingSession {
         if self.locked() { "Protected library" } else { "Shared library" }
     }
 
-    fn attempt(&self) -> bool {
-        let mut attempts = self.attempts.lock().unwrap_or_else(|error| error.into_inner());
-        attempts.attempt()
+    fn attempt_for(&self, peer: Option<IpAddr>) -> bool {
+        let Some(ip) = peer else {
+            let mut attempts = self.attempts.lock().unwrap_or_else(|error| error.into_inner());
+            return attempts.attempt();
+        };
+        let key = PinClientKey::from_ip(ip);
+        let mut peers = self
+            .peer_attempts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(pos) = peers.iter().position(|(existing, _)| *existing == key) {
+            let mut entry = peers.remove(pos).expect("checked index");
+            let out = entry.1.attempt();
+            peers.push_back(entry);
+            return out;
+        }
+        let now = Instant::now();
+        if peers.len() >= MAX_PIN_CLIENT_BUCKETS {
+            // Evict only expired records; never let an attacker rotate >256 IPs to
+            // displace active failed-attempt or lockout records.
+            let Some(expired_pos) = peers.iter().position(|(_, bucket)| now >= bucket.active_until) else {
+                return false;
+            };
+            peers.remove(expired_pos);
+        }
+        let mut bucket = PinAttempts::new();
+        let out = bucket.attempt();
+        peers.push_back((key, bucket));
+        out
     }
 
-    fn succeeded(&self) {
-        let mut attempts = self.attempts.lock().unwrap_or_else(|error| error.into_inner());
-        attempts.succeeded();
+    fn succeeded_for(&self, peer: Option<IpAddr>) {
+        let Some(ip) = peer else {
+            let mut attempts = self.attempts.lock().unwrap_or_else(|error| error.into_inner());
+            attempts.succeeded();
+            return;
+        };
+        let key = PinClientKey::from_ip(ip);
+        let mut peers = self
+            .peer_attempts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(pos) = peers.iter().position(|(existing, _)| *existing == key) {
+            peers.remove(pos);
+        }
     }
 
-    fn retry_after(&self) -> u64 {
-        self.attempts.lock().unwrap_or_else(|error| error.into_inner()).retry_after()
+    fn retry_after_for(&self, peer: Option<IpAddr>) -> u64 {
+        let Some(ip) = peer else {
+            let attempts = self.attempts.lock().unwrap_or_else(|error| error.into_inner());
+            return attempts.retry_after();
+        };
+        let key = PinClientKey::from_ip(ip);
+        let peers = self
+            .peer_attempts
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some((_, bucket)) = peers.iter().find(|(existing, _)| *existing == key) {
+            return bucket.retry_after();
+        }
+        let now = Instant::now();
+        if peers.len() >= MAX_PIN_CLIENT_BUCKETS {
+            return peers
+                .iter()
+                .map(|(_, bucket)| {
+                    let millis = bucket.active_until.saturating_duration_since(now).as_millis();
+                    u64::try_from(millis.div_ceil(1000)).unwrap_or(u64::MAX).max(1)
+                })
+                .min()
+                .unwrap_or(1);
+        }
+        1
     }
 
     fn authenticates(&self, pin: Option<&str>) -> bool {
@@ -1718,16 +1839,20 @@ impl SharingServer {
             cancellation: cancellation.clone(),
             library: library_index,
         };
-        let router = Router::new().fallback(any(index_request)).with_state(index);
+        let router = Router::new().fallback(any(index_socket_request)).with_state(index);
         let listener = SharingListener {
             listener: index_listener,
             cancellation: cancellation.clone(),
         };
         let stopped = cancellation.clone();
         servers.push(tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stopped.cancelled())
-                .await.map_err(|error| format!("Sharing listener failed: {error}"))
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<PeerAddr>(),
+            )
+            .with_graceful_shutdown(stopped.cancelled())
+            .await
+            .map_err(|error| format!("Sharing listener failed: {error}"))
         }));
         let urls: Vec<_> = hosts
             .iter()
@@ -1805,17 +1930,20 @@ impl SharingServer {
             cancellation: cancellation.clone(),
             session: session.clone(),
         };
-        let router = Router::new().fallback(any(library_request)).with_state(index);
+        let router = Router::new().fallback(any(library_socket_request)).with_state(index);
         let listener = SharingListener {
             listener: index_listener,
             cancellation: cancellation.clone(),
         };
         let stopped = cancellation.clone();
         let handle = tokio::spawn(async move {
-            axum::serve(listener, router)
-                .with_graceful_shutdown(stopped.cancelled())
-                .await
-                .map_err(|error| format!("Library sharing listener failed: {error}"))
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<PeerAddr>(),
+            )
+            .with_graceful_shutdown(stopped.cancelled())
+            .await
+            .map_err(|error| format!("Library sharing listener failed: {error}"))
         });
         let urls: Vec<_> = hosts
             .iter()
@@ -2235,7 +2363,7 @@ fn bootstrap_page(state: &LibraryIndex, headers: &HeaderMap, status: StatusCode,
     response
 }
 
-async fn bootstrap_request(state: &LibraryIndex, method: Method, uri: &Uri, headers: &HeaderMap, body: Body) -> Response {
+async fn bootstrap_request(state: &LibraryIndex, peer: Option<IpAddr>, method: Method, uri: &Uri, headers: &HeaderMap, body: Body) -> Response {
     if uri.query().is_some() { return (StatusCode::BAD_REQUEST, "Unexpected bootstrap query").into_response(); }
     if method == Method::GET { return bootstrap_page(state, headers, StatusCode::OK, None); }
     if method != Method::POST { return deny(); }
@@ -2245,8 +2373,8 @@ async fn bootstrap_request(state: &LibraryIndex, method: Method, uri: &Uri, head
     let content_type = headers.get("content-type").and_then(|value| value.to_str().ok())
         .unwrap_or("application/json").split(';').next().unwrap_or("").trim();
     let browser_form = content_type == "application/x-www-form-urlencoded";
-    if state.session.locked() && !state.session.attempt() {
-        let retry = state.session.retry_after().to_string();
+    if state.session.locked() && !state.session.attempt_for(peer) {
+        let retry = state.session.retry_after_for(peer).to_string();
         const LOCKED_OUT: &str = "Too many PIN attempts; try again shortly";
         if browser_form {
             let mut response = bootstrap_page(state, headers, StatusCode::TOO_MANY_REQUESTS, Some(LOCKED_OUT));
@@ -2286,9 +2414,9 @@ async fn bootstrap_request(state: &LibraryIndex, method: Method, uri: &Uri, head
         }
         return deny();
     }
-    // A correct PIN restores the initial budget instead of carrying a lockout
+    // A correct PIN restores the client's budget instead of carrying a lockout
     // escalation into the rest of the session.
-    state.session.succeeded();
+    state.session.succeeded_for(peer);
     if state.cancellation.is_cancelled() { return deny(); }
     if browser_form {
         return Response::builder().status(StatusCode::SEE_OTHER)
@@ -2307,8 +2435,32 @@ async fn bootstrap_request(state: &LibraryIndex, method: Method, uri: &Uri, head
     }
 }
 
+async fn index_socket_request(
+    State(state): State<Index>,
+    axum::extract::ConnectInfo(PeerAddr(peer)): axum::extract::ConnectInfo<PeerAddr>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    index_request_from(state, Some(peer.ip()), method, uri, headers, body).await
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
 async fn index_request(
-    State(mut state): State<Index>,
+    State(state): State<Index>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    index_request_from(state, None, method, uri, headers, body).await
+}
+
+async fn index_request_from(
+    mut state: Index,
+    peer: Option<IpAddr>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -2319,12 +2471,12 @@ async fn index_request(
     };
     if state.cancellation.is_cancelled() || service_worker_request(&headers) { return deny(); }
     if uri.path() == format!("/nearby/{}", state.library.session.id) {
-        return bootstrap_request(&state.library, method, &uri, &headers, body).await;
+        return bootstrap_request(&state.library, peer, method, &uri, &headers, body).await;
     }
     let prefix = format!("/{}/", state.token);
     if let Some(rest) = uri.path().strip_prefix(&prefix) {
         if !rest.is_empty() && !matches!(rest, "reader" | "reader.js" | "search" | "suggest") {
-            return library_request(State(state.library), method, uri, headers, body).await;
+            return library_request_from(state.library, peer, method, uri, headers, body).await;
         }
     }
     let current = match scoped_books(&state.library) {
@@ -2595,8 +2747,31 @@ fn library_route(rest: &str) -> Option<LibraryRoute<'_>> {
     })
 }
 
+async fn library_socket_request(
+    State(state): State<LibraryIndex>,
+    axum::extract::ConnectInfo(PeerAddr(peer)): axum::extract::ConnectInfo<PeerAddr>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    library_request_from(state, Some(peer.ip()), method, uri, headers, body).await
+}
+
+#[cfg(test)]
 async fn library_request(
     State(state): State<LibraryIndex>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    library_request_from(state, None, method, uri, headers, body).await
+}
+
+async fn library_request_from(
+    state: LibraryIndex,
+    peer: Option<IpAddr>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -2609,9 +2784,9 @@ async fn library_request(
         || service_worker_request(&headers)
     {
         return deny();
-    }
+    };
     if uri.path() == format!("/nearby/{}", state.session.id) {
-        return bootstrap_request(&state, method, &uri, &headers, body).await;
+        return bootstrap_request(&state, peer, method, &uri, &headers, body).await;
     }
     if !matches!(method, Method::GET | Method::HEAD)
     {

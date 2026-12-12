@@ -378,8 +378,15 @@ export default function App() {
   const webSharingSequence = useRef(0);
   const [privateSyncIntent, setPrivateSyncIntent] = useState(0);
   const privateSyncSequence = useRef(0);
+  const [editionUpdatesIntent, setEditionUpdatesIntent] = useState(0);
+  const editionUpdatesSequence = useRef(0);
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
+  const [rovingTabId, setRovingTabId] = useState<string | null>(null);
+  const tabCloseButtons = useRef(new Map<string, HTMLButtonElement>());
+  useEffect(() => {
+    setRovingTabId(activeTab);
+  }, [activeTab]);
   const [closed, setClosed] = useState<Tab[]>([]);
   const [mobileTabsOpen, setMobileTabsOpen] = useState(false);
   const [readerChrome, setReaderChrome] = useState<{ owner: string; hidden: boolean } | null>(null);
@@ -3492,7 +3499,71 @@ export default function App() {
               </button>
             </div>
             <div className="tab-scroll">
-              {tabs.map((tab) => (
+              {(() => {
+                const focusableTabId = tabs.some((item) => item.id === rovingTabId)
+                  ? rovingTabId
+                  : tabs.some((item) => item.id === activeTab)
+                    ? activeTab
+                    : tabs[0]?.id;
+                const handleTabStripKey = (
+                  event: React.KeyboardEvent<HTMLButtonElement>,
+                  tabId: string,
+                  focusClose: boolean,
+                ) => {
+                  if (
+                    !event.isTrusted ||
+                    quitRequest.current ||
+                    document.querySelector("dialog[open]")
+                  )
+                    return;
+                  const session = latestSession.current;
+                  const position = session.tabs.findIndex(
+                    (item) => item.id === tabId,
+                  );
+                  if (position < 0) return;
+                  const isRtl =
+                    getComputedStyle(event.currentTarget).direction === "rtl";
+                  const horizontalStep =
+                    (event.key === "ArrowLeft") === isRtl ? 1 : -1;
+                  if (
+                    event.ctrlKey &&
+                    event.shiftKey &&
+                    !event.altKey &&
+                    !event.metaKey &&
+                    (event.key === "ArrowLeft" || event.key === "ArrowRight")
+                  ) {
+                    event.preventDefault();
+                    moveTab(tabId, horizontalStep);
+                    return;
+                  }
+                  if (event.ctrlKey || event.altKey || event.metaKey) return;
+                  const keys = mobileTabsOpen
+                    ? ["ArrowUp", "ArrowDown", "Home", "End"]
+                    : ["ArrowLeft", "ArrowRight", "Home", "End"];
+                  if (!keys.includes(event.key)) return;
+                  event.preventDefault();
+                  const step =
+                    event.key === "ArrowUp"
+                      ? -1
+                      : event.key === "ArrowDown"
+                        ? 1
+                        : horizontalStep;
+                  const destination =
+                    event.key === "Home"
+                      ? 0
+                      : event.key === "End"
+                        ? session.tabs.length - 1
+                        : (position + step + session.tabs.length) %
+                          session.tabs.length;
+                  const nextId = session.tabs[destination].id;
+                  setRovingTabId(nextId);
+                  const target = focusClose
+                    ? tabCloseButtons.current.get(nextId) ??
+                      tabButtons.current.get(nextId)
+                    : tabButtons.current.get(nextId);
+                  target?.focus();
+                };
+                return tabs.map((tab) => (
                 <div
                   key={tab.id}
                   className={`reader-tab ${activeTab === tab.id && pane === "reader" ? "active" : ""} ${tabDrop?.id === tab.id ? (tabDrop.after ? "tab-drop-after" : "tab-drop-before") : ""}`}
@@ -3575,6 +3646,8 @@ export default function App() {
                 >
                   <button
                     className="tab-select"
+                    tabIndex={mobileTabsOpen || tab.id === focusableTabId ? 0 : -1}
+                    onFocus={() => setRovingTabId(tab.id)}
                     ref={(button) => {
                       if (button) tabButtons.current.set(tab.id, button);
                       else tabButtons.current.delete(tab.id);
@@ -3600,55 +3673,7 @@ export default function App() {
                       setMobileTabsOpen(false);
                       selectTab(tab.id);
                     }}
-                    onKeyDown={(event) => {
-                      if (
-                        !event.isTrusted ||
-                        quitRequest.current ||
-                        document.querySelector("dialog[open]")
-                      )
-                        return;
-                      const session = latestSession.current;
-                      const position = session.tabs.findIndex(
-                        (item) => item.id === tab.id,
-                      );
-                      if (position < 0) return;
-                      const horizontalStep =
-                        (event.key === "ArrowLeft") ===
-                        (getComputedStyle(event.currentTarget).direction ===
-                          "rtl")
-                          ? 1
-                          : -1;
-                      if (
-                        event.ctrlKey &&
-                        event.shiftKey &&
-                        !event.altKey &&
-                        !event.metaKey &&
-                        (event.key === "ArrowLeft" ||
-                          event.key === "ArrowRight")
-                      ) {
-                        event.preventDefault();
-                        moveTab(tab.id, horizontalStep);
-                      } else if (
-                        !event.ctrlKey &&
-                        !event.altKey &&
-                        !event.metaKey &&
-                        ["ArrowLeft", "ArrowRight", "Home", "End"].includes(
-                          event.key,
-                        )
-                      ) {
-                        event.preventDefault();
-                        const destination =
-                          event.key === "Home"
-                            ? 0
-                            : event.key === "End"
-                              ? session.tabs.length - 1
-                              : (position +
-                                  horizontalStep +
-                                  session.tabs.length) %
-                                session.tabs.length;
-                        selectTab(session.tabs[destination].id, true);
-                      }
-                    }}
+                    onKeyDown={(event) => handleTabStripKey(event, tab.id, false)}
                     aria-current={
                       activeTab === tab.id && pane === "reader"
                         ? "page"
@@ -3660,6 +3685,13 @@ export default function App() {
                   </button>
                   <button
                     className="tab-close"
+                    tabIndex={mobileTabsOpen || tab.id === focusableTabId ? 0 : -1}
+                    onFocus={() => setRovingTabId(tab.id)}
+                    ref={(button) => {
+                      if (button) tabCloseButtons.current.set(tab.id, button);
+                      else tabCloseButtons.current.delete(tab.id);
+                    }}
+                    onKeyDown={(event) => handleTabStripKey(event, tab.id, true)}
                     onClick={() => closeTab(tab.id)}
                     aria-label={t("Close {title}", {
                       title: tab.title || t("New tab"),
@@ -3668,7 +3700,8 @@ export default function App() {
                     <X size={13} />
                   </button>
                 </div>
-              ))}
+              ));
+              })()}
             </div>
             <button
               className="icon-button"
@@ -3842,6 +3875,10 @@ export default function App() {
                         scroll: 0,
                       })
                     }
+                    onManageEditions={() => {
+                      setEditionUpdatesIntent(++editionUpdatesSequence.current);
+                      setPane("settings");
+                    }}
                   />
                 )}
                 {pane === "downloads" && (
@@ -3950,6 +3987,9 @@ export default function App() {
                     webSharingIntent={webSharingIntent}
                     onWebSharingShown={() => setWebSharingIntent((current) =>
                       current === webSharingIntent ? 0 : current)}
+                    editionUpdatesIntent={editionUpdatesIntent}
+                    onEditionUpdatesShown={() => setEditionUpdatesIntent((current) =>
+                      current === editionUpdatesIntent ? 0 : current)}
                     onRefresh={refresh}
                     onError={onError}
                     onDownload={focusDownload}
@@ -4123,6 +4163,10 @@ export default function App() {
               history={snapshot.history}
               onSelectTab={selectTab}
               onOpen={open}
+              onFullSearch={(query) => {
+                requestLibrarySearch(query);
+                setGlobalSearch(false);
+              }}
               onClose={() => setGlobalSearch(false)}
             />
           </Suspense>

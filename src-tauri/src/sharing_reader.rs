@@ -18,33 +18,28 @@ impl Scope {
     }
     fn search(&self, query: &Query, suggest: bool, cancel: &CancellationToken) -> Result<Value, String> {
         search::check_cancel(cancel)?;
-        let execute = |ids: Vec<String>, open: &mut dyn FnMut(usize) -> Result<Archive, String>| {
+        let execute = |ids: Vec<String>, open: &(dyn Fn(usize) -> Result<Archive, String> + Sync)| {
             let prefix = query.q.trim();
             if suggest {
                 // Open only the archives visited by this continuation. Warming
                 // the whole library on each keystroke churns its bounded cache.
                 return search::suggest(&ids, prefix, query.token.as_deref(), 20, cancel, |index, _| open(index));
             }
-            let mut archives = Vec::with_capacity(ids.len());
-            for (index, id) in ids.into_iter().enumerate() {
-                search::check_cancel(cancel)?;
-                archives.push((id, open(index)));
-            }
-            search::run(archives, prefix, query.mode, query.offset, 20, true, cancel)
+            search::run_lazy(&ids, open, prefix, query.mode, (query.offset, 20), true, cancel)
         };
         match self {
             Self::Selected(s) => {
                 let entries: Vec<_> = s.entries.iter().filter(|b| query.book.is_empty() || query.book == b.id).collect();
                 if !query.book.is_empty() && entries.is_empty() { return Err("Archive is not shared".into()); }
                 let ids = entries.iter().map(|b| b.id.clone()).collect();
-                execute(ids, &mut |index| {
+                execute(ids, &|index| {
                     entries[index].archive.upgrade().map(|a| (*a).clone()).ok_or_else(|| "Archive is no longer shared".into())
                 })
             }
             Self::Library(s) => {
                 let books = if query.book.is_empty() { available_books(s)? } else { vec![available_book(s, &query.book)?] };
                 let ids = books.iter().map(|b| b.metadata.id.clone()).collect();
-                execute(ids, &mut |index| library_archive_record(s, &books[index]).map(|a| (*a).clone()).map_err(|e| e.message))
+                execute(ids, &|index| library_archive_record(s, &books[index]).map(|a| (*a).clone()).map_err(|e| e.message))
             }
         }
     }

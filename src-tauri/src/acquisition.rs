@@ -45,7 +45,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufWriter};
 use tokio::sync::{watch, OnceCell, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::io::StreamReader;
-use unicode_normalization::UnicodeNormalization;
 use url::Url;
 use uuid::Uuid;
 
@@ -733,124 +732,13 @@ impl MonitoredPathClaims {
     }
 }
 
-/// The lexical identity `store::acquisition_paths_equal(path, other, "")`
-/// compares: a root class plus the normalized component sequence, each folded
-/// to its NFD full case fold. These helpers are deliberately private copies of
-/// the `store.rs` normalization; `monitored_path_key_matches_the_store_comparison`
-/// pins them to the authoritative comparison.
-#[derive(PartialEq, Eq, Hash)]
-struct MonitoredPathKey {
-    root: MonitoredPathRoot,
-    components: Vec<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum MonitoredPathRoot {
-    Relative,
-    Unix,
-    Drive(u8),
-    Unc,
-}
+/// Shared lexical identity from `store::acquisition_path_key`, pinned to
+/// `store::acquisition_paths_equal(path, other, "")` by
+/// `monitored_path_key_matches_the_store_comparison`.
+type MonitoredPathKey = crate::store::AcquisitionPathKey;
 
 fn monitored_path_key(path: &str) -> MonitoredPathKey {
-    let (root, tail, verbatim) = monitored_path_root(path);
-    // Every comparison against a claim uses an empty working directory, so an
-    // absolute path has no base components to prepend and a relative one only
-    // keeps its root class.
-    let win32 = cfg!(windows)
-        || matches!(root, MonitoredPathRoot::Drive(_) | MonitoredPathRoot::Unc)
-        || path.contains('\\');
-    let components = monitored_path_components(tail, !verbatim && win32)
-        .map(monitored_component_key)
-        .collect();
-    MonitoredPathKey { root, components }
-}
-
-/// Purely lexical, matching `store::acquisition_path_root` byte for byte.
-fn monitored_path_root(path: &str) -> (MonitoredPathRoot, &str, bool) {
-    let separator = |byte| byte == b'/' || byte == b'\\';
-    let bytes = path.as_bytes();
-    let verbatim = bytes.starts_with(br"\\?\");
-    let device = bytes.len() >= 4
-        && separator(bytes[0])
-        && separator(bytes[1])
-        && matches!(bytes[2], b'?' | b'.')
-        && separator(bytes[3]);
-    let path = if device {
-        let path = &path[4..];
-        if path.len() >= 4
-            && path.as_bytes()[..3].eq_ignore_ascii_case(b"UNC")
-            && separator(path.as_bytes()[3])
-        {
-            return (MonitoredPathRoot::Unc, &path[4..], verbatim);
-        }
-        path
-    } else {
-        path
-    };
-    let bytes = path.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && separator(bytes[2])
-    {
-        return (
-            MonitoredPathRoot::Drive(bytes[0].to_ascii_lowercase()),
-            &path[3..],
-            verbatim,
-        );
-    }
-    if bytes.len() >= 2
-        && separator(bytes[0])
-        && separator(bytes[1])
-        && (cfg!(windows) || bytes[0] == b'\\' || bytes[1] == b'\\')
-    {
-        (MonitoredPathRoot::Unc, &path[2..], verbatim)
-    } else if bytes.first().copied().is_some_and(separator) {
-        (MonitoredPathRoot::Unix, &path[1..], verbatim)
-    } else {
-        (MonitoredPathRoot::Relative, path, verbatim)
-    }
-}
-
-fn monitored_component(component: &str, trim: bool, final_component: bool) -> &str {
-    if !trim || matches!(component, "." | "..") {
-        component
-    } else if final_component {
-        component.trim_end_matches(['.', ' '])
-    } else if !component.ends_with("..") {
-        component.strip_suffix('.').unwrap_or(component)
-    } else {
-        component
-    }
-}
-
-fn monitored_path_components(tail: &str, trim: bool) -> impl Iterator<Item = &str> {
-    // The empty working directory contributes no base components, so only the
-    // tail's reverse order matters for `.`/`..` folding.
-    let mut parents = 0usize;
-    tail.rsplit(['/', '\\'])
-        .enumerate()
-        .map(move |(index, component)| monitored_component(component, trim, index == 0))
-        .filter(move |component| match *component {
-            "" | "." => false,
-            ".." => {
-                parents = parents.saturating_add(1);
-                false
-            }
-            _ if parents != 0 => {
-                parents -= 1;
-                false
-            }
-            _ => true,
-        })
-}
-
-fn monitored_component_key(component: &str) -> String {
-    // ASCII is NFD-stable and folds to its lowercase, exactly like the
-    // both-ASCII branch of `store::folded_nfd_eq`.
-    if component.is_ascii() {
-        return component.to_ascii_lowercase();
-    }
-    let nfd: String = component.nfd().collect();
-    crate::casefold::fold(&nfd).nfd().collect()
+    crate::store::acquisition_path_key(path)
 }
 
 fn monitored_path_text(path: &Path) -> Result<&str, String> {

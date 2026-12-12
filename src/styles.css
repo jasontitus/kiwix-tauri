@@ -943,7 +943,7 @@ button.book-title {
   gap: 12px;
   margin-block-end: 16px;
   padding: 14px 16px;
-  border-color: var(--border);
+  border-color: var(--line);
 }
 .speech-prompt > div:first-child {
   flex: 1 1 240px;

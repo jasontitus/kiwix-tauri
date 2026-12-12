@@ -346,7 +346,7 @@ dependencies = [
 [[package]]
 name = "zimfile-xapian"
 version = "0.1.0"
-source = "git+https://github.com/jasontitus/zimru-xapian.git?rev=da3221d79734dab7e7e3415af1bb3454f8608250#da3221d79734dab7e7e3415af1bb3454f8608250"
+source = "git+https://github.com/jasontitus/zimru-xapian.git?rev=6c67c67e211dc8ef75c538e71220625b087b61d3#6c67c67e211dc8ef75c538e71220625b087b61d3"
 dependencies = [
  "miniz_oxide",
  "rust-stemmers",
@@ -355,7 +355,7 @@ dependencies = [
 [[package]]
 name = "zimru"
 version = "0.1.0"
-source = "git+https://github.com/jasontitus/zimru.git?rev=cbafcb41da64c390c7889b122c677f23bcde8dc5#cbafcb41da64c390c7889b122c677f23bcde8dc5"
+source = "git+https://github.com/jasontitus/zimru.git?rev=e63528cd537fb189bb279661a393cc0823572b21#e63528cd537fb189bb279661a393cc0823572b21"
 dependencies = [
  "chksum-hash-sha2-256",
  "crc",
@@ -373,4 +373,4 @@ version = "1.0.23"
 [[package]]
 name = "zstd-rs"
 version = "0.1.0"
-source = "git+https://github.com/jasontitus/zimru.git?rev=cbafcb41da64c390c7889b122c677f23bcde8dc5#cbafcb41da64c390c7889b122c677f23bcde8dc5"
+source = "git+https://github.com/jasontitus/zimru.git?rev=e63528cd537fb189bb279661a393cc0823572b21#e63528cd537fb189bb279661a393cc0823572b21"

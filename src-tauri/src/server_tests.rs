@@ -937,6 +937,32 @@ async fn ranged_resource_is_served_from_one_reader_lock_acquisition() {
 }
 
 #[tokio::test]
+async fn multi_megabyte_media_stream_acquires_reader_lock_only_once() {
+    let fixture = ReaderFixture::start().await;
+    let size = fixture.archive.entry(MEDIA_PATH).unwrap().size;
+    assert!(size > 2 * 1024 * 1024, "fixture media spans multiple RAW_CHUNK slices");
+    let expected = fixture.archive.read(MEDIA_PATH, 0, size).unwrap();
+    let before = fixture.archive.lock_acquisitions();
+    let response = fetch(
+        fixture.port,
+        &fixture.host,
+        "GET",
+        &fixture.url(MEDIA_PATH),
+        &[],
+    )
+    .await;
+    let acquisitions = fixture.archive.lock_acquisitions() - before;
+    fixture.shutdown().await;
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body.len(), size as usize);
+    assert_eq!(response.body, expected);
+    assert_eq!(
+        acquisitions, 1,
+        "streaming >2 MiB across multiple RAW_CHUNK slices must acquire the decoder lock only once"
+    );
+}
+
+#[tokio::test]
 async fn malformed_archive_media_type_still_serves_ranged_bytes() {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media.zim");
     let mut archive = std::fs::read(source).unwrap();

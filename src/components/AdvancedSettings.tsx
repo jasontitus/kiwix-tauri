@@ -31,6 +31,8 @@ import { AgentConnectorSettings } from "./AgentConnectorSettings";
 interface Props {
   settings: Settings;
   books: Book[];
+  editionUpdatesIntent?: number;
+  onEditionUpdatesShown?: () => void;
   onError: (error: unknown) => void;
   onRefresh: () => void;
   onDownload: (target: DownloadTarget, admission: DownloadAdmission) => void;
@@ -38,11 +40,15 @@ interface Props {
 export default function AdvancedSettings({
   settings,
   books,
+  editionUpdatesIntent = 0,
+  onEditionUpdatesShown,
   onError,
   onRefresh,
   onDownload,
 }: Props) {
   const integrity = useIntegritySnapshot(settings.privateMode, settings.readOnly, onError);
+  const updatesDisclosure = useRef<HTMLDetailsElement>(null);
+  const consumedEditionUpdatesIntent = useRef(0);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [migration, setMigration] = useState<{
@@ -72,6 +78,18 @@ export default function AdvancedSettings({
     editionAlive.current = true;
     return () => { editionAlive.current = false; editionRequest.current++; };
   }, []);
+  useEffect(() => {
+    if (!editionUpdatesIntent || consumedEditionUpdatesIntent.current === editionUpdatesIntent) return;
+    const disclosure = updatesDisclosure.current;
+    if (!disclosure) return;
+    consumedEditionUpdatesIntent.current = editionUpdatesIntent;
+    setUpdatesOpen(true);
+    disclosure.open = true;
+    const summary = disclosure.querySelector("summary");
+    summary?.focus({ preventScroll: true });
+    summary?.scrollIntoView({ block: "start" });
+    onEditionUpdatesShown?.();
+  }, [editionUpdatesIntent, onEditionUpdatesShown]);
   const catalogSources = JSON.stringify(settings.opdsSources);
   useEffect(() => {
     editionRequest.current++;
@@ -496,6 +514,7 @@ export default function AdvancedSettings({
         </button>
       </details>
       <details
+        ref={updatesDisclosure}
         className="settings-section panel secondary-controls"
         open={updatesOpen || checkingUpdates || bulkActive}
         aria-busy={checkingUpdates || bulkActive}

@@ -1404,6 +1404,7 @@ enum RawPlan {
         length: u64,
         content_range: Option<String>,
         first: Vec<u8>,
+        stream_source: Option<crate::archive::StreamSource>,
     },
 }
 
@@ -1460,6 +1461,8 @@ fn raw_plan(
         }
         first
     };
+    let stream_source = (*method != Method::HEAD && length > first.len() as u64)
+        .then(|| reader.stream_source());
     Ok(RawPlan::Body {
         etag,
         status,
@@ -1467,6 +1470,7 @@ fn raw_plan(
         length,
         content_range,
         first,
+        stream_source,
     })
 }
 
@@ -1477,7 +1481,7 @@ fn raw_response(
     method: Method,
     plan: RawPlan,
 ) -> Response {
-    let (etag, status, start, length, content_range, first) = match plan {
+    let (etag, status, start, length, content_range, first, stream_source) = match plan {
         RawPlan::NotModified { etag } => return not_modified(&etag),
         RawPlan::Unsatisfiable { size } => {
             return Response::builder()
@@ -1493,7 +1497,8 @@ fn raw_response(
             length,
             content_range,
             first,
-        } => (etag, status, start, length, content_range, first),
+            stream_source,
+        } => (etag, status, start, length, content_range, first, stream_source),
     };
     let mime = if entry.mime.starts_with("text/") && !entry.mime.contains("charset=") {
         format!("{}; charset=utf-8", entry.mime)
@@ -1513,15 +1518,16 @@ fn raw_response(
                 state.id.clone(),
                 state.installation_id.clone(),
                 index,
+                stream_source,
                 start + consumed,
                 length - consumed,
                 prefix,
             ),
-            |(archive, workers, cancellation, archive_id, installation_id, index, offset, remaining, prefix)| async move {
+            |(archive, workers, cancellation, archive_id, installation_id, index, stream_source, offset, remaining, prefix)| async move {
                 if let Some(bytes) = prefix {
                     return Ok::<_, std::io::Error>(Some((
                         bytes,
-                        (archive, workers, cancellation, archive_id, installation_id, index, offset, remaining, None),
+                        (archive, workers, cancellation, archive_id, installation_id, index, stream_source, offset, remaining, None),
                     )));
                 }
                 if remaining == 0 {
@@ -1530,15 +1536,18 @@ fn raw_response(
                 let count = remaining.min(RAW_CHUNK);
                 let a = archive.clone();
                 let cancel = cancellation.clone();
+                let source = stream_source.clone();
                 let bytes = tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => {
                         return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "Reading stopped. Reload the article"));
                     }
                     bytes = workers.run_for(&archive_id, &installation_id, "read_resource", move || {
-                        a.upgrade()
-                            .ok_or("Reading stopped. Reload the article")?
-                            .read_index_cancellable(index, offset, count, &cancel)
+                        let archive = a.upgrade().ok_or("Reading stopped. Reload the article")?;
+                        match source {
+                            Some(source) => archive.read_stream_chunk(&source, offset, count, &cancel),
+                            None => archive.read_index_cancellable(index, offset, count, &cancel),
+                        }
                     }) => {
                         bytes.map_err(io::Error::other)?
                     }
@@ -1548,7 +1557,7 @@ fn raw_response(
                 }
                 Ok(Some((
                     bytes,
-                    (archive, workers, cancellation, archive_id, installation_id, index, offset + count, remaining - count, None),
+                    (archive, workers, cancellation, archive_id, installation_id, index, stream_source, offset + count, remaining - count, None),
                 )))
             },
         );

@@ -59,6 +59,16 @@ function detachRowListeners() {
   unsubscribePreferences = undefined;
 }
 
+function insideHorizontalScroller(target: Element, boundary: HTMLElement): boolean {
+  for (let node: Element | null = target; node && node !== boundary; node = node.parentElement) {
+    if (node instanceof HTMLElement && node.scrollWidth > node.clientWidth + 1) {
+      const overflowX = getComputedStyle(node).overflowX;
+      if (overflowX === "auto" || overflowX === "scroll") return true;
+    }
+  }
+  return false;
+}
+
 /** Swiping only reveals an explicit action; it never performs that action. */
 export function SwipeRow({ children, actionLabel, onAction, disabled = false, className = "" }: {
   children: ReactNode;
@@ -150,8 +160,11 @@ export function SwipeRow({ children, actionLabel, onAction, disabled = false, cl
       style={{ "--swipe-offset": `${-direction * distance}px` } as CSSProperties}
       onPointerDown={(event) => {
         if (disabled || !event.isPrimary || event.button !== 0 ||
+          (event.pointerType === "touch" && typeof window !== "undefined" && window.innerWidth > 0 &&
+            (event.clientX < 24 || event.clientX > window.innerWidth - 24)) ||
           button.current?.contains(event.target as Node) ||
-          (event.target as Element).closest("input, textarea, select, summary, [contenteditable]:not([contenteditable=false]), [data-no-swipe]")) return;
+          (event.target as Element).closest("input, textarea, select, summary, [contenteditable]:not([contenteditable=false]), [data-no-swipe]") ||
+          (event.target instanceof Element && insideHorizontalScroller(event.target, event.currentTarget))) return;
         privacy.current = capturePrivacyContext();
         if (!authorized()) { close(); return; }
         const sign = getComputedStyle(event.currentTarget).direction === "rtl" ? -1 : 1;
@@ -180,8 +193,6 @@ export function SwipeRow({ children, actionLabel, onAction, disabled = false, cl
           }
           if (Math.abs(dx) < active.threshold) return;
           if (active.initial === 0 && dx * active.direction > 0) {
-            rejectedPointer.current = active.pointer;
-            suppressClickUntil.current = performance.now() + 700;
             close(); return;
           }
           active.locked = true;

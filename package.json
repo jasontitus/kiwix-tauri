@@ -7,6 +7,8 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1",
     "build": "tsc --noEmit && vite build",
+    "test": "node --test \"scripts/test-*.mjs\"",
+    "check": "npm run check:localization && npm run check:errors && npm run check:unsafe",
     "test:error-visibility": "node --test scripts/test-error-visibility.mjs",
     "test:suspended-retry": "node --test scripts/test-suspended-retry.mjs",
     "test:tab-stack": "node --test scripts/test-tab-stack.mjs",

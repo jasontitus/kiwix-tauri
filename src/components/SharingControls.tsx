@@ -51,10 +51,14 @@ export default function SharingControls({
   const [ids, setIds] = useState(
     sharing.running ? sharing.bookIds : settings.sharingBookIds,
   );
+  const idsRef = useRef(ids);
+  const pendingSelections = useRef(0);
   const [interfaces, setInterfaces] = useState<SharingInterface[]>([]);
   const [hotspot, setHotspot] = useState<LocalSwarmHotspot | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [savingSelection, setSavingSelection] = useState(0);
+  const selectionRevision = useRef(0);
   const [copied, setCopied] = useState<string | null>(null);
   const [qrSelection, setQrSelection] = useState("");
   const [visibleQrUrl, setVisibleQrUrl] = useState<string | null>(null);
@@ -190,8 +194,9 @@ export default function SharingControls({
   }, [hotspot, mode, sharing.running]);
 
   useEffect(() => {
-    setIds(sharing.running ? sharing.bookIds : settings.sharingBookIds);
     if (sharing.running) {
+      idsRef.current = sharing.bookIds;
+      setIds(sharing.bookIds);
       setScope(sharing.scope);
       if (sharing.binding) {
         setMode(sharing.binding.mode);
@@ -200,6 +205,9 @@ export default function SharingControls({
         );
         setPort(String(sharing.port));
       }
+    } else if (pendingSelections.current === 0) {
+      idsRef.current = settings.sharingBookIds;
+      setIds(settings.sharingBookIds);
     }
     setCopied(null);
   }, [
@@ -230,20 +238,27 @@ export default function SharingControls({
   }
 
   async function selectBook(id: string, selected: boolean) {
-    const previous = ids;
+    const revision = ++selectionRevision.current;
+    const previous = idsRef.current;
     const next = selected
-      ? [...new Set([...ids, id])]
-      : ids.filter((value) => value !== id);
+      ? [...new Set([...previous, id])]
+      : previous.filter((value) => value !== id);
+    idsRef.current = next;
     setIds(next);
-    setBusy(true);
+    pendingSelections.current += 1;
+    setSavingSelection((count) => count + 1);
     try {
       await api("save_settings", { settings: { sharingBookIds: next } });
-      onRefresh();
+      if (alive.current && selectionRevision.current === revision) onRefresh();
     } catch (error) {
-      setIds(previous);
+      if (alive.current && selectionRevision.current === revision) {
+        idsRef.current = previous;
+        setIds(previous);
+      }
       onError(error);
     } finally {
-      setBusy(false);
+      pendingSelections.current = Math.max(0, pendingSelections.current - 1);
+      if (alive.current) setSavingSelection((count) => Math.max(0, count - 1));
     }
   }
 
@@ -264,7 +279,7 @@ export default function SharingControls({
 
   async function toggleSharing() {
     const context = capturePrivacyContext();
-    if (settings.privateMode || settings.readOnly || pending.current || !context) return;
+    if (settings.privateMode || settings.readOnly || pending.current || savingSelection > 0 || !context) return;
     if (!sharing.running && !validSelection) return;
     pending.current = true;
     setBusy(true);
@@ -365,7 +380,7 @@ export default function SharingControls({
   return (
     <section
       className="settings-section panel sharing-section sharing-controls"
-      aria-busy={busy}
+      aria-busy={busy || savingSelection > 0}
     >
       <div className="section-heading">
         <div>
@@ -380,7 +395,7 @@ export default function SharingControls({
           {sharing.running ? t("Sharing is on") : t("Sharing is off")}
         </span>
         <button type="button" className={sharing.running ? "danger" : "primary"}
-          disabled={settings.privateMode || settings.readOnly || busy || (!sharing.running &&
+          disabled={settings.privateMode || settings.readOnly || busy || savingSelection > 0 || (!sharing.running &&
             (!validSelection || (pin !== "" && !/^[0-9]{6,12}$/.test(pin)) ||
               (advanced && (!validPort || !validInterface))))}
           onClick={() => void toggleSharing()}>
@@ -628,7 +643,7 @@ export default function SharingControls({
       )}
       {!sharing.running && <div className="toolbar">
         <button type="button" className="primary"
-          disabled={locked || !validSelection || (pin !== "" && !/^[0-9]{6,12}$/.test(pin)) || (advanced && (!validPort || !validInterface))}
+          disabled={locked || savingSelection > 0 || !validSelection || (pin !== "" && !/^[0-9]{6,12}$/.test(pin)) || (advanced && (!validPort || !validInterface))}
           onClick={() => void toggleSharing()}>
           {t("Enable web sharing")}
         </button>

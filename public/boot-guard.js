@@ -267,6 +267,49 @@
     }
   }
 
+  function hiddenInClosedDetails(node, root) {
+    for (var current = node; current && current !== root; current = current.parentNode) {
+      var parent = current.parentNode;
+      if (parent && parent.tagName === "DETAILS" && !parent.open) {
+        if (current.tagName !== "SUMMARY") return true;
+      }
+    }
+    return false;
+  }
+
+  document.addEventListener(
+    "keydown",
+    function (event) {
+      if (event.key !== "Tab") return;
+      var activePanel = document.getElementById("kiwix-startup-failure");
+      if (!activePanel) return;
+      var nodes = activePanel.querySelectorAll(
+        "button:not(:disabled), summary, [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex='-1'])",
+      );
+      var focusable = [];
+      for (var index = 0; index < nodes.length; index++) {
+        var candidate = nodes[index];
+        if (hiddenInClosedDetails(candidate, activePanel)) continue;
+        var style = window.getComputedStyle ? window.getComputedStyle(candidate) : null;
+        if (style && (style.display === "none" || style.visibility === "hidden")) continue;
+        focusable.push(candidate);
+      }
+      if (!focusable.length) return;
+      var first = focusable[0];
+      var last = focusable[focusable.length - 1];
+      if (event.shiftKey) {
+        if (document.activeElement === first || !activePanel.contains(document.activeElement)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (document.activeElement === last || !activePanel.contains(document.activeElement)) {
+        event.preventDefault();
+        first.focus();
+      }
+    },
+    true,
+  );
+
   window.__kiwixShowStartupFailure = function (payload) {
     if (state.ready) return;
     currentPayload = payload || {};
