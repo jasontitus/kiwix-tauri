@@ -1287,6 +1287,9 @@
     box-shadow: 0 2px 8px #0002;
     pointer-events: auto;
   }
+  .rw-statusbar > div > button.rw-back-to-top-at-top {
+    display: none;
+  }
   .rw-statusbar > div > button > svg {
     inline-size: 18px;
     block-size: 18px;

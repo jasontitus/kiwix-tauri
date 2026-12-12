@@ -859,6 +859,11 @@ export default function Reader(props: ReaderProps) {
     pendingHistoryTraversal.current = null;
   }, []);
   const scrollPosition = useRef(tab.scroll);
+  const [scrolledDown, setScrolledDown] = useState(tab.scroll > 240);
+  const setScrollPosition = useCallback((scroll: number) => {
+    scrollPosition.current = scroll;
+    setScrolledDown(scroll > 240);
+  }, []);
   const restoredDocument = useRef("");
   const [frame, setFrame] = useState<FrameSession | null>(null);
   const displayedFrame = useRef<FrameSession | null>(null);
@@ -1574,7 +1579,7 @@ export default function Reader(props: ReaderProps) {
     latest.current.onTabChange(next);
   }, [clearScrollPublish]);
   const publishScroll = useCallback((scroll: number) => {
-    scrollPosition.current = scroll;
+    setScrollPosition(scroll);
     tabRef.current = { ...tabRef.current, scroll };
     const state = scrollPublish.current;
     state.pending = scroll;
@@ -1586,7 +1591,7 @@ export default function Reader(props: ReaderProps) {
       if (value === null || !alive.current) return;
       publishTab({ ...tabRef.current, scroll: value });
     }, 250);
-  }, [publishTab]);
+  }, [publishTab, setScrollPosition]);
   useEffect(() => {
     const hidden = () => {
       if (document.visibilityState === "hidden") flushScrollPublish();
@@ -2688,8 +2693,12 @@ export default function Reader(props: ReaderProps) {
         path: location.path,
         title: location.title || tabRef.current.title,
         restricted: location.restricted === true,
+        scroll:
+          location.missing === true || location.noMainPage === true
+            ? 0
+            : tabRef.current.scroll,
       };
-      scrollPosition.current = next.scroll;
+      setScrollPosition(next.scroll);
       resolvedKey.current = `${next.id}\n${next.bookId ?? ""}\n${next.path}\n${reload}\n${requestedPrivacy}`;
       publishTab(next);
       setFrame(session);
@@ -2725,6 +2734,7 @@ export default function Reader(props: ReaderProps) {
     report,
     resetFind,
     send,
+    setScrollPosition,
   ]);
 
   const leaveDocument = useCallback(() => {
@@ -2754,7 +2764,7 @@ export default function Reader(props: ReaderProps) {
           setReload((value) => value + 1);
           return;
         }
-        scrollPosition.current = location.scroll;
+        setScrollPosition(location.scroll);
         send({ command: "scroll", x: 0, y: location.scroll });
         historyNavigationPending.current = false;
         updateWorkspace({ historyNavigationPending: false });
@@ -2764,7 +2774,7 @@ export default function Reader(props: ReaderProps) {
         return;
       }
       leaveDocument();
-      scrollPosition.current = location.scroll;
+      setScrollPosition(location.scroll);
       publishTab({
         ...current,
         ...location,
@@ -2772,7 +2782,7 @@ export default function Reader(props: ReaderProps) {
         forward: [],
       });
     },
-    [leaveDocument, publishTab, send, updateWorkspace, rememberVisit, persistVisit],
+    [leaveDocument, publishTab, send, setScrollPosition, updateWorkspace, rememberVisit, persistVisit],
   );
   // Shell and in-page destinations share one authority check: a destination
   // produced by a document that already lost its generation is queued and
@@ -2821,7 +2831,7 @@ export default function Reader(props: ReaderProps) {
     if (!current) return;
     const reopen = () => {
       leaveDocument();
-      scrollPosition.current = pending.next.scroll;
+      setScrollPosition(pending.next.scroll);
       publishTab(pending.next);
     };
     if (!timedOut) { reopen(); return; }
@@ -2845,7 +2855,7 @@ export default function Reader(props: ReaderProps) {
       setLoading(false);
       report(value);
     });
-  }, [clearHistoryTraversal, historySourceCurrent, leaveDocument, publishTab, report]);
+  }, [clearHistoryTraversal, historySourceCurrent, leaveDocument, publishTab, report, setScrollPosition]);
   const travel = useCallback(
     (direction: "back" | "forward", steps = 1) => {
       if (pendingHistoryTraversal.current) return;
@@ -2889,18 +2899,20 @@ export default function Reader(props: ReaderProps) {
         clearHistoryTraversal();
       }
       leaveDocument();
-      scrollPosition.current = destination.scroll;
+      setScrollPosition(destination.scroll);
       publishTab(next);
     },
     [clearHistoryTraversal, frameReady, historySourceCurrent, leaveDocument, persistVisit,
-      publishTab, reopenHistoryTraversal, send, updateWorkspace],
+      publishTab, reopenHistoryTraversal, send, setScrollPosition, updateWorkspace],
   );
   const scrollToTop = useCallback(() => {
     if (!frame) return;
-    scrollPosition.current = 0;
+    if (compact && document.activeElement?.closest(".rw-back-to-top"))
+      frameRef.current?.focus({ preventScroll: true });
+    setScrollPosition(0);
     send({ command: "scroll", x: 0, y: 0 });
     publishTab({ ...tabRef.current, scroll: 0 });
-  }, [frame, publishTab, send]);
+  }, [compact, frame, publishTab, send, setScrollPosition]);
   const randomArticle = useCallback(async () => {
     const current = tabRef.current;
     if (!current.bookId) return;
@@ -4046,7 +4058,16 @@ export default function Reader(props: ReaderProps) {
           setAttachment(null);
           clearTimeout(scrollTimer.current);
           persistVisit();
-          scrollPosition.current = traversal ? traversal.next.scroll : 0;
+          const navigationScroll =
+            !traversal &&
+            data.type === "navigation" &&
+            typeof data.scrollY === "number" &&
+            Number.isFinite(data.scrollY) &&
+            data.scrollY >= 0 &&
+            data.scrollY <= 100_000_000
+              ? data.scrollY
+              : 0;
+          setScrollPosition(traversal ? traversal.next.scroll : navigationScroll);
           setPanel((value) => (value === "bookmark" ? null : value));
           setBookmarkBusy(bookmarkWrite.current);
           setExportBusy(false);
@@ -4401,6 +4422,7 @@ export default function Reader(props: ReaderProps) {
     openDestination,
     send,
     sendHighlights,
+    setScrollPosition,
     stepZoom,
     clearDocumentProbe,
     documentReplaced,
@@ -7323,6 +7345,7 @@ export default function Reader(props: ReaderProps) {
           )}
           <button
             type="button"
+            className={scrolledDown && frame ? "rw-back-to-top" : "rw-back-to-top rw-back-to-top-at-top"}
             disabled={!frame}
             onClick={scrollToTop}
             title={t("Back to top")}

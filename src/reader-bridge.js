@@ -3940,9 +3940,15 @@
           ),
         });
         break;
-      case "scroll":
-        window.scrollTo(Number(message.x) || 0, Number(message.y) || 0);
+      case "scroll": {
+        const targetX = Number(message.x) || 0;
+        const targetY = Number(message.y) || 0;
+        window.scrollTo(targetX, targetY);
+        const actualY = readingScrollY();
+        if (actualY !== targetY)
+          post("scroll", { x: window.scrollX, y: actualY });
         break;
+      }
       case "print":
         window.print();
         break;
@@ -4411,6 +4417,7 @@
       title: document.title,
       toc: toc(),
       navigationKind,
+      scrollY: readingScrollY(),
       ...(historyRequestId ? { historyRequestId } : {}),
     });
   }
