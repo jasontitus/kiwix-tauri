@@ -552,8 +552,15 @@ impl ThumbnailCache {
 /// Native-only, bounded raster proxy: untrusted feeds never gain a browser request.
 /// The request has no user locale header, so its URL fully identifies the image input.
 pub async fn fetch_thumbnail(url: &str, admit: impl Fn() -> Result<(), String>) -> Result<Option<String>, String> {
-    static CACHE: LazyLock<ThumbnailCache> = LazyLock::new(ThumbnailCache::new);
-    CACHE.fetch(url, false, admit).await
+    THUMBNAILS.fetch(url, false, admit).await
+}
+
+static THUMBNAILS: LazyLock<ThumbnailCache> = LazyLock::new(ThumbnailCache::new);
+
+/// Every artwork request waits, as for a stalled server, until this is dropped.
+#[cfg(test)]
+pub(crate) async fn stall_thumbnails() -> tokio::sync::SemaphorePermit<'static> {
+    THUMBNAILS.network.acquire_many(MAX_THUMBNAILS_IN_FLIGHT as u32).await.unwrap()
 }
 
 /// Bounded, inert image payload shared by catalog and offline article previews.

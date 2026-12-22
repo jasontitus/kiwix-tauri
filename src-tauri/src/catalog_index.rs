@@ -16,6 +16,9 @@ pub(super) const MAX_PAGES: usize = 64;
 const MAX_ENTRIES: usize = 20_000;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SOURCES: usize = 16;
+/// Entries requested per page. Kiwix's server answers a request without `count`
+/// with ten entries, no total and no next link, which looks like a complete feed.
+const PAGE_SIZE: &str = "500";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -91,6 +94,16 @@ pub fn source_id(source_root: &str) -> Result<String, String> {
     Ok(digest(&["catalog-source-v1", url.as_str()]))
 }
 
+/// The first request for a source. Only the request changes: the configured URL
+/// still names the source, so saved edition associations stay valid.
+fn first_page(root: &str) -> Result<String, String> {
+    let mut url = url::Url::parse(root).map_err(|e| format!("Invalid catalog URL: {e}"))?;
+    if !url.query_pairs().any(|(key, _)| key == "count") {
+        url.query_pairs_mut().append_pair("count", PAGE_SIZE);
+    }
+    Ok(url.into())
+}
+
 fn scoped_entry_id(source: &str, atom_id: &str) -> String {
     digest(&["catalog-entry-v1", source, atom_id])
 }
@@ -126,8 +139,13 @@ impl CatalogIndex {
             generation: revision, completeness: "partial".into(), stale: false, stored: false,
             pages: Vec::new(), entries: Vec::new(), error: None,
         };
-        let mut next = Some(root);
+        // The bare root counts as visited, so a link back to it is still a cycle.
+        let first = first_page(&root)?;
         let mut visited = HashSet::new();
+        if first != root { visited.insert(root); }
+        let mut next = Some(first);
+        let mut seen = 0u64;
+        let mut total: Option<u64> = None;
         let mut entries = BTreeMap::<String, CatalogEntry>::new();
         let mut conflicts = HashSet::new();
         let mut bytes = 0usize;
@@ -161,6 +179,9 @@ impl CatalogIndex {
             let representation_digest = page.representation_digest().to_owned();
             let mut membership = Vec::new();
             let mut page_seen = HashSet::new();
+            seen = seen.saturating_add(page.page.entries.len() as u64);
+            // One page may omit the total that another page gave.
+            total = page.page.total.or(total);
             for mut entry in page.page.entries {
                 // Tag order is not identity and should not create false conflicts.
                 entry.tags.sort();
@@ -180,7 +201,14 @@ impl CatalogIndex {
                 request_url: request, response_url, representation_digest, next: next.clone(),
                 entry_ids: membership, generation: revision, stale: page.cache.stale, status: page.cache.status,
             });
-            if next.is_none() { traversed = true; }
+            if next.is_none() {
+                // One page with neither a total nor a next link may be a
+                // truncated answer. Only claim what the feed itself supports.
+                traversed = match total {
+                    Some(total) => seen >= total,
+                    None => snapshot.pages.len() > 1,
+                };
+            }
         }
         snapshot.entries = entries.into_iter().map(|(entry_id, entry)| IndexedCatalogEntry {
             source_id: source.clone(), entry_id, entry,
@@ -367,6 +395,8 @@ fn load(cache: &CatalogCache) -> Result<SavedIndex, String> {
         }
         let mut members = HashSet::new();
         let mut requests = HashSet::new();
+        // Indexes saved before pages had an explicit size began at the bare root.
+        let first = first_page(&snapshot.source_url)?;
         for (offset, page) in snapshot.pages.iter().enumerate() {
             checked_url(&page.request_url, cache.loopback())?;
             checked_url(&page.response_url, cache.loopback())?;
@@ -377,7 +407,7 @@ fn load(cache: &CatalogCache) -> Result<SavedIndex, String> {
                 || page.stale != (page.status == "offline") || (page.stale && !snapshot.stale)
                 || page.entry_ids.iter().any(|id| id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
                 || page.entry_ids.len() > MAX_ENTRIES || !requests.insert(&page.request_url)
-                || (offset == 0 && page.request_url != snapshot.source_url)
+                || (offset == 0 && page.request_url != snapshot.source_url && page.request_url != first)
                 || (offset > 0 && snapshot.pages[offset - 1].next.as_ref() != Some(&page.request_url)) {
                 return Err("Saved catalog page membership is invalid".into());
             }

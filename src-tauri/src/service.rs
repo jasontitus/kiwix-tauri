@@ -3461,7 +3461,7 @@ impl Service {
             // A reader lease excludes policy cutovers without queueing behind
             // imports or other readers.
             Some(self.privacy_gate.read().await)
-        } else if matches!(command, "save_settings" | "localswarm_stop" | "kokoro_delete" | "sensor_location" | "catalog" | "catalog_facets" | "catalog_torrent" | "find_updates" | "update_install" | "map_recipe_metadata" | "map_prepare" | "shared_library_browse") {
+        } else if matches!(command, "save_settings" | "localswarm_stop" | "kokoro_delete" | "sensor_location" | "catalog" | "catalog_facets" | "catalog_torrent" | "catalog_thumbnail" | "map_catalog" | "find_updates" | "update_install" | "map_recipe_metadata" | "map_prepare" | "shared_library_browse") {
             None
         } else {
             Some(self.privacy_gate.read().await)
@@ -3542,7 +3542,7 @@ impl Service {
             self.ensure_window_active(label)?;
             Some((label.to_owned(), Some(self.launch_generation())))
         } else {
-            matches!(command, "catalog" | "catalog_facets" | "catalog_torrent").then(|| (
+            matches!(command, "catalog" | "catalog_facets" | "catalog_torrent" | "catalog_thumbnail" | "map_catalog").then(|| (
                 label.to_owned(),
                 args.get("privacyGeneration").and_then(Value::as_u64),
             ))
@@ -3602,7 +3602,7 @@ impl Service {
         }
         // Location and catalog waits hold no global lease. Their diagnostics
         // still need a short lease so privacy cutovers cannot race disk writes.
-        let _diagnostic_guard = if matches!(command, "sensor_location" | "catalog" | "catalog_facets" | "catalog_torrent" | "find_updates" | "map_recipe_metadata" | "map_prepare") {
+        let _diagnostic_guard = if matches!(command, "sensor_location" | "catalog" | "catalog_facets" | "catalog_torrent" | "catalog_thumbnail" | "map_catalog" | "find_updates" | "map_recipe_metadata" | "map_prepare") {
             Some(self.privacy_gate.read().await)
         } else {
             None

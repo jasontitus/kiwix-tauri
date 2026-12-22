@@ -20,7 +20,7 @@ import {
   type ErrorSeverity,
 } from "../error-visibility";
 import { diagnostics } from "../diagnostics";
-import { api, getLibraryFilters, isIOS, saveLibraryFilters } from "../api";
+import { api, capturePrivacyContext, getLibraryFilters, isIOS, saveLibraryFilters } from "../api";
 import "./library-catalog.css";
 
 export interface SurfaceProps {
@@ -613,24 +613,56 @@ function ConfirmDialog({
     </Modal>
   );
 }
-const coverRequests = new Map<string, Promise<string | null>>();
+type CoverRequest = { image: Promise<string | null>; cards: number };
+const coverRequests = new Map<string, CoverRequest>();
 const COVER_CACHE_LIMIT = 128;
+// A browser opens only about six connections to the local service. Covers wait
+// for remote servers, so they must leave most of those to the app's commands.
+const COVER_DOWNLOADS = 2;
+let coverDownloads = 0;
+const queuedCovers: (() => void)[] = [];
 
-/** One IPC round-trip per cover key, shared by every card that mounts it. */
-function coverRequest(book: { id: string; thumbnailUrl?: string | null }): Promise<string | null> {
+async function downloadCover(url: string, wanted: () => boolean): Promise<string | null> {
+  if (coverDownloads < COVER_DOWNLOADS) coverDownloads++;
+  else await new Promise<void>((resume) => queuedCovers.push(resume));
+  try {
+    return wanted() ? await api<string | null>("catalog_thumbnail", { url }) : null;
+  } finally {
+    // Hand the place straight to the next cover, or give it up.
+    const next = queuedCovers.shift();
+    if (next) next();
+    else coverDownloads--;
+  }
+}
+
+/** One IPC round-trip per cover key, shared by every card that mounts it. The
+ * caller lowers `cards` when its card goes away. */
+function coverRequest(book: { id: string; thumbnailUrl?: string | null }): CoverRequest {
+  // A request from before a privacy change is refused, so it is not shared after it.
   const key = book.thumbnailUrl
-    ? `${book.id}:thumbnail:${book.thumbnailUrl}`
+    ? `${book.id}:thumbnail:${capturePrivacyContext()?.generation}:${book.thumbnailUrl}`
     : `${book.id}:illustration`;
   const cached = coverRequests.get(key);
-  if (cached) return cached;
-  const request = (
+  if (cached) {
+    cached.cards++;
+    return cached;
+  }
+  const forget = () => {
+    if (coverRequests.get(key) === request) coverRequests.delete(key);
+  };
+  const wanted = () => {
+    if (!request.cards) forget();
+    return request.cards > 0;
+  };
+  const request: CoverRequest = { image: Promise.resolve(null), cards: 1 };
+  request.image = (
     book.thumbnailUrl
-      ? api<string | null>("catalog_thumbnail", { url: book.thumbnailUrl })
+      ? downloadCover(book.thumbnailUrl, wanted)
       : api<string | null>("book_illustration", { id: book.id })
   ).catch((error) => {
     /* Decorative artwork must not prevent opening an archive. */
     diagnostics.record(error, ERROR_SITES["library.cover-refresh"]);
-    coverRequests.delete(key);
+    forget();
     return null;
   });
   coverRequests.set(key, request);
@@ -680,14 +712,17 @@ export function BookCover({
     setImage(null);
     if ((!book.available && !book.thumbnailUrl) || !cover.current) return;
     let alive = true;
+    let request: CoverRequest | undefined;
     const load = () => {
-      void coverRequest(book).then((value) => {
+      request = coverRequest(book);
+      void request.image.then((value) => {
         if (alive) setImage(value);
       });
     };
     const unobserve = observeCover(cover.current, load);
     return () => {
       alive = false;
+      if (request) request.cards--;
       unobserve();
     };
   }, [book.id, book.available, book.thumbnailUrl]);

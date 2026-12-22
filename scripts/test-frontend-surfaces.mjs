@@ -37,7 +37,8 @@ test("archive dialogs and editors recover without losing the current interaction
       books: [{ ...metadata, id: "installed", name: "installed_eng", installationId: "fixture-installation",
         path: "/fixture/installed.zim", addedAt: "2026-01-01", available: true, managed: true }],
       bookmarks: [{ id: "bookmark", bookId: "installed", path: "Example", title: "Saved example", note: "",
-        tags: ["one", "two"], highlights: [], createdAt: "2026-01-01" }],
+        tags: ["one", "two"], highlights: [{ id: "highlight", documentPath: "Example", exact: "Chlorophyll absorbs light", prefix: "", suffix: "",
+          start: 0, end: 25, comment: "photosynthesis" }], createdAt: "2026-01-01" }],
       history: [], recentSearches: [], tabs: [], launchLocations: [], referenceTransitions: [],
       privacyGeneration: 1, privacyPolicyGeneration: 1, referenceRevision: 0,
       notifications: { available: false }, sharing: { running: false, books: [], bookIds: [] },
@@ -61,8 +62,10 @@ test("archive dialogs and editors recover without losing the current interaction
       const { command, args } = JSON.parse(options.body);
       window.calls.push({ command, args });
       const results = {
-        snapshot, catalog: { entries: [{ ...metadata, url: "https://archive.fixture.invalid/example.zim", thumbnailUrl: null }], next: null, total: 1 },
+        snapshot, catalog: { entries: [{ ...metadata, url: "https://archive.fixture.invalid/example.zim", thumbnailUrl: "https://archive.fixture.invalid/cover.png" },
+          { ...metadata, id: "second-archive", name: "second_eng", title: "Another archive", tags: [], url: "https://archive.fixture.invalid/another.zim", thumbnailUrl: null }], next: null, total: 2 },
         catalog_facets: { languages: [], categories: [] }, map_catalog: map, map_status: null,
+        catalog_thumbnail: "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==",
         downloads: [], edition_status: { intents: [], transactions: [] }, search_session: { sessionId: "fixture-session" },
       };
       const errors = { start_download: "Fixture download rejected", map_recipe_metadata: "Fixture estimate unavailable",
@@ -92,6 +95,19 @@ test("archive dialogs and editors recover without losing the current interaction
   assert.equal((await calls("catalog")).length + (await calls("catalog_facets")).length, 0);
   await page.click(".catalog-options > summary");
   await page.select(".catalog-source select", "https://catalog.fixture.invalid/entries");
+  // The server's order is kept until the person chooses a sort of their own.
+  const titles = () => page.$$eval(".catalog-card-content .book-title", (nodes) => nodes.map((node) => node.textContent.trim()));
+  await visibleText(".catalog-card-content", "Example archive");
+  assert.deepEqual(await titles(), ["Example archive", "Another archive"]);
+  // The service refuses artwork requests that do not name the current session.
+  await page.waitForFunction(() => window.calls.some((call) => call.command === "catalog_thumbnail"));
+  assert.deepEqual((await calls("catalog_thumbnail")).map((call) => call.args),
+    [{ url: "https://archive.fixture.invalid/cover.png", privacyGeneration: 1 }]);
+  await page.waitForSelector('.catalog-card-content .cover-illustration, .book-cover .cover-illustration');
+  await page.select(".catalog-sort select", "title");
+  assert.deepEqual(await titles(), ["Another archive", "Example archive"]);
+  await page.select(".catalog-sort select", "catalog");
+  assert.deepEqual(await titles(), ["Example archive", "Another archive"]);
   await button(".catalog-card-content", "Example archive");
   assert.deepEqual(await page.$$eval("dialog[open] .tag-list .badge", (nodes) => nodes.map((node) => node.textContent)), ["Reference"]);
   await button("dialog[open]", "Download archive");
@@ -123,6 +139,26 @@ test("archive dialogs and editors recover without losing the current interaction
   await page.type(tags, ", three, one");
   await button("dialog[open]", "Save changes");
   assert.deepEqual((await calls("save_bookmark"))[0]?.args.bookmark.tags, ["one", "three"]);
+
+  // A highlight is found by its comment and shown on the card.
+  await page.type(".page input[type=search]", "photosynthesis");
+  await visibleText(".saved-highlights", "Chlorophyll absorbs light");
+  assert.equal(await page.$$eval(".reading-card", (nodes) => nodes.length), 1);
+
+  // Typing goes into the search box, spaces included, however it was opened.
+  for (const open of [() => page.click("button.global-search"),
+    async () => { await page.keyboard.down("Control"); await page.keyboard.press("k"); await page.keyboard.up("Control"); }]) {
+    await open();
+    await page.waitForSelector(".unified-search");
+    await page.keyboard.type("light b");
+    assert.equal(await page.$eval(".unified-search input[type=search]", (node) => node.value), "light b");
+    // The comment on a highlight finds the article it belongs to.
+    for (let n = 0; n < "light b".length; n++) await page.keyboard.press("Backspace");
+    await page.keyboard.type("photosynthesis");
+    await visibleText(".unified-search", "Saved example");
+    await page.click("dialog[open] .modal-heading button");
+    await page.waitForFunction(() => !document.querySelector("dialog[open]"));
+  }
 
   await pane("Maps", "Maps");
   await page.waitForSelector(".map-card");

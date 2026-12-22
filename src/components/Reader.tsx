@@ -4174,6 +4174,12 @@ export default function Reader(props: ReaderProps) {
           !Number.isFinite(data.x)
         )
           return;
+        // The page is still too short for the saved position. Show where it is,
+        // but keep the saved position.
+        if (data.unsettled === true) {
+          setScrolledDown(data.y > 240);
+          return;
+        }
         publishScroll(data.y);
         const current = currentLocation(tabRef.current);
         if (current) rememberVisit(current, session.privacyGeneration);

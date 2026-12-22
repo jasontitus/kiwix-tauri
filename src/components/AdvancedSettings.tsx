@@ -56,6 +56,10 @@ export default function AdvancedSettings({
   } | null>(null);
   const [importing, setImporting] = useState(false);
   const [updates, setUpdates] = useState<ContentUpdates | null>(null);
+  const noNewerEditions = updates && (updates.errors.length || updates.sources.some((source) =>
+    source.stale || source.error || source.completeness !== "traversed")
+    ? t("No newer editions were found, but not every catalog could be checked completely.")
+    : t("No newer editions were found."));
   const [integrityOpen, setIntegrityOpen] = useState(false);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
@@ -530,7 +534,7 @@ export default function AdvancedSettings({
             : updates?.errors.length
               ? <span className="warning-text"> · {t("Review update errors")}</span>
               : updates
-                ? <> · {t("{count} edition choices", { count: updates.updates.length })}</>
+                ? <> · {updates.updates.length ? t("{count} edition choices", { count: updates.updates.length }) : noNewerEditions}</>
                 : null}
         </summary>
         <p className="muted">
@@ -584,7 +588,7 @@ export default function AdvancedSettings({
         ))}
         {updates && (
           <div className="edition-results" aria-live="polite">
-            <p>{t("{count} edition choices", { count: updates.updates.length })}</p>
+            <p>{updates.updates.length ? t("{count} edition choices", { count: updates.updates.length }) : noNewerEditions}</p>
             <ul aria-label={t("Catalog refresh results")}>
               {updates.sources.map((source) => (
                 <li key={source.sourceId}>

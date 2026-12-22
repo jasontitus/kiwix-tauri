@@ -25,11 +25,11 @@ async function handlers(path, names) {
     compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React },
   }).outputText;
 }
-const collectionCode = await handlers("../src/components/Collections.tsx", ["save", "clearList", "importList", "exportCollection"]);
+const collectionCode = await handlers("../src/components/Collections.tsx", ["save", "remove", "clearList", "importList", "exportCollection"]);
 const pagedCode = await handlers("../src/components/UI.tsx", ["PagedResults"]);
 const binaryCode = await handlers("../src/api.ts", ["saveBytes", "saveResource", "saveMhtml"]);
 const pickerCode = await handlers("../src/api.ts", ["readTextFile"]);
-const bookmark = () => ({ id: "one", bookId: "book", path: "A/Article", title: "Title", note: "Original", tags: ["saved"], tagsText: "saved" });
+const bookmark = () => ({ id: "one", bookId: "book", path: "A/Article", title: "Title", note: "Original", tags: ["saved"], tagsText: "saved", highlights: [] });
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
@@ -138,6 +138,18 @@ test("clear reading list refreshes once after success and respects declined conf
   await cancelled.context.clearList();
   assert.equal(writes, 0);
   assert.equal(cancelled.state.refreshed, 0);
+});
+
+test("removal warnings mention highlights only when there are some to lose", async () => {
+  const highlighted = { ...bookmark(), highlights: [{ id: "h", exact: "passage", comment: "why" }] };
+  for (const [item, expected] of [[bookmark(), /note and tags/], [highlighted, /highlights and comments/]]) {
+    const asked = [];
+    const { context } = collection({ bookmarks: [bookmark(), item], confirmAction: async (message) => { asked.push(message); return false; } });
+    await context.remove(item);
+    await context.clearList();
+    assert.equal(asked.length, 2);
+    for (const message of asked) assert.match(message, item === highlighted ? expected : /^(?!.*highlights).*notes? and tags/);
+  }
 });
 
 test("a privacy cutover stops the remaining batch and suppresses stale callbacks", async () => {

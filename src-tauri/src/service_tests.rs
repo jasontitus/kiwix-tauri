@@ -2276,6 +2276,76 @@ async fn private_cutover_signals_search_before_waiting_for_accepted_read_lease()
     service.shutdown().await.unwrap();
 }
 
+/// Starts `command` against a server that never answers, and returns once it is waiting.
+async fn stalled_request(
+    service: &Arc<Service>, command: &'static str, listener: &tokio::net::TcpListener,
+) -> (Option<tokio::net::TcpStream>, tokio::task::JoinHandle<Result<Value, String>>) {
+    // Artwork must come from a public host; its network slots are held instead.
+    let url = if command == "map_catalog" { format!("https://{}/index.json", listener.local_addr().unwrap()) }
+        else { format!("https://example.org/{}.png", Uuid::new_v4()) };
+    if command == "map_catalog" {
+        service.store.update(|state| { state.settings.map_catalog_url.clone_from(&url); Ok(()) }).unwrap();
+    }
+    let args = json!({"url": url, "privacyGeneration": service.launch_generation()});
+    let waiting = service.clone();
+    let mut request = tokio::spawn(async move { waiting.dispatch(command, args).await });
+    let connection = tokio::select! {
+        accepted = listener.accept() => Some(accepted.unwrap().0),
+        ended = &mut request => panic!("{command} ended before it had to wait: {ended:?}"),
+        () = tokio::time::sleep(std::time::Duration::from_millis(300)), if command != "map_catalog" => None,
+        () = tokio::time::sleep(std::time::Duration::from_secs(20)) => panic!("{command} never contacted the server"),
+    };
+    (connection, request)
+}
+
+#[tokio::test]
+async fn stalled_artwork_and_map_lists_do_not_hold_up_settings_or_private_mode() {
+    let within = std::time::Duration::from_secs(5);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let artwork = crate::catalog::stall_thumbnails().await;
+    for command in ["catalog_thumbnail", "map_catalog"] {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        let (_connection, request) = stalled_request(&service, command, &listener).await;
+        for settings in [json!({"allowMeteredDownloads":true}), json!({"privateMode":true})] {
+            tokio::time::timeout(within, service.clone().dispatch("save_settings", json!({"settings":settings}))).await
+                .unwrap_or_else(|_| panic!("{command} held up a settings save")).unwrap();
+        }
+        tokio::time::timeout(within, service.clone().dispatch("snapshot", json!({}))).await.unwrap().unwrap();
+        assert!(!request.is_finished(), "{command} must still have been waiting");
+        request.abort();
+        let _ = request.await;
+        service.shutdown().await.unwrap();
+    }
+    drop(artwork);
+}
+
+#[tokio::test]
+async fn artwork_and_map_lists_requested_before_private_mode_are_discarded() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let artwork = crate::catalog::stall_thumbnails().await;
+    let mut waiting = Vec::new();
+    for command in ["catalog_thumbnail", "map_catalog"] {
+        let profile = Profile::new();
+        let service = Service::new(profile.0.clone(), false, false).unwrap();
+        let old = service.launch_generation();
+        let (connection, request) = stalled_request(&service, command, &listener).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5),
+            service.clone().dispatch("save_settings", json!({"settings":{"privateMode":true}}))).await
+            .unwrap_or_else(|_| panic!("{command} held up private mode")).unwrap();
+        assert_ne!(service.launch_generation(), old);
+        drop(connection);
+        waiting.push((profile, service, command, old, request));
+    }
+    drop(artwork);
+    for (_profile, service, command, old, request) in waiting {
+        assert!(request.await.unwrap().unwrap_err().contains("privacy transition"), "{command}");
+        let retired = json!({"url": "https://example.org/late", "privacyGeneration": old});
+        assert!(service.clone().dispatch(command, retired).await.unwrap_err().contains("privacy transition"), "{command}");
+        service.shutdown().await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn presentation_settings_save_does_not_wait_for_a_reader_lease() {
     let profile = Profile::new();

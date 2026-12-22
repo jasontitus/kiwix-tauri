@@ -788,6 +788,9 @@
   const readingTouchY = (point) => touchY ? touchY(point) : point.clientY;
   const readingTouchIdentifier = (point) => touchIdentifier ? touchIdentifier(point) : point.identifier;
   const scrollReadingViewport = window.scrollBy?.bind(window);
+  const scrollReadingTo = window.scrollTo?.bind(window);
+  const startReadingTimer = window.setInterval?.bind(window);
+  const stopReadingTimer = window.clearInterval?.bind(window);
   const scheduleReadingFrame = requestAnimationFrame.bind(window);
   let readingPanSequence = 0;
   let readingControlsEnabled = false;
@@ -1768,6 +1771,7 @@
     // Do not scroll when any part of the active sentence is already visible.
     if (!viewport || (rect.bottom > 0 && rect.top < viewport)) return;
     if (typeof window.scrollTo !== "function") return;
+    endScrollRestore();
     const current = Number.isFinite(window.scrollY) ? window.scrollY : 0;
     const top = Math.max(0, current + rect.top - viewport / 3);
     const reduce = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches === true;
@@ -1906,11 +1910,85 @@
     try { history.go(delta); }
     catch (_) { resetDocumentHistory(); refuse(); }
   }
+  // A page that builds its content after loading is too short to scroll when its
+  // saved position arrives. Keep asking while it grows. Until then its clamped
+  // position is not where the person was reading, so it must not be saved.
+  const scrollRestoreAttempts = 100;
+  // Scripts may also rebuild a page that was long enough at first, so watch a
+  // little longer once the position is reached.
+  const scrollRestoreGrace = 20;
+  let scrollRestore = null;
+  // Where an unfinished restore left the page. Its own late scroll event, and a
+  // tap there, must not be saved; scrolling anywhere else is.
+  let unsettledScroll = null;
+  function pageHeight() {
+    return Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0);
+  }
+  function settleScrollRestore() {
+    const restore = scrollRestore;
+    if (!restore || (restore.attempts++ && !restoringScroll())) return;
+    if (restore.reached && readingScrollY() >= restore.y - 2) {
+      restore.height = pageHeight();
+      if (restore.attempts > restore.reached + scrollRestoreGrace) endScrollRestore();
+      return;
+    }
+    try { scrollReadingTo({ left: restore.x, top: restore.y, behavior: "instant" }); }
+    catch (_) { scrollReadingTo(restore.x, restore.y); }
+    restore.height = pageHeight();
+    restore.at = readingScrollY();
+    restore.reached = Math.abs(restore.at - restore.y) <= 2 ? restore.reached || restore.attempts : 0;
+    if (restore.attempts > scrollRestoreAttempts) endScrollRestore();
+  }
+  function endScrollRestore() {
+    const restore = scrollRestore;
+    if (!restore) return;
+    stopReadingTimer(restore.timer);
+    scrollRestore = null;
+    // The host still holds the saved position. Tell it what is on screen, for
+    // its controls only, when the page never became tall enough.
+    const y = readingScrollY();
+    if (Math.abs(y - restore.y) <= 2) return;
+    unsettledScroll = y;
+    post("scroll", { x: window.scrollX, y, unsettled: true });
+  }
+  function beginScrollRestore(x, y) {
+    endScrollRestore();
+    unsettledScroll = null;
+    scrollRestore = { x, y, url: location.href, at: 0, height: 0, attempts: 0, reached: 0,
+      timer: startReadingTimer(settleScrollRestore, 100) };
+    settleScrollRestore();
+  }
+  function restoringScroll() {
+    const restore = scrollRestore;
+    const y = readingScrollY();
+    if (restore) {
+      if (Math.abs(y - restore.at) <= 2) return true;
+      // A page moves by itself when it gets shorter, or when content appears
+      // above the text. Any other scrolling is the person's, even without an
+      // input event, as from assistive technology.
+      const height = pageHeight();
+      if (height < restore.height || (height > restore.height && y > restore.at && !restore.reached)) {
+        restore.height = height;
+        restore.at = y;
+        return true;
+      }
+      // The person chose this place, so it is reported and saved as usual.
+      stopReadingTimer(restore.timer);
+      scrollRestore = null;
+      return false;
+    }
+    if (unsettledScroll !== null && Math.abs(y - unsettledScroll) <= 2) return true;
+    unsettledScroll = null;
+    return false;
+  }
+  for (const type of ["wheel", "touchstart", "pointerdown", "keydown"])
+    window.addEventListener(type, (event) => { if (event.isTrusted) endScrollRestore(); },
+      { capture: true, passive: true });
   function finishDocumentTraversal(traversal, url = location.href, restoreScroll = true) {
     if (documentTraversal !== traversal || sessionId !== traversal.sessionId) return;
     if (restoreScroll && location.href !== traversal.url) return;
     documentTraversal = null;
-    if (restoreScroll) window.scrollTo(0, traversal.y);
+    if (restoreScroll) beginScrollRestore(0, traversal.y);
     navigationChanged("pop", traversal.requestId, url);
   }
   function documentHistoryChanged(kind) {
@@ -3817,6 +3895,8 @@
     if (["scroll", "toc", "find", "zoom", "appearance", "expand-sections",
         "highlight-jump", "history-traverse"].includes(message.command))
       cancelReadingPan();
+    // These move the page themselves, so an unfinished restore must not undo them.
+    if (["toc", "find", "highlight-jump", "history-traverse"].includes(message.command)) endScrollRestore();
     switch (message.command) {
       case "reading-controls":
         readingControlsEnabled = message.enabled === true;
@@ -3943,10 +4023,9 @@
       case "scroll": {
         const targetX = Number(message.x) || 0;
         const targetY = Number(message.y) || 0;
-        window.scrollTo(targetX, targetY);
-        const actualY = readingScrollY();
-        if (actualY !== targetY)
-          post("scroll", { x: window.scrollX, y: actualY });
+        endScrollRestore();
+        if (targetY > 0) beginScrollRestore(targetX, targetY);
+        else scrollReadingTo(targetX, 0);
         break;
       }
       case "print":
@@ -4395,12 +4474,17 @@
       requestAnimationFrame(() => {
         scrollScheduled = false;
         reportReadingPan();
+        if (restoringScroll()) return;
         post("scroll", { x: window.scrollX, y: window.scrollY });
       });
     },
     { passive: true },
   );
   function navigationChanged(navigationKind = "push", historyRequestId, url = location.href) {
+    // A saved position belongs to one page. Routers also replace the entry of
+    // the page being shown, which changes nothing here.
+    if (scrollRestore && scrollRestore.url !== url) endScrollRestore();
+    unsettledScroll = null;
     resetReadingPan();
     stopSpeech();
     resetReadAloud();

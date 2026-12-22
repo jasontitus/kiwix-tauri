@@ -1616,9 +1616,14 @@ impl Service {
                 // as the catalog itself. `fetch_thumbnail` keeps enforcing an
                 // https public destination; feeds may legitimately host
                 // artwork on another origin, so it is not pinned to the
-                // configured catalog host.
-                self.ensure_window_active(&label)?;
-                self.ensure_generation(&args)?;
+                // configured catalog host. The fetch itself holds no lease, so
+                // a stalled server cannot delay a settings save.
+                {
+                    let _mode_guard = self.privacy_gate.read().await;
+                    self.ensure_running()?;
+                    self.ensure_window_active(&label)?;
+                    self.ensure_generation(&args)?;
+                }
                 value(crate::catalog::fetch_thumbnail(text(&args, "url")?, || {
                     self.ensure_window_active(&label)?;
                     self.ensure_generation(&args)?;
@@ -2583,10 +2588,14 @@ impl Service {
                 )))
             }
             "map_catalog" => {
-                self.ensure_window_active(&label)?;
-                self.ensure_generation(&args)?;
-                let configured = self.store.settings()?.map_catalog_url;
-                let url = catalog_url(args.get("url").and_then(Value::as_str), &configured)?;
+                let url = {
+                    let _mode_guard = self.privacy_gate.read().await;
+                    self.ensure_running()?;
+                    self.ensure_window_active(&label)?;
+                    self.ensure_generation(&args)?;
+                    let configured = self.store.settings()?.map_catalog_url;
+                    catalog_url(args.get("url").and_then(Value::as_str), &configured)?
+                };
                 value(crate::maps::fetch_catalog(&url).await?)
             }
             "map_recipe_metadata" => {

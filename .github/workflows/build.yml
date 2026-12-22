@@ -32,8 +32,10 @@ permissions:
   contents: read
 
 concurrency:
-  group: native-packages-${{ github.ref }}
-  cancel-in-progress: true
+  # A signed release runs for a long time from main; a later push must neither
+  # cancel it nor share its group.
+  group: native-packages-${{ inputs.release_version || github.ref }}
+  cancel-in-progress: ${{ !inputs.release_version }}
 
 env:
   CARGO_TERM_COLOR: always

@@ -15,6 +15,7 @@ import { Empty, ErrorNotice, Modal, PagedResults, PageHeader, confirmAction, err
 import { SwipeRow } from "./SwipeRow";
 import PrivateReadingSync from "./PrivateReadingSync";
 import { recentHistoryEntries } from "../recent-history";
+import { highlightPreview, highlightText } from "../highlight-text";
 interface Props {
   books: Book[];
   bookmarks: Bookmark[];
@@ -73,7 +74,7 @@ export default function Collections({
         .filter(
           (b) =>
             (!tag || b.tags.includes(tag)) &&
-            `${b.title} ${b.note} ${b.tags.join(" ")} ${bookById.get(b.bookId)?.title || ""}`
+            `${b.title} ${b.note} ${b.tags.join(" ")} ${bookById.get(b.bookId)?.title || ""} ${highlightText(b)}`
               .toLocaleLowerCase()
               .includes(needle),
         )
@@ -112,10 +113,15 @@ export default function Collections({
     if (!privacy || readOnlyRef.current || busy) return;
     if (
       !(await confirmAction(
-        t(
-          "Remove “{title}” from your reading list? Its note and tags will also be removed.",
-          { title: item.title },
-        ),
+        item.highlights.length
+          ? t(
+            "Remove “{title}” from your reading list? Its note, tags, highlights and comments will also be removed.",
+            { title: item.title },
+          )
+          : t(
+            "Remove “{title}” from your reading list? Its note and tags will also be removed.",
+            { title: item.title },
+          ),
         { confirmLabel: t("Remove"), danger: true },
       ))
     )
@@ -151,10 +157,15 @@ export default function Collections({
     if (!privacy || readOnlyRef.current || busy || !bookmarks.length) return;
     if (
       !(await confirmAction(
-        t(
-          "Remove all {count} saved articles, including their notes and tags? This cannot be undone.",
-          { count: bookmarks.length },
-        ),
+        bookmarks.some((item) => item.highlights.length)
+          ? t(
+            "Remove all {count} saved articles, including their notes, tags, highlights and comments? This cannot be undone.",
+            { count: bookmarks.length },
+          )
+          : t(
+            "Remove all {count} saved articles, including their notes and tags? This cannot be undone.",
+            { count: bookmarks.length },
+          ),
         { confirmLabel: t("Clear reading list"), danger: true },
       ))
     )
@@ -460,6 +471,17 @@ export default function Collections({
                       </span>
                     )}
                     {item.note && <p className="saved-note">{item.note}</p>}
+                    {item.highlights.length > 0 && (
+                      <div className="saved-highlights">
+                        <p className="muted">{t("Highlights and comments")}: {item.highlights.length}</p>
+                        {highlightPreview(item, needle).map((highlight) => (
+                          <blockquote key={highlight.id}>
+                            <p dir="auto">{highlight.exact}</p>
+                            {highlight.comment && <p className="muted" dir="auto">{highlight.comment}</p>}
+                          </blockquote>
+                        ))}
+                      </div>
+                    )}
                     <div className="tag-list">
                       {item.tags.map((value) => (
                         <button

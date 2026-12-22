@@ -686,6 +686,10 @@ fn checked_client() -> Result<reqwest::Client, String> {
     client.clone()
 }
 
+/// Longest wait for a map list, headers and body together. The client's read
+/// timeout restarts with every chunk, so it cannot bound a trickling server.
+const CATALOG_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Fetch and validate a catalog without creating a manager, cache, or job state.
 pub async fn fetch_catalog(url: &str) -> Result<MapCatalog, String> {
     let revision = crate::transfer_policy::admission_revision()?;
@@ -699,7 +703,10 @@ pub async fn fetch_catalog(url: &str) -> Result<MapCatalog, String> {
         async move { fetch_catalog_controlled(&client, &url, &worker_control).await },
     )?;
     let _cancel_on_drop = CatalogCancellation(control);
-    result.await.map_err(|_| "Catalog worker ended without a result".to_string())?
+    tokio::time::timeout(CATALOG_TIMEOUT, result)
+        .await
+        .map_err(|_| "The map server took too long to answer. Try again later".to_string())?
+        .map_err(|_| "Catalog worker ended without a result".to_string())?
 }
 
 /// Read only catalog/recipe JSON; never open source payload, cache or job state.

@@ -1212,6 +1212,7 @@ async function requestOnce<T>(
       "suggest",
       "catalog",
       "catalog_facets",
+      "catalog_thumbnail",
       "catalog_torrent",
       "find_updates",
       "edition_prepare",

@@ -8,6 +8,8 @@ A review of kiwix-tauri for reliability, usability and performance, with propose
 | [Usability](USABILITY.md) | 22 | 5 | 13 | 4 |
 | [Performance](PERFORMANCE.md) | 6 | 2 | 1 | 3 |
 
+**Update:** the seven small fixes in the first group below are done. [FIXES.md](FIXES.md) records them. The three review documents still describe `cdfbf18`, before the fixes.
+
 ## In short
 
 The foundations are strong. Saved data survived random kills and full disks, about 520 damaged archives caused no crash, and the storage, search and server layers are fast.

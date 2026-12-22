@@ -80,6 +80,18 @@ async fn serve(State(state): State<Arc<Network>>, uri: Uri, headers: HeaderMap) 
             }
             (feed(&entry(&format!("page-{offset}"), "Book"), next.as_deref()), 10)
         }
+        // Kiwix's server: without `count`, ten entries and no sign of the rest.
+        12 | 13 => {
+            let query: std::collections::HashMap<_, _> = url::form_urlencoded::parse(uri.query().unwrap_or("").as_bytes()).into_owned().collect();
+            let number = |key: &str| query.get(key).and_then(|value| value.parse::<usize>().ok());
+            let (start, total) = (number("start").unwrap_or(0), 700);
+            let count = number("count").filter(|_| mode == 12);
+            let last = (start + count.unwrap_or(10)).min(total);
+            let entries: String = (start..last).map(|n| entry(&format!("book-{n}"), "Book")).collect();
+            let paging = count.map(|count| format!("<totalResults>{total}</totalResults><startIndex>{start}</startIndex><itemsPerPage>{count}</itemsPerPage>")).unwrap_or_default();
+            (feed(&format!("{paging}{entries}"), None), start + 1000 * mode)
+        }
+        14 if !second => (feed(&format!("<totalResults>3</totalResults>{}", entry("urn:uuid:a", "A")), Some("/second")), 14),
         _ if second => (feed(&entry("b", "B"), None), 1),
         _ => (feed(&entry("urn:uuid:a", "A"), Some("/second")), 1),
     };
@@ -127,6 +139,49 @@ async fn current_chain_revalidates_all_pages_and_offline_is_never_traversed() {
     assert!(offline.pages.iter().all(|page| page.stale && page.status == "offline"));
     assert!(index.lookup(&offline.source_id, &offline.entries[0].entry_id, offline.generation).is_err());
     assert!(index.lookup_current(&offline.source_id, &offline.entries[0].entry_id).is_err());
+    fixture.stop().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn the_whole_catalog_is_requested_and_a_truncated_page_is_never_complete() {
+    let profile = Profile::new();
+    let fixture = Fixture::new().await;
+    fixture.network.mode.store(12, Ordering::SeqCst);
+    let store = Arc::new(Store::new(profile.0.clone()).unwrap());
+    let cache = cache(store.clone());
+    let index = CatalogIndex::new(store);
+    let (gate, generation) = policy();
+    let whole = index.refresh(&cache, &fixture.root(), "en", &gate, &generation, 1).await.unwrap();
+    assert_eq!((whole.pages.len(), whole.entries.len()), (2, 700));
+    assert_eq!(whole.completeness, "traversed");
+    assert_eq!(whole.source_url, fixture.root(), "the configured address still identifies the source");
+    assert_eq!(whole.source_id, digest(&["catalog-source-v1", &fixture.root()]));
+    assert!(whole.pages[0].request_url.ends_with("/feed?collection=all&count=500"));
+    assert_eq!(load(&cache).unwrap().snapshots[0].entries.len(), 700, "the saved index must stay readable");
+    // An index saved before pages had an explicit size starts at the bare root.
+    let mut old = load(&cache).unwrap();
+    old.snapshots[0].pages[0].request_url = fixture.root();
+    cache.write_index(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert_eq!(load(&cache).unwrap().snapshots.len(), 1);
+    old.snapshots[0].pages[0].request_url = format!("{}&count=48", fixture.root());
+    cache.write_index(&serde_json::to_vec(&old).unwrap()).unwrap();
+    assert!(load(&cache).is_err());
+
+    // A server that ignores `count` gives no evidence that anything is missing.
+    fixture.network.mode.store(13, Ordering::SeqCst);
+    let truncated = index.refresh(&cache, &fixture.root(), "en", &gate, &generation, 1).await.unwrap();
+    assert_eq!((truncated.pages.len(), truncated.entries.len()), (1, 10));
+    assert_eq!(truncated.completeness, "partial");
+    // A last page that omits the total does not hide what an earlier page announced.
+    fixture.network.mode.store(14, Ordering::SeqCst);
+    let short = index.refresh(&cache, &fixture.root(), "en", &gate, &generation, 1).await.unwrap();
+    assert_eq!((short.pages.len(), short.entries.len(), short.completeness.as_str()), (2, 2, "partial"));
+    // A page size the person configured is kept.
+    fixture.network.mode.store(12, Ordering::SeqCst);
+    let root = format!("{}&count=350", fixture.root());
+    let configured = index.refresh(&cache, &root, "en", &gate, &generation, 1).await.unwrap();
+    assert_eq!(configured.pages[0].request_url, root);
+    assert_eq!((configured.pages.len(), configured.completeness.as_str()), (2, "traversed"));
     fixture.stop().await;
 }
 

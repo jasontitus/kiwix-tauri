@@ -307,7 +307,9 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
   const [facetError, setFacetError] = useState("");
   const [facetRetry, setFacetRetry] = useState(0);
   const locale = getLocale();
-  const [sort, setSort] = useState("title");
+  // The catalog's own order puts the best matches first for a search; sorting one page by
+  // title would bury them. "catalog" keeps that order.
+  const [sort, setSort] = useState("catalog");
   const [direction, setDirection] = useState<"asc" | "desc">("asc");
   const [view, setView] = useState<"grid" | "list">("grid");
   const [source, setSource] = useState(settings.catalogUrl);
@@ -456,7 +458,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
   }
   const entries = useMemo(
     () =>
-      [...(page?.entries || [])].sort(
+      sort === "catalog" ? page?.entries || [] : [...(page?.entries || [])].sort(
         (a, b) =>
           (direction === "asc" ? 1 : -1) * compareArchives(a, b, sort) ||
           a.id.localeCompare(b.id),
@@ -646,6 +648,7 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
                     onChange={(event) => setSort(event.target.value)}
                     aria-label={t("Sort archives")}
                   >
+                    <option value="catalog">{t("Catalog order")}</option>
                     {archiveSortFields()
                       .filter(([field]) => field !== "available")
                       .map(([value, label]) => (
@@ -655,12 +658,14 @@ function CatalogSession({ settings, privacyGeneration, onError, onDownload, book
                       ))}
                   </select>
                 </label>
-                <button
-                  type="button"
-                  onClick={() => setDirection(direction === "asc" ? "desc" : "asc")}
-                >
-                  {direction === "asc" ? t("Ascending") : t("Descending")}
-                </button>
+                {sort !== "catalog" && (
+                  <button
+                    type="button"
+                    onClick={() => setDirection(direction === "asc" ? "desc" : "asc")}
+                  >
+                    {direction === "asc" ? t("Ascending") : t("Descending")}
+                  </button>
+                )}
                 <div className="segmented">
                   <button
                     type="button"

@@ -51,6 +51,8 @@ Reproductions used a Linux debug build in headless mode against fault servers on
 | cover images, 8 requests | allow metered downloads | 38.5 s | 38.2 s | 38.2 s |
 | cover images, 4 requests | private mode on | 18.5 s | 18.2 s | not measured |
 
+**Correction, found while fixing this:** only the map list reached this from the app itself. The cover rows were measured with requests sent straight to the service. The app's own cover requests left out the privacy generation and were refused before any network wait, so catalog covers never loaded at all. [FIXES.md](FIXES.md) covers both.
+
 Before the save, `snapshot` took 5 ms with the map request already hanging, so the save triggers the freeze. Method: a headless instance whose HTTPS proxy accepts connections and never answers.
 
 **Cause.**

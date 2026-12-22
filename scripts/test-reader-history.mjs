@@ -13,7 +13,8 @@ function visit(node) {
   if (ts.isFunctionDeclaration(node) && node.name?.text === "createDocumentHistory") factory = node;
   if (ts.isFunctionDeclaration(node) &&
       ["createDocumentHistory", "resetDocumentHistory", "expectHashNavigation", "traverseDocumentHistory",
-        "finishDocumentTraversal", "documentHistoryChanged", "navigationChanged", "stopAnnotationObservation"].includes(node.name?.text))
+        "finishDocumentTraversal", "documentHistoryChanged", "navigationChanged", "stopAnnotationObservation",
+        "pageHeight", "settleScrollRestore", "beginScrollRestore", "endScrollRestore", "restoringScroll"].includes(node.name?.text))
     bridgeFunctions.set(node.name.text, node);
   if (ts.isForOfStatement(node) && ts.isArrayLiteralExpression(node.expression) &&
       node.expression.elements.length === 2 &&
@@ -112,7 +113,8 @@ function bridge() {
   const context = vm.createContext({
     URL, location, history: native, sessionId: "active-session",
     uuid: /^[0-9a-f-]{36}$/, queueMicrotask,
-    window: { scrollTo() {} }, document: { title: "Fixture" },
+    window: { scrollTo() {} }, document: { title: "Fixture" }, scrollReadingTo() {},
+    startReadingTimer: () => 0, stopReadingTimer() {},
     requestAnimationFrame(callback) { frames.push(callback); },
     post(type, value) { events.push({ type, ...value }); },
     stopSpeech() {}, resetReadingPan() {}, readingScrollY: () => 0, resetReadAloud() {}, paintAnnotations() {}, selectionReport() {},
@@ -125,6 +127,10 @@ function bridge() {
     const documentHistory = createDocumentHistory(location.href);
     let expectedHashNavigation = null;
     let documentTraversal = null;
+    const scrollRestoreAttempts = 100;
+    const scrollRestoreGrace = 20;
+    let scrollRestore = null;
+    let unsettledScroll = null;
     ${historyWrappers.getText(tree)}
   `, context);
   return { context, events, frames, deltas, origin,

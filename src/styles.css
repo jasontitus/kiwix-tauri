@@ -1776,6 +1776,25 @@ button.download-open {
   padding-inline-start: 12px;
   margin-block: 10px;
 }
+.saved-highlights {
+  font-size: calc(12px * var(--system-text-scale, 1));
+  margin-block: 10px;
+}
+.saved-highlights p {
+  margin: 0;
+}
+.saved-highlights blockquote {
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 12px;
+  margin: 6px 0 0;
+}
+.saved-highlights blockquote p {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
 .reading-card > button {
   font-size: calc(12px * var(--system-text-scale, 1));
 }

@@ -26,6 +26,7 @@ import type {
 } from "../types";
 import { Modal, PagedResults } from "./UI";
 import { recentHistoryEntries } from "../recent-history";
+import { highlightText } from "../highlight-text";
 
 const ARTICLE_SUGGEST_DEBOUNCE_MS = 160;
 const ARTICLE_SUGGEST_LIMIT = 20;
@@ -60,6 +61,7 @@ export default function UnifiedSearch({
   const [matchingArticles, setMatchingArticles] = useState<TitleSuggestion[]>([]);
   const [articlesLoading, setArticlesLoading] = useState(false);
   const searchRequest = useRef<SearchRequest | null>(null);
+  const searchField = useRef<HTMLInputElement>(null);
   const articleRequestId = useRef(0);
   const alive = useRef(true);
   const recentHistory = useMemo(() => recentHistoryEntries(history), [history]);
@@ -191,7 +193,7 @@ export default function UnifiedSearch({
       bookmarks
         .map((bookmark) => ({
           item: bookmark,
-          haystack: `${bookmark.title} ${bookmark.bookId ? bookById.get(bookmark.bookId)?.title || "" : ""} ${bookmark.path} ${bookmark.note} ${bookmark.tags.join(" ")}`
+          haystack: `${bookmark.title} ${bookmark.bookId ? bookById.get(bookmark.bookId)?.title || "" : ""} ${bookmark.path} ${bookmark.note} ${bookmark.tags.join(" ")} ${highlightText(bookmark)}`
             .toLocaleLowerCase(),
         }))
         .sort((a, b) => a.item.title.localeCompare(b.item.title)),
@@ -240,14 +242,14 @@ export default function UnifiedSearch({
     onClose();
   }
   return (
-    <Modal title={t("Search")} onClose={onClose}>
+    <Modal title={t("Search")} onClose={onClose} initialFocus={searchField}>
       <div className="unified-search">
         <div className="toolbar compact-toolbar">
           <label className="search-field">
             <Search size={18} />
             <input
+              ref={searchField}
               type="search"
-              autoFocus
               value={query}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
@@ -317,7 +319,7 @@ export default function UnifiedSearch({
           </details>
         </div>
         <p className="muted" role="status">
-          {t("{count} results", { count })}
+          {needle || count ? t("{count} results", { count }) : null}
           {articlesLoading ? <> · {t("Searching…")}</> : null}
         </p>
         <div className="unified-results">
@@ -455,7 +457,7 @@ export default function UnifiedSearch({
               </PagedResults>
             </section>
           )}
-          {!count && (
+          {!count && !!needle && (
             <p className="unified-empty">
               {t(
                 "No matching tabs or articles. Try another search or enable another section.",
