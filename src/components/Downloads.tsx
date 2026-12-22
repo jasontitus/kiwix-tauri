@@ -462,6 +462,7 @@ export default function Downloads({
       case "completed": return t("Completed");
       case "unavailable": return t("Unavailable");
       case "preparing": return t("Preparing");
+      case "waiting": return t("Waiting for the download server");
       case "status": return jobStatus(decision.status);
     }
   }
@@ -1443,8 +1444,12 @@ export default function Downloads({
                       {live.kind === "verifying" && (
                         <span className="download-live-note">{t("Verifying…")}</span>
                       )}
+                      {live.kind === "waiting" && (
+                        <span className="download-live-note">{t("Kiwix keeps trying and continues by itself.")}</span>
+                      )}
                     </div>
                   )}
+                  {live?.kind === "waiting" && <p className="muted">{errorText(job.waiting)}</p>}
                   {kept && (
                     <>
                       {progress !== null && (

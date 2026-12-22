@@ -8,7 +8,7 @@ A review of kiwix-tauri for reliability, usability and performance, with propose
 | [Usability](USABILITY.md) | 22 | 5 | 13 | 4 |
 | [Performance](PERFORMANCE.md) | 6 | 2 | 1 | 3 |
 
-**Update:** the seven small fixes in the first group below are done. [FIXES.md](FIXES.md) records them. The three review documents still describe `cdfbf18`, before the fixes.
+**Update:** the seven small fixes in the first group below are done, and so are REL-2 and REL-3 from the downloads group. [FIXES.md](FIXES.md) records them. The three review documents still describe `cdfbf18`, before the fixes.
 
 ## In short
 

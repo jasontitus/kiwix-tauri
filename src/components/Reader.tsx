@@ -129,7 +129,7 @@ import {
   type MediaCheckpointAuthority,
   type MediaPlaybackPosition,
 } from "../reader-media-checkpoint";
-import { errorText } from "./UI";
+import { confirmAction, errorText, withHighlightCount } from "./UI";
 import "./reader.css";
 
 export type ReaderProps = {
@@ -4874,17 +4874,29 @@ export default function Reader(props: ReaderProps) {
   const removeBookmark = async () => {
     const current = tabRef.current;
     const key = bookmarkKey(current);
-    const existing = latest.current.bookmarks.find(
+    const saved = () => latest.current.bookmarks.find(
       (item) => bookmarkKey(item) === key,
     );
+    let existing = saved();
     if (!existing || latest.current.settings.readOnly || bookmarkWrite.current)
       return;
-    const draft = latest.current.workspace.bookmarkDrafts[key];
     const privacy = capturePrivacyContext();
     if (!privacy || !isPrivacyContextCurrent(privacy)) return;
     bookmarkWrite.current = true;
-    setBookmarkBusy(true);
     try {
+      // Same warning as the reading list, when something the person wrote goes
+      // too. The button stays enabled, so focus can return to it.
+      const unsaved = latest.current.workspace.bookmarkDrafts[key];
+      if (existing.note || existing.tags.length || existing.highlights.length || unsaved?.note.trim() || unsaved?.tags.trim()) {
+        if (!(await confirmAction(withHighlightCount(t(
+          "Remove “{title}” from your reading list? Its note and tags will also be removed.",
+          { title: existing.title },
+        ), [existing]), { confirmLabel: t("Remove"), danger: true }))) return;
+        existing = saved();
+        if (!existing || !alive.current || latest.current.settings.readOnly || !isPrivacyContextCurrent(privacy)) return;
+      }
+      setBookmarkBusy(true);
+      const draft = latest.current.workspace.bookmarkDrafts[key];
       await api("remove_bookmark", { id: existing.id, privacyGeneration: privacy.generation });
       if (!isPrivacyContextCurrent(privacy)) return;
       latest.current.onRefresh();

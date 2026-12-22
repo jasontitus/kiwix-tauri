@@ -119,7 +119,7 @@ pub(super) async fn resolve_metalink(
     source: &Url,
     signal: &mut watch::Receiver<Signal>,
     after: Option<&str>,
-) -> Result<Metalink, String> {
+) -> Result<Metalink, TransferError> {
     crate::transfer_policy::require_internet()?;
     let response = inner
         .client()
@@ -128,12 +128,14 @@ pub(super) async fn resolve_metalink(
         .header(ACCEPT_ENCODING, "identity")
         .send()
         .await
-        .map_err(|e| format!("Fetching Metalink: {e}"))?;
+        .map_err(|e| request_error("Fetching Metalink", e))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "Metalink server returned HTTP {}",
-            response.status()
-        ));
+        let message = format!("Metalink server returned HTTP {}", response.status());
+        return Err(if temporary_status(response.status()) {
+            TransferError::Unreachable(message)
+        } else {
+            TransferError::Fatal(message)
+        });
     }
     if response
         .content_length()
@@ -157,7 +159,7 @@ pub(super) async fn resolve_metalink(
         let count = reader
             .read(&mut buffer[..permit.bytes])
             .await
-            .map_err(|e| format!("Reading Metalink: {e}"))?;
+            .map_err(|e| TransferError::Unreachable(format!("Reading Metalink: {e}")))?;
         refund_bandwidth(inner, &permit, count)?;
         if count == 0 {
             break;
@@ -168,7 +170,7 @@ pub(super) async fn resolve_metalink(
         bytes.extend_from_slice(&buffer[..count]);
     }
     let xml = std::str::from_utf8(&bytes).map_err(|e| format!("Metalink is not UTF-8: {e}"))?;
-    parse_metalink(xml, &base, after)
+    Ok(parse_metalink(xml, &base, after)?)
 }
 
 /// Chooses the eligible mirror with the best priority. When `after` is one of

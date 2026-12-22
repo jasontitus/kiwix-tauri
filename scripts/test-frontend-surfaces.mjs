@@ -156,6 +156,7 @@ test("archive dialogs and editors recover without losing the current interaction
     for (let n = 0; n < "light b".length; n++) await page.keyboard.press("Backspace");
     await page.keyboard.type("photosynthesis");
     await visibleText(".unified-search", "Saved example");
+    await visibleText(".unified-search", "Chlorophyll absorbs light");
     await page.click("dialog[open] .modal-heading button");
     await page.waitForFunction(() => !document.querySelector("dialog[open]"));
   }

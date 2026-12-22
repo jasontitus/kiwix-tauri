@@ -344,3 +344,15 @@ test("jobs without a start stamp follow, newest first-seen first", () => {
     ["stamped", "second", "first"],
   );
 });
+
+test("a download waiting for its server says so, and is neither failed nor stalled at 0 B/s", () => {
+  const waiting = job({ status: "queued", waiting: "The connection was lost", downloaded: 40, total: 100, error: null });
+  assert.deepEqual(downloadStatusDecision(waiting, false, false), { kind: "waiting" });
+  assert.deepEqual(downloadLiveSummary(waiting), { kind: "waiting" });
+  assert.equal(downloadNotificationPhase(waiting), "active");
+  const queued = job({ status: "queued", error: null });
+  assert.deepEqual(downloadStatusDecision(queued, false, false), { kind: "status", status: "queued" });
+  assert.equal(downloadLiveSummary(queued).kind, "active");
+  // A pause made while waiting is a pause.
+  assert.equal(downloadStatusDecision(job({ status: "paused", waiting: "The connection was lost" }), false, false).kind, "paused");
+});

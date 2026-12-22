@@ -68,11 +68,13 @@ export function downloadNotificationPhase(job: DownloadJob): DownloadNotificatio
 export type DownloadLiveSummary =
   | { kind: "active"; bytesPerSecond: number; etaSeconds: number | null }
   | { kind: "paused" }
-  | { kind: "verifying" };
+  | { kind: "verifying" }
+  | { kind: "waiting" };
 
 export function downloadLiveSummary(job: DownloadJob): DownloadLiveSummary | null {
   if (job.status === "paused") return { kind: "paused" };
   if (job.status === "verifying") return { kind: "verifying" };
+  if (job.waiting && job.status === "queued") return { kind: "waiting" };
   if (
     job.error ||
     ["completed", "complete", "seeding", "failed", "error", "cancelled", "canceled"].includes(job.status)
@@ -109,6 +111,7 @@ export type DownloadStatusDecision =
   | { kind: "completed" }
   | { kind: "unavailable" }
   | { kind: "preparing" }
+  | { kind: "waiting" }
   | { kind: "status"; status: string };
 
 export function downloadStatusDecision(
@@ -132,6 +135,7 @@ export function downloadStatusDecision(
   if (["complete", "completed", "seeding", "composing", "validating"].includes(job.status)) {
     return { kind: "preparing" };
   }
+  if (job.status === "queued" && "waiting" in job && job.waiting) return { kind: "waiting" };
   return { kind: "status", status: job.status };
 }
 

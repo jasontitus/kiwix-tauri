@@ -13,7 +13,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { AlertCircle, BookOpen, LoaderCircle, X } from "lucide-react";
 import { t, formatBytes, formatNumber, getLocale } from "../i18n";
-import type { Book, CatalogEntry, Settings, TabLocation } from "../types";
+import type { Book, Bookmark, CatalogEntry, Settings, TabLocation } from "../types";
 import {
   ERROR_SITES,
   isSuspendedError,
@@ -524,6 +524,12 @@ function showNextConfirm() {
   if (!start) return;
   confirmShowing = true;
   start();
+}
+
+/** Adds the highlights that go with removed articles to an already translated warning. */
+export function withHighlightCount(message: string, items: Pick<Bookmark, "highlights">[]): string {
+  const count = items.reduce((sum, item) => sum + item.highlights.length, 0);
+  return count ? `${message} ${t("Highlights and comments")}: ${formatNumber(count)}.` : message;
 }
 
 /**

@@ -150,6 +150,8 @@ Worker types:
 | verifying | `publish_verified_download` | complete | `finalize.rs` |
 | verifying | finalize forbidden (private/read-only) | paused+interrupted | `finalize_durable_download` |
 | any non-complete | `stop()`: intent persisted before the worker acknowledges | paused / cancelled | `manager.rs::stop` |
+| downloading | the server stays unreachable after the quick retries (desktop) | queued + `waiting`; the worker keeps its row in `running` and gives its slot back | `acquisition.rs::execute` |
+| queued + `waiting` | delay over, or 288 attempts without progress (at least a day) | downloading, or failed | `acquisition.rs::execute` |
 | running | worker settlement, including a worker panic | paused / paused+interrupted / cancelled / failed | `acquisition.rs` |
 | paused / failed | `queue_resume` | queued, or complete through recovery | `manager.rs` |
 | queued / downloading on load | load repair | paused+interrupted | `persistence.rs` |
@@ -170,9 +172,13 @@ Start, resume, pause and cancel require `normal_writable` at dispatch entry (`di
 
 Each segment range is unstarted, partial or full. `durable` is copied into the journal on each `SYNC_INTERVAL` and on stop. Single-stream transfers retry transient connect errors (excluding deterministic redirect rejections) and HTTP `429`/`5xx` responses before checking `CONTENT_ENCODING` (so gzipped error responses still retry), and reset the body retry counter once payload bytes stream. SHA-256 verification runs on `spawn_blocking`.
 
+When the quick retries run out, `TransferError` decides what happens. `Unreachable` covers connection errors (a wrong address and an untrusted certificate included), `408`/`429`/`5xx`, broken bodies with a validator, and wrong replies while bytes are kept. On desktop the job then waits and tries again after 30 s, 1 min, 2 min and then every 5 min, plus up to a fifth more. New bytes reset the delay. After 288 attempts in a row without any, which takes at least a day and up to about three when the server never answers, the job becomes `failed` with the part kept; time asleep or behind other downloads does not count. `DownloadJob.waiting` holds the reason, which Downloads shows. On mobile the job becomes paused+interrupted instead, with the reason in `error`, and an automatic resume, if enabled, picks it up. Shared-library downloads and the iOS native transport for catalog downloads fail at once, as before. `Fatal` covers everything else: other `4xx`, refused redirects, size and checksum mismatches, disk space, and a connection lost when the server sent neither `ETag` nor `Last-Modified`.
+
+One wrong answer does not discard kept bytes. A segmented transfer starts over at once only for a `200` that begins with the ZIM signature and carries another validator. It also starts over when every quick retry in a row (about 80 seconds) got a `200` archive with the same validator, or a `416` that names another size of at least 80 bytes. After any other failure among them it waits and asks again. A single stream starts over for any `200` that begins with the ZIM signature, because its server may not support ranges, and fails with its part kept when every quick retry in a row got a `416` that names another size of at least 80 bytes. Every other such answer is retried and then waited out, and changes neither the part nor the saved total.
+
 A published HTTP archive can carry a separate `historyWarning` when saving the completion record or synchronizing its publication directory fails. Downloads displays the warning separately. Opening an available archive still requires its matching imported receipt. Recovery can use the previously saved publication intent.
 
-The frontend `downloadStatusDecision` (`src/download-state.ts`) uses this priority: confirmation > cancelled > paused(interrupted) > verifying > failed > seeding/completed > unavailable > preparing.
+The frontend `downloadStatusDecision` (`src/download-state.ts`) uses this priority: confirmation > cancelled > paused(interrupted) > verifying > failed > seeding/completed > unavailable > preparing > waiting.
 
 ---
 

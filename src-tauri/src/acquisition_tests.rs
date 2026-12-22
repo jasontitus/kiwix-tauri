@@ -204,7 +204,7 @@ async fn shared_history_retains_owned_parts_without_restoring_network_authority(
     let error = tokio::time::timeout(Duration::from_secs(2),
         download_request(&restored.inner, &id, internet_url, http::HeaderMap::new()))
         .await.expect("Missing local authority must fail before an Internet request").unwrap_err();
-    assert_eq!(error, SHARED_BROWSE_AGAIN);
+    assert_eq!(String::from(error), SHARED_BROWSE_AGAIN);
     tokio::time::timeout(Duration::from_secs(2), download_denied(&restored.inner, &id))
         .await.expect("A missing local grant must not wait on Internet policy");
     restored.cancel(&id).await.unwrap();
@@ -693,6 +693,7 @@ fn durable_stored(root: &Path, id: &str, bytes: &[u8], status: &str) -> StoredJo
             total: Some(total),
             error: None,
             history_warning: None,
+            waiting: None,
             speed: 0,
             eta_seconds: None,
             created_at: now(),
@@ -995,6 +996,7 @@ fn seed_partial(
         total: Some(total),
         error: None,
         history_warning: None,
+        waiting: None,
         speed: 0,
         eta_seconds: None,
         created_at: now(),
@@ -3033,6 +3035,12 @@ struct TestRangeState {
     /// `(end, count)`: the next `count` range responses that end at byte `end`
     /// stop after their first chunk, so each one fails after adding bytes.
     truncate_range: Option<(u64, u32)>,
+    /// `(reply, count)`: the next `count` range requests get exactly these
+    /// bytes, and a held response ends. No bytes at all is a dead connection.
+    broken: Option<(Vec<u8>, u32)>,
+    /// `(reply, count, seen)`: every range loses this many connections; the
+    /// first range to ask again gets `reply` once, and then all is well.
+    outage_then: Option<(Vec<u8>, u32, HashMap<String, u32>)>,
 }
 
 struct TestRangeServer {
@@ -3118,6 +3126,30 @@ async fn handle_test_connection(
             state.hold.as_ref().map(watch::Sender::subscribe),
         )
     };
+    let broken = {
+        let mut state = state.lock().unwrap();
+        let range = lower.lines().find_map(|line| line.strip_prefix("range: bytes=")?.split_once('-').map(|(_, end)| end.to_owned()));
+        let after = match (&mut state.outage_then, range) {
+            (Some((reply, count, seen)), Some(end)) => {
+                let seen = seen.entry(end).or_default();
+                *seen += 1;
+                Some(if *seen > *count { reply.clone() } else { Vec::new() })
+            }
+            _ => None,
+        };
+        if after.as_ref().is_some_and(|reply| !reply.is_empty()) {
+            state.outage_then = None;
+        }
+        after.or_else(|| state.broken.as_mut().filter(|(_, count)| lower.contains("\r\nrange:") && *count > 0).map(|(reply, count)| {
+            *count = count.saturating_sub(1);
+            reply.clone()
+        }))
+    };
+    if let Some(reply) = broken {
+        let _ = socket.write_all(&reply).await;
+        let _ = socket.shutdown().await;
+        return;
+    }
     if metalink && path.ends_with(".meta4") {
         let xml = format!(
             "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\"><file name=\"fixture.zim\"><size>{}</size><hash type=\"sha-256\">{}</hash><url>{base}/fixture.zim</url></file></metalink>",
@@ -3203,6 +3235,10 @@ async fn handle_test_connection(
                 1 => tokio::time::sleep(SYNC_INTERVAL + Duration::from_millis(100)).await,
                 2 => {
                     let _ = released.wait_for(|released| *released).await;
+                    let state = state.lock().unwrap();
+                    if state.broken.is_some() || state.outage_then.is_some() {
+                        return;
+                    }
                 }
                 _ => {}
             }
@@ -3235,6 +3271,8 @@ async fn test_range_server(
         hold: None,
         truncate_once: None,
         truncate_range: None,
+        broken: None,
+        outage_then: None,
     }));
     let server_state = Arc::clone(&state);
     let base = format!("http://{address}");
@@ -3851,6 +3889,7 @@ fn a_fully_durable_segmented_row_is_finalized_on_load() {
             total: Some(total),
             error: None,
             history_warning: None,
+            waiting: None,
             speed: 0,
             eta_seconds: None,
             created_at: now(),
@@ -5692,3 +5731,266 @@ async fn retry_asks_the_server_again_after_a_mirror_served_a_page_instead_of_the
     }
 }
 
+
+/// An error page as a mirror, cache or proxy sends it in place of the archive.
+fn error_page(headers: &str) -> Vec<u8> {
+    const PAGE: &str = "<html>Service page, not an archive. It is longer than the eighty bytes of a ZIM header.</html>";
+    format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{PAGE}", PAGE.len()).into_bytes()
+}
+
+const BARE_416: &[u8] = b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+async fn wait_for_waiting(manager: &DownloadManager, id: &str) -> DownloadJob {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = manager.inner.snapshot(id).unwrap().job;
+            if job.waiting.is_some() { return job; }
+            assert!(manager.inner.state().unwrap().running.contains_key(id), "the download gave up: {job:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the download never waited for its server")
+}
+
+/// A download with kept bytes whose server stops answering range requests with
+/// anything but `reply`, for `count` requests.
+async fn broken_transfer(segmented: bool, reply: &[u8], count: u32) -> (PathBuf, Arc<Store>, DownloadManager, TestRangeServer, String, Vec<u8>) {
+    transfer_with(segmented, |state| state.broken = Some((reply.to_vec(), count))).await
+}
+
+async fn transfer_with(segmented: bool, fault: impl Fn(&mut TestRangeState)) -> (PathBuf, Arc<Store>, DownloadManager, TestRangeServer, String, Vec<u8>) {
+    let body = zim_bytes(b'o', 2 * 1024 * 1024);
+    let server = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let id = if segmented {
+        server.hold_mid_range();
+        let job = manager.start(server.archive_url.clone(), root.clone(), None, None, None).await.unwrap();
+        wait_for_segment_progress(&manager, &job.id).await;
+        fault(&mut server.state.lock().unwrap());
+        server.release();
+        job.id.clone()
+    } else {
+        // Below the segment size the rest is fetched as one stream.
+        let kept = body.len() - 200 * 1024;
+        {
+            let mut state = server.state.lock().unwrap();
+            fault(&mut state);
+            state.advertise_ranges = false;
+        }
+        let id = seed_partial(&manager, &root, server.archive_url.clone(), &body[..kept], body.len() as u64);
+        // A direct link has no exact size of its own.
+        manager.inner.update(&id, |stored| stored.expected_size = None).unwrap();
+        manager.resume(&id, None).await.unwrap();
+        id
+    };
+    (root, store, manager, server, id, body)
+}
+
+#[tokio::test]
+async fn an_outage_longer_than_the_quick_retries_is_waited_out_without_the_user() {
+    for segmented in [true, false] {
+        let (root, store, manager, server, id, body) = broken_transfer(segmented, b"", u32::MAX).await;
+        let waiting = wait_for_waiting(&manager, &id).await;
+        assert_eq!((waiting.status.as_str(), waiting.error.as_deref()), ("queued", None));
+        assert!(waiting.downloaded > 0, "kept bytes are still reported");
+        assert!(waiting.waiting.as_deref().unwrap().contains("127.0.0.1"), "the reason names the server: {waiting:?}");
+        assert_eq!(manager.inner.slots.available_permits(), 3, "a waiting job must not hold up the others");
+        // It keeps trying, and keeps what it has.
+        let seen = server.range_requests().len();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while server.range_requests().len() < seen + 12 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("a waiting job must try again");
+        assert!(manager.inner.snapshot(&id).unwrap().job.downloaded >= waiting.downloaded);
+
+        server.state.lock().unwrap().broken = None;
+        let done = finished_job(&manager, &id).await;
+        assert_eq!((done.status.as_str(), done.waiting), ("complete", None), "segmented={segmented}: {:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), body);
+        assert_eq!(server.requests().len() - server.range_requests().len(), usize::from(segmented), "nothing was started over");
+        server.task.abort();
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_wrong_answer_never_discards_what_is_already_downloaded() {
+    let replies = [
+        ("page", error_page("")),
+        ("page with its own validator", error_page("ETag: \"page\"\r\n")),
+        ("encoded page", error_page("Content-Encoding: gzip\r\n")),
+        ("short page", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOops".to_vec()),
+        ("416 without a size", BARE_416.to_vec()),
+        ("416 from an empty file", b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()),
+        ("416 with the same size", b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */2097152\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()),
+    ];
+    for segmented in [true, false] {
+        for (name, reply) in &replies {
+            let (root, store, manager, server, id, body) = broken_transfer(segmented, reply, 1).await;
+            let done = finished_job(&manager, &id).await;
+            assert_eq!(done.status, "complete", "{name}, segmented={segmented}: {:?}", done.error);
+            assert_eq!(fs::read(&done.destination).unwrap(), body);
+            assert_eq!(server.requests().len() - server.range_requests().len(), usize::from(segmented), "{name}, segmented={segmented}: started over");
+            server.task.abort();
+            drop(manager);
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_server_that_only_sends_a_page_leaves_the_part_and_its_size_alone() {
+    let (root, store, manager, server, id, body) = broken_transfer(false, &error_page(""), u32::MAX).await;
+    let waiting = wait_for_waiting(&manager, &id).await;
+    assert_eq!(waiting.total, Some(body.len() as u64), "the page's length must not become the archive's");
+    let part = fs::read(paths(&waiting).unwrap().1).unwrap();
+    assert_eq!(part, body[..part.len()]);
+    assert_eq!(part.len(), body.len() - 200 * 1024);
+    manager.stop(&id, Signal::Pause).await.unwrap();
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn pausing_or_quitting_while_waiting_keeps_the_choice() {
+    let (root, store, manager, server, id, _) = broken_transfer(true, b"", u32::MAX).await;
+    wait_for_waiting(&manager, &id).await;
+    manager.stop(&id, Signal::Pause).await.unwrap();
+    let paused = manager.inner.snapshot(&id).unwrap().job;
+    assert_eq!((paused.status.as_str(), paused.interrupted, paused.waiting), ("paused", false, None));
+    manager.resume(&id, None).await.unwrap();
+    wait_for_waiting(&manager, &id).await;
+    // Quitting is not a pause: the next start may continue by itself.
+    manager.shutdown().await.unwrap();
+    drop(manager);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let saved = manager.inner.snapshot(&id).unwrap().job;
+    assert_eq!((saved.status.as_str(), saved.interrupted, saved.waiting), ("paused", true, None));
+    server.state.lock().unwrap().broken = None;
+    manager.resume_interrupted().await.unwrap();
+    let done = finished_job(&manager, &id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn waiting_ends_with_a_failure_that_keeps_the_part() {
+    let (root, store, manager, server, id, body) = broken_transfer(false, b"", u32::MAX).await;
+    manager.inner.unreachable_attempts.store(2, Ordering::Relaxed);
+    let failed = finished_job(&manager, &id).await;
+    assert_eq!((failed.status.as_str(), &failed.waiting), ("failed", &None));
+    let error = failed.error.as_deref().unwrap();
+    assert!(error.starts_with("Kiwix kept trying for more than a day. The last problem was: Kiwix could not connect to 127.0.0.1."), "{error}");
+    // Each attempt is one request and three quick retries.
+    assert_eq!(server.range_requests().len(), 3 * 4);
+    assert_eq!(fs::metadata(paths(&failed).unwrap().1).unwrap().len(), body.len() as u64 - 200 * 1024);
+    server.state.lock().unwrap().broken = None;
+    manager.resume(&id, None).await.unwrap();
+    assert_eq!(finished_job(&manager, &id).await.status, "complete");
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn saving_progress_does_not_move_the_shown_progress_back() {
+    let (root, store, manager, server, id, body) = broken_transfer(true, b"", u32::MAX).await;
+    wait_for_waiting(&manager, &id).await;
+    manager.stop(&id, Signal::Pause).await.unwrap();
+    let plan = manager.inner.snapshot(&id).unwrap().segments.unwrap();
+    let durable = plan.durable();
+    let counters = SegmentCounters::new(&plan);
+    let received = body.len() as u64 - 1;
+    manager.inner.update_memory(&id, |stored| stored.job.downloaded = received).unwrap();
+    // Also while the server stalls and the speed is zero.
+    persist_segment_progress(&manager.inner, &id, &plan, &counters, 0, true).unwrap();
+    assert_eq!(manager.inner.snapshot(&id).unwrap().job.downloaded, received);
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(root.join("state/downloads.json")).unwrap()).unwrap();
+    assert_eq!(saved[&id]["downloaded"], durable, "the saved row counts only bytes on disk");
+    // Once the transfer has stopped, the kept bytes are the true number.
+    persist_segment_progress(&manager.inner, &id, &plan, &counters, 0, false).unwrap();
+    assert_eq!(manager.inner.snapshot(&id).unwrap().job.downloaded, durable);
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_segment_starts_over_only_when_the_server_insists() {
+    let shorter = b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */1000000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let full = |body: &[u8]| {
+        let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"stable\"\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    };
+    for (name, reply) in [("another size", shorter.to_vec()), ("the same archive in full", full(&zim_bytes(b'o', 2 * 1024 * 1024)))] {
+        for (count, over) in [(1, 0), (u32::MAX, 1)] {
+            let (root, store, manager, server, id, body) = broken_transfer(true, &reply, count).await;
+            let whole = || server.requests().len() - server.range_requests().len() - 1;
+            if count == u32::MAX {
+                tokio::time::timeout(Duration::from_secs(20), async {
+                    while whole() == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+                }).await.expect("the transfer must start over in the end");
+                server.state.lock().unwrap().broken = None;
+            }
+            let done = finished_job(&manager, &id).await;
+            assert_eq!(done.status, "complete", "{name}: {:?}", done.error);
+            assert_eq!(fs::read(&done.destination).unwrap(), body);
+            assert_eq!(whole(), over, "{name}, {count} replies");
+            server.task.abort();
+            drop(manager);
+            drop(store);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_phone_pauses_with_the_reason_instead_of_waiting() {
+    let (root, store, manager, server, id, _) = broken_transfer(true, b"", u32::MAX).await;
+    manager.inner.unreachable_attempts.store(0, Ordering::Relaxed);
+    let paused = finished_job(&manager, &id).await;
+    assert_eq!((paused.status.as_str(), paused.interrupted, &paused.waiting), ("paused", true, &None));
+    assert!(paused.error.as_deref().unwrap().starts_with("Kiwix could not connect to 127.0.0.1"), "{:?}", paused.error);
+    server.state.lock().unwrap().broken = None;
+    manager.resume_interrupted().await.unwrap();
+    let done = finished_job(&manager, &id).await;
+    assert_eq!((done.status.as_str(), done.error), ("complete", None));
+    server.task.abort();
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn one_odd_answer_at_the_end_of_an_outage_discards_nothing() {
+    let mut full = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nETag: \"stable\"\r\nConnection: close\r\n\r\n", 2 * 1024 * 1024).into_bytes();
+    full.extend_from_slice(&zim_bytes(b'o', 2 * 1024 * 1024));
+    let shorter = b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */1000000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    for (segmented, name, reply) in [(true, "another size", &shorter), (true, "the same archive in full", &full), (false, "another size", &shorter)] {
+        // The odd answer is the one that uses up the quick retries. A segment
+        // has already spent one on the response that the outage cut off.
+        let lost = if segmented { SEGMENT_RETRIES - 1 } else { transfer::BODY_RETRIES } as u32;
+        let (root, store, manager, server, id, body) =
+            transfer_with(segmented, |state| state.outage_then = Some((reply.clone(), lost, HashMap::new()))).await;
+        wait_for_waiting(&manager, &id).await;
+        let done = finished_job(&manager, &id).await;
+        assert_eq!(done.status, "complete", "{name}, segmented={segmented}: {:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), body);
+        assert_eq!(server.requests().len() - server.range_requests().len(), usize::from(segmented), "{name}, segmented={segmented}: started over");
+        server.task.abort();
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}

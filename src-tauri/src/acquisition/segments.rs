@@ -71,25 +71,38 @@ impl SegmentTransfer {
 }
 
 pub(super) struct SegmentError {
-    pub(super) restart: bool,
-    pub(super) changed: bool,
-    pub(super) message: String,
+    kind: SegmentFailure,
+    message: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SegmentFailure {
+    /// See [`TransferError::Unreachable`].
+    Unreachable,
+    Fatal,
+    /// The kept bytes belong to another object, or ranges are not supported.
+    Restart { changed: bool },
 }
 
 impl SegmentError {
     pub(super) fn fatal(message: impl Into<String>) -> Self {
-        Self {
-            restart: false,
-            changed: false,
-            message: message.into(),
-        }
+        Self { kind: SegmentFailure::Fatal, message: message.into() }
+    }
+
+    pub(super) fn unreachable(message: impl Into<String>) -> Self {
+        Self { kind: SegmentFailure::Unreachable, message: message.into() }
     }
 
     pub(super) fn restart(changed: bool, message: impl Into<String>) -> Self {
-        Self {
-            restart: true,
-            changed,
-            message: message.into(),
+        Self { kind: SegmentFailure::Restart { changed }, message: message.into() }
+    }
+}
+
+impl From<TransferError> for SegmentError {
+    fn from(error: TransferError) -> Self {
+        match error {
+            TransferError::Unreachable(message) => Self::unreachable(message),
+            TransferError::Fatal(message) => Self::fatal(message),
         }
     }
 }
@@ -114,6 +127,11 @@ pub(super) fn accepts_ranges(headers: &reqwest::header::HeaderMap) -> bool {
         })
 }
 
+#[cfg(not(test))]
+const RETRY_UNIT: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const RETRY_UNIT: Duration = Duration::from_millis(20);
+
 pub(super) fn segment_delay(
     attempt: usize,
     index: usize,
@@ -124,9 +142,9 @@ pub(super) fn segment_delay(
         .filter(|seconds| *seconds > 0)
         .map(|seconds| Duration::from_secs(seconds.min(30)));
     let base = retry_after.unwrap_or_else(|| {
-        Duration::from_secs(1u64 << attempt.saturating_sub(1).min(4))
+        RETRY_UNIT * (1u32 << attempt.saturating_sub(1).min(4))
     });
-    base + Duration::from_millis((index as u64 * 137) % 1000)
+    base + RETRY_UNIT.mul_f64((index as u64 * 137 % 1000) as f64 / 1000.0)
 }
 
 pub(super) async fn segment_sleep(
@@ -211,6 +229,8 @@ pub(super) async fn segment_worker(
     let mut writer = BufWriter::with_capacity(WRITE_BUDGET, file);
     let mut buffer = vec![0u8; READ_BUDGET];
     let mut retries = 0usize;
+    // How many of those failures asked to start over.
+    let mut insisted = 0;
     // Ranges that ended early without a transport error. Unlike `retries` this
     // never resets, so such a server cannot keep the worker requesting forever.
     let mut short_bodies = 0u32;
@@ -258,18 +278,75 @@ pub(super) async fn segment_worker(
                 Err(error) => {
                     retries += 1;
                     if retries > SEGMENT_RETRIES {
-                        return Err(SegmentError::fatal(format!(
-                            "Requesting download segment: {error}"
-                        )));
+                        return Err(error.into());
                     }
-                    if !segment_sleep(&mut stop, &mut signal, segment_delay(retries, index, None)).await? {
-                        flush_segment(&mut writer, counters, index, done).await?;
-                        return Ok(());
-                    }
+                    retry_delay = Some(segment_delay(retries, index, None));
                     continue;
                 }
             },
         };
+        let mut response = response;
+        let status = response.status();
+        // One wrong answer must not discard everything kept so far. A reply
+        // that asks to start over is believed at once only when it begins a
+        // changed archive, and otherwise when it was the answer to every quick
+        // retry in a row. Any other unusable reply never discards anything.
+        let mut start_over = None;
+        let unusable = match status {
+            reqwest::StatusCode::PARTIAL_CONTENT => None,
+            reqwest::StatusCode::OK => {
+                let start = tokio::select! {
+                    biased;
+                    _ = stop.changed() => continue,
+                    _ = signal.changed() => continue,
+                    start = archive_start(&mut response) => start,
+                };
+                match start {
+                    Ok(Some(_)) => {
+                        let changed =
+                            response_validator(response.headers()).as_deref() != Some(plan.validator.as_str());
+                        if changed || counters.written_total() == 0 {
+                            return Err(SegmentError::restart(
+                                changed,
+                                "Server ignored a range request during a segmented transfer",
+                            ));
+                        }
+                        start_over = Some(false);
+                        Some("The download server no longer continues partial downloads".to_owned())
+                    }
+                    Ok(None) => Some("The download server sent something other than the archive".to_owned()),
+                    Err(error) => Some(format!("Receiving download segment: {error}")),
+                }
+            }
+            reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
+                let total = header_text(response.headers(), CONTENT_RANGE.as_str())
+                    .as_deref()
+                    .and_then(unsatisfied_range);
+                // Nothing shorter than its header is an archive.
+                if total.is_some_and(|total| total >= 80 && total != plan.total) {
+                    start_over = Some(true);
+                }
+                Some(format!("Download server returned HTTP {status} for a segment"))
+            }
+            other if temporary_status(other) => Some(format!("Download server returned HTTP {other} for a segment")),
+            other => {
+                return Err(SegmentError::fatal(format!(
+                    "Download server returned HTTP {other}"
+                )));
+            }
+        };
+        if let Some(reason) = unusable {
+            retries += 1;
+            insisted += usize::from(start_over.is_some());
+            if retries > SEGMENT_RETRIES {
+                return Err(match start_over {
+                    Some(changed) if insisted == retries => SegmentError::restart(changed, reason),
+                    _ => SegmentError::unreachable(reason),
+                });
+            }
+            retry_delay = Some(segment_delay(retries, index, Some(response.headers())));
+            continue;
+        }
         if response
             .headers()
             .get(CONTENT_ENCODING)
@@ -278,56 +355,6 @@ pub(super) async fn segment_worker(
             return Err(SegmentError::fatal(
                 "Encoded HTTP download cannot be resumed safely",
             ));
-        }
-        let status = response.status();
-        match status {
-            reqwest::StatusCode::PARTIAL_CONTENT => {}
-            reqwest::StatusCode::OK => {
-                let changed =
-                    response_validator(response.headers()).as_deref() != Some(plan.validator.as_str());
-                return Err(SegmentError::restart(
-                    changed,
-                    "Server ignored a range request during a segmented transfer",
-                ));
-            }
-            reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
-                return Err(SegmentError::restart(
-                    true,
-                    "416 response ended a segmented transfer",
-                ));
-            }
-            reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE => {
-                retries += 1;
-                if retries > SEGMENT_RETRIES {
-                    return Err(SegmentError::fatal(format!(
-                        "Download server returned HTTP {status} for a segment"
-                    )));
-                }
-                let delay = segment_delay(retries, index, Some(response.headers()));
-                if !segment_sleep(&mut stop, &mut signal, delay).await? {
-                    flush_segment(&mut writer, counters, index, done).await?;
-                    return Ok(());
-                }
-                continue;
-            }
-            other if other.is_server_error() => {
-                retries += 1;
-                if retries > SEGMENT_RETRIES {
-                    return Err(SegmentError::fatal(format!(
-                        "Download server returned HTTP {other}"
-                    )));
-                }
-                if !segment_sleep(&mut stop, &mut signal, segment_delay(retries, index, None)).await? {
-                    flush_segment(&mut writer, counters, index, done).await?;
-                    return Ok(());
-                }
-                continue;
-            }
-            other => {
-                return Err(SegmentError::fatal(format!(
-                    "Download server returned HTTP {other}"
-                )));
-            }
         }
         let Some(header_range) = response
             .headers()
@@ -436,6 +463,7 @@ pub(super) async fn segment_worker(
             // Like the single-stream path, count only failures in a row: a
             // multi-gigabyte range must survive more than eight drops in total.
             retries = 0;
+            insisted = 0;
             if since_sync.elapsed() >= SYNC_INTERVAL {
                 flush_segment(&mut writer, counters, index, done).await?;
                 since_sync = Instant::now();
@@ -448,10 +476,10 @@ pub(super) async fn segment_worker(
             }
             retries += 1;
             if retries > SEGMENT_RETRIES || short_bodies > SHORT_BODY_CONTINUES {
-                return Err(SegmentError::fatal(match body_error {
-                    Some(error) => format!("Receiving download segment: {error}"),
-                    None => "Download segment ended before its declared length".into(),
-                }));
+                return Err(match body_error {
+                    Some(error) => SegmentError::unreachable(format!("Receiving download segment: {error}")),
+                    None => SegmentError::fatal("Download segment ended before its declared length"),
+                });
             }
             retry_delay = Some(segment_delay(retries, index, None));
             continue;
@@ -468,6 +496,7 @@ pub(super) fn persist_segment_progress(
     plan: &SegmentPlan,
     counters: &SegmentCounters,
     speed: u64,
+    running: bool,
 ) -> Result<(), String> {
     let mut state = inner.state()?;
     let stored = state.jobs.get_mut(id).ok_or("Unknown download ID")?;
@@ -485,7 +514,7 @@ pub(super) fn persist_segment_progress(
         }
         (current.durable(), current.total)
     };
-    stored.job.downloaded = downloaded;
+    let received = std::mem::replace(&mut stored.job.downloaded, downloaded);
     stored.job.total = Some(total);
     stored.job.speed = speed;
     stored.job.eta_seconds = if speed > 0 {
@@ -495,6 +524,13 @@ pub(super) fn persist_segment_progress(
     };
     stored.job.updated_at = now();
     let journal = inner.stage(&state)?;
+    // The saved row counts only bytes known to be on disk. While the transfer
+    // runs, the screen keeps counting received ones and must not step back.
+    if running {
+        if let Some(stored) = state.jobs.get_mut(id) {
+            stored.job.downloaded = received.max(downloaded);
+        }
+    }
     drop(state);
     inner.publish(journal)
 }
@@ -503,7 +539,7 @@ pub(super) async fn run_segments(
     shared: Arc<SegmentTransfer>,
     signal: &mut watch::Receiver<Signal>,
     denial: impl Future<Output = ()>,
-) -> Result<SegmentRun, String> {
+) -> Result<SegmentRun, TransferError> {
     let SegmentTransfer { inner, id, part, identity, plan, counters, .. } = shared.as_ref();
     // The retained inode length is the region the filesystem may already have
     // charged to this transfer, including a resumed preallocation.
@@ -604,7 +640,7 @@ pub(super) async fn run_segments(
                     }
                 }
                 if last_persist.elapsed() >= SYNC_INTERVAL {
-                    persist_segment_progress(inner, id, plan, counters, last_speed)?;
+                    persist_segment_progress(inner, id, plan, counters, last_speed, true)?;
                     last_persist = Instant::now();
                 }
             }
@@ -612,17 +648,15 @@ pub(super) async fn run_segments(
     }
     stop_tx.send_replace(true);
     if let Some(outcome) = stop_outcome {
-        persist_segment_progress(inner, id, plan, counters, 0)?;
+        persist_segment_progress(inner, id, plan, counters, 0, false)?;
         return Ok(SegmentRun::Stopped(outcome));
     }
     if let Some(failure) = failure {
-        persist_segment_progress(inner, id, plan, counters, 0)?;
-        return if failure.restart {
-            Ok(SegmentRun::Restart {
-                changed: failure.changed,
-            })
-        } else {
-            Err(failure.message)
+        persist_segment_progress(inner, id, plan, counters, 0, false)?;
+        return match failure.kind {
+            SegmentFailure::Restart { changed } => Ok(SegmentRun::Restart { changed }),
+            SegmentFailure::Unreachable => Err(TransferError::Unreachable(failure.message)),
+            SegmentFailure::Fatal => Err(TransferError::Fatal(failure.message)),
         };
     }
     for (index, range) in plan.ranges.iter().enumerate() {
@@ -631,6 +665,6 @@ pub(super) async fn run_segments(
             return Err("Segmented download ended with an incomplete range".into());
         }
     }
-    persist_segment_progress(inner, id, plan, counters, 0)?;
+    persist_segment_progress(inner, id, plan, counters, 0, false)?;
     Ok(SegmentRun::Complete)
 }

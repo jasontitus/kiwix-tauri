@@ -426,6 +426,8 @@ export interface DownloadJob extends AcquisitionVerification {
   updatedAt?: string;
   /** True only for a pause left by shutdown or a crash; a manual pause is false. */
   interrupted?: boolean;
+  /** Why its server cannot be used just now. The job is queued and the app keeps trying. */
+  waiting?: string;
   downloaded: number;
   total: number | null;
   error: string | null;

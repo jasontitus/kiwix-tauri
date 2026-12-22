@@ -157,6 +157,8 @@ impl DownloadManager {
             #[cfg(test)]
             checksum_offset_on_growth: AtomicU64::new(0),
             #[cfg(test)]
+            unreachable_attempts: AtomicU64::new(u64::MAX),
+            #[cfg(test)]
             hash_delay: AtomicU64::new(0),
             #[cfg(test)]
             finalize_gate: Mutex::new(None),
@@ -806,6 +808,7 @@ impl DownloadManager {
             total: admission_size,
             error: None,
             history_warning: None,
+            waiting: None,
             speed: 0,
             eta_seconds: None,
             created_at: timestamp.clone(),
@@ -946,6 +949,7 @@ impl DownloadManager {
                 }
                 .into();
                 stored.job.interrupted = command == Signal::Interrupt;
+                stored.job.waiting = None;
                 stored.job.speed = 0;
                 stored.job.eta_seconds = None;
                 stored.job.error = None;

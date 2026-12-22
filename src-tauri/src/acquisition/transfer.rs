@@ -4,7 +4,82 @@
 #[allow(unused_imports)]
 use super::*;
 
-const BODY_RETRIES: usize = 3;
+pub(super) const BODY_RETRIES: usize = 3;
+
+/// Why a transfer stopped. Kept bytes stay valid in both cases.
+#[derive(Debug)]
+pub(super) enum TransferError {
+    /// The server could not be reached, or did not send the archive just now.
+    /// The same request may work later.
+    Unreachable(String),
+    /// Repeating the request cannot help.
+    Fatal(String),
+}
+
+impl From<String> for TransferError {
+    fn from(message: String) -> Self {
+        Self::Fatal(message)
+    }
+}
+
+impl From<&str> for TransferError {
+    fn from(message: &str) -> Self {
+        Self::Fatal(message.into())
+    }
+}
+
+impl From<TransferError> for String {
+    fn from(error: TransferError) -> Self {
+        let (TransferError::Unreachable(message) | TransferError::Fatal(message)) = error;
+        message
+    }
+}
+
+/// A refused redirect or a malformed request fails the same way every time.
+/// Everything else that prevents a response can be over a moment later: a
+/// sign-in network breaks names and certificates too. The person sees the
+/// reason while the download waits, so that a wrong address can be noticed.
+pub(super) fn request_error(action: &str, error: reqwest::Error) -> TransferError {
+    if error.is_redirect() || error.is_builder() {
+        return TransferError::Fatal(format!("{action}: {error}"));
+    }
+    let host = error.url().and_then(Url::host_str).unwrap_or("the download server");
+    let mut cause = std::error::Error::source(&error);
+    let mut certificate = false;
+    while let Some(error) = cause {
+        certificate |= error.to_string().to_ascii_lowercase().contains("certificate");
+        cause = error.source();
+    }
+    TransferError::Unreachable(if certificate {
+        format!("Kiwix could not make a secure connection to {host}")
+    } else if error.is_timeout() {
+        format!("{host} did not answer in time")
+    } else {
+        format!("Kiwix could not connect to {host}. Check the address and your internet connection")
+    })
+}
+
+pub(super) fn temporary_status(status: reqwest::StatusCode) -> bool {
+    matches!(status, reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::REQUEST_TIMEOUT)
+        || status.is_server_error()
+}
+
+/// The start of a full (200) response, or `None` when it is not a ZIM archive.
+/// A mirror, cache or proxy can send an error page with status 200, and that
+/// must never replace bytes that are already kept.
+pub(super) async fn archive_start(response: &mut TransferResponse) -> Result<Option<bytes::Bytes>, String> {
+    if response.headers().get(CONTENT_ENCODING).is_some_and(|value| value.as_bytes() != b"identity") {
+        return Ok(None);
+    }
+    let mut start = bytes::BytesMut::new();
+    while start.len() < 80 {
+        match response.chunk().await? {
+            Some(chunk) => start.extend_from_slice(&chunk),
+            None => return Ok(None),
+        }
+    }
+    Ok(start.starts_with(b"ZIM\x04").then(|| start.freeze()))
+}
 
 pub(super) fn settle_worker_result(result: Result<Outcome, String>, action: Signal) -> Result<Outcome, String> {
     // Publication is already committed at Complete. Every earlier outcome,
@@ -21,11 +96,22 @@ pub(super) fn settle_worker_result(result: Result<Outcome, String>, action: Sign
     }
 }
 
+/// Whether the bytes kept in a single-stream part begin an archive. A page that
+/// a server once sent in its place is not worth keeping. Leaves the file at
+/// `resume`, where the next byte belongs.
+async fn starts_as_archive(file: &mut tokio::fs::File, resume: u64) -> Result<bool, String> {
+    let mut magic = [0u8; 4];
+    file.seek(std::io::SeekFrom::Start(0)).await.map_err(|e| e.to_string())?;
+    let archive = file.read_exact(&mut magic).await.is_ok() && magic == *b"ZIM\x04";
+    file.seek(std::io::SeekFrom::Start(resume)).await.map_err(|e| e.to_string())?;
+    Ok(archive)
+}
+
 pub(super) async fn execute_transfer(
     inner: &Arc<Inner>,
     id: &str,
     signal: &mut watch::Receiver<Signal>,
-) -> Result<Outcome, String> {
+) -> Result<Outcome, TransferError> {
     require_download_network(inner, id, &inner.snapshot(id)?.job.url)?;
     let network_denied = download_denied(inner, id);
     tokio::pin!(network_denied);
@@ -44,6 +130,7 @@ pub(super) async fn execute_transfer(
     inner.update(id, |stored| {
         if stored.job.status == "queued" {
             stored.job.status = "downloading".into();
+            stored.job.waiting = None;
             stored.job.error = None;
         }
     })?;
@@ -95,10 +182,11 @@ pub(super) async fn execute_transfer(
                         stored.expected_size = Some(resolved.size);
                         stored.job.total = Some(resolved.size);
                         stored.job.sha256 = resolved.sha256;
-                    }),
+                    }).map_err(TransferError::from),
                     // The mirror chosen earlier is still usable when the
                     // Metalink itself cannot be fetched again.
-                    Err(error) if previous.is_some() && error != "MOBILE_NETWORK_BLOCKED" => Ok(()),
+                    Err(TransferError::Unreachable(_)) if previous.is_some() => Ok(()),
+                    Err(TransferError::Fatal(error)) if previous.is_some() && error != "MOBILE_NETWORK_BLOCKED" => Ok(()),
                     Err(error) => Err(error),
                 }
             } else {
@@ -110,19 +198,19 @@ pub(super) async fn execute_transfer(
                     if stored.expected_size.is_none() {
                         stored.job.total = None;
                     }
-                })
+                }).map_err(TransferError::from)
             }
         };
         tokio::select! {
             biased;
-            _ = &mut network_denied => return stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await,
+            _ = &mut network_denied => return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?),
             _ = signal.changed() => {
                 let action = *signal.borrow();
-                return stop_file(inner, id, &mut file, downloaded, action).await;
+                return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
             }
             result = resolution => match result {
-                Err(error) if error == "MOBILE_NETWORK_BLOCKED" => {
-                    return stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await;
+                Err(TransferError::Fatal(error)) if error == "MOBILE_NETWORK_BLOCKED" => {
+                    return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?);
                 }
                 other => other?,
             },
@@ -208,6 +296,8 @@ pub(super) async fn execute_transfer(
     // loop lets a short-range server issue request after request forever.
     let mut short_body_continues = 0u32;
     let mut body_retries = 0;
+    // How many quick retries in a row were refused with another size.
+    let mut other_objects = 0;
     let mut retry_delay = None;
     'transfer: {
     if complete_part {
@@ -280,19 +370,19 @@ pub(super) async fn execute_transfer(
     }
     loop {
         if require_download_network(inner, id, &snapshot.job.url).is_err() {
-            return stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await;
+            return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?);
         }
         if *signal.borrow() != Signal::Run {
             let action = *signal.borrow();
-            return stop_file(inner, id, &mut file, downloaded, action).await;
+            return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
         }
         if let Some(delay) = retry_delay.take() {
             tokio::select! {
                 biased;
-                _ = &mut network_denied => return stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await,
+                _ = &mut network_denied => return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?),
                 _ = signal.changed() => {
                     let action = *signal.borrow();
-                    return stop_file(inner, id, &mut file, downloaded, action).await;
+                    return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
                 }
                 _ = tokio::time::sleep(delay) => {}
             }
@@ -310,18 +400,14 @@ pub(super) async fn execute_transfer(
         }
         let response = tokio::select! {
             biased;
-            _ = &mut network_denied => return stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await,
+            _ = &mut network_denied => return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?),
             _ = signal.changed() => {
                 let action = *signal.borrow();
-                return stop_file(inner, id, &mut file, downloaded, action).await;
+                return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
             }
             result = download_request(inner, id, transfer.clone(), headers) => match result {
                 Ok(response) => response,
-                Err(error)
-                    if error.starts_with("Requesting download:")
-                        && !error.contains("Unsafe HTTP redirect")
-                        && !error.contains("Too many HTTP redirects")
-                        && body_retries < BODY_RETRIES =>
+                Err(TransferError::Unreachable(_)) if body_retries < BODY_RETRIES =>
                 {
                     body_retries += 1;
                     retry_delay = Some(segment_delay(body_retries, 0, None));
@@ -331,12 +417,42 @@ pub(super) async fn execute_transfer(
             },
         };
         let status = response.status();
-        if (status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
-            && body_retries < BODY_RETRIES
-        {
+        if temporary_status(status) {
+            if body_retries >= BODY_RETRIES {
+                return Err(TransferError::Unreachable(format!("Download server returned HTTP {status}")));
+            }
             body_retries += 1;
             retry_delay = Some(segment_delay(body_retries, 0, Some(response.headers())));
             continue;
+        }
+        let mut response = response;
+        let mut full_start = None;
+        if resumed && status == reqwest::StatusCode::OK && starts_as_archive(&mut file, downloaded).await? {
+            // This reply would replace everything kept so far. Until it proves
+            // to be an archive it changes nothing, not even the saved total.
+            let start = tokio::select! {
+                biased;
+                _ = &mut network_denied => return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?),
+                _ = signal.changed() => {
+                    let action = *signal.borrow();
+                    return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
+                }
+                start = archive_start(&mut response) => start,
+            };
+            match start {
+                Ok(Some(start)) => full_start = Some(start),
+                other => {
+                    if body_retries >= BODY_RETRIES {
+                        return Err(TransferError::Unreachable(match other {
+                            Err(error) => format!("Receiving download: {error}"),
+                            Ok(_) => "The download server sent something other than the archive".into(),
+                        }));
+                    }
+                    body_retries += 1;
+                    retry_delay = Some(segment_delay(body_retries, 0, None));
+                    continue;
+                }
+            }
         }
         if response
             .headers()
@@ -350,8 +466,24 @@ pub(super) async fn execute_transfer(
                 .headers()
                 .get(CONTENT_RANGE)
                 .and_then(|h| h.to_str().ok())
-                .and_then(unsatisfied_range)
-                .ok_or("416 response has no valid bytes */length Content-Range")?;
+                .and_then(unsatisfied_range);
+            // The missing rest was asked for, so any 416 that does not say
+            // that nothing is missing is wrong or about another object. Ask
+            // again before believing it.
+            if resumed && snapshot.job.total != Some(downloaded) && total != Some(downloaded) {
+                // Nothing shorter than its header is an archive.
+                let other_object = total.is_some_and(|total| total >= 80 && snapshot.job.total != Some(total));
+                other_objects += usize::from(other_object);
+                if body_retries < BODY_RETRIES {
+                    body_retries += 1;
+                    retry_delay = Some(segment_delay(body_retries, 0, None));
+                    continue;
+                }
+                if !other_object || other_objects <= BODY_RETRIES {
+                    return Err(TransferError::Unreachable("The download server refused to continue the download".into()));
+                }
+            }
+            let total = total.ok_or("416 response has no valid bytes */length Content-Range")?;
             if !resumed
                 || total != downloaded
                 || snapshot.expected_size.is_some_and(|n| n != total)
@@ -366,7 +498,7 @@ pub(super) async fn execute_transfer(
             break 'transfer;
         }
         if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(format!("Download server returned HTTP {status}"));
+            return Err(format!("Download server returned HTTP {status}").into());
         }
         let content_length = header_u64(response.headers(), CONTENT_LENGTH.as_str())?;
         let (total, response_bytes, append) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
@@ -407,7 +539,7 @@ pub(super) async fn execute_transfer(
             if expected != actual {
                 return Err(format!(
                     "Download size differs from expected size: {actual} versus {expected}"
-                ));
+                ).into());
             }
         }
         // Reject a known per-file filesystem limit before discarding a resumable part.
@@ -566,8 +698,8 @@ pub(super) async fn execute_transfer(
             }
         })?;
         let mut received = 0u64;
-        let stream = response
-            .bytes_stream()
+        let stream = futures_util::stream::iter(full_start.map(Ok))
+            .chain(response.bytes_stream())
             .map(|result| result.map_err(std::io::Error::other));
         futures_util::pin_mut!(stream);
         let mut reader = StreamReader::new(stream);
@@ -577,14 +709,14 @@ pub(super) async fn execute_transfer(
         let body_error = loop {
             let Some(permit) = bandwidth_permit(inner, signal).await? else {
                 let action = *signal.borrow();
-                return stop_buffered(inner, id, &mut writer, downloaded, action).await;
+                return Ok(stop_buffered(inner, id, &mut writer, downloaded, action).await?);
             };
             let result = tokio::select! {
                 biased;
-                _ = &mut network_denied => return stop_buffered(inner, id, &mut writer, downloaded, Signal::Interrupt).await,
+                _ = &mut network_denied => return Ok(stop_buffered(inner, id, &mut writer, downloaded, Signal::Interrupt).await?),
                 _ = signal.changed() => {
                     let action = *signal.borrow();
-                    return stop_buffered(inner, id, &mut writer, downloaded, action).await;
+                    return Ok(stop_buffered(inner, id, &mut writer, downloaded, action).await?);
                 }
                 result = reader.read(&mut buffer[..permit.bytes]) => result,
             };
@@ -602,6 +734,7 @@ pub(super) async fn execute_transfer(
             // Payload bytes are flowing; reset request-phase retry count so
             // transient connect/5xx retries do not starve mid-stream recovery.
             body_retries = 0;
+            other_objects = 0;
             let chunk = &buffer[..count];
             let next_received = received
                 .checked_add(chunk.len() as u64)
@@ -679,8 +812,8 @@ pub(super) async fn execute_transfer(
             // next response must pass the normal If-Range/Content-Range and
             // validator checks; QUIC and unvalidated representations are not
             // retried through this path.
-            if !retryable_body || downloaded == 0 || body_retries >= BODY_RETRIES {
-                return Err(format!("Receiving download: {error}"));
+            if !retryable_body {
+                return Err(format!("Receiving download: {error}").into());
             }
             writer.flush().await.map_err(|error| format!("Flushing download: {error}"))?;
             file = writer.into_inner();
@@ -690,6 +823,9 @@ pub(super) async fn execute_transfer(
                 stored.job.speed = 0;
                 stored.job.eta_seconds = None;
             })?;
+            if downloaded == 0 || body_retries >= BODY_RETRIES {
+                return Err(TransferError::Unreachable(format!("Receiving download: {error}")));
+            }
             body_retries += 1;
             retry_delay = Some(segment_delay(body_retries, 0, None));
             checkpoint = Instant::now();
@@ -779,15 +915,15 @@ pub(super) async fn execute_transfer(
             VerificationOutcome::Failed => {
                 return Err(receipt.error.clone().unwrap_or_else(|| {
                     "Downloaded archive failed its advertised SHA-256 checksum; cancel and start a new download".into()
-                }))
+                }).into())
             }
             VerificationOutcome::Passed => {
                 let digest = receipt.sha256.clone();
                 verify_expected_digest(&snapshot, downloaded, &digest)?;
                 if let Some(action) = worker_stop_action(inner, signal)? {
-                    return stop_file(inner, id, &mut file, downloaded, action).await;
+                    return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
                 }
-                return publish_verified_download(
+                return Ok(publish_verified_download(
                     inner,
                     id,
                     file.into_std().await,
@@ -795,7 +931,7 @@ pub(super) async fn execute_transfer(
                     &digest,
                     identity,
                     FinalizeMode::Worker,
-                );
+                )?);
             }
         }
     }
@@ -827,7 +963,7 @@ pub(super) async fn execute_transfer(
         }
     };
     if let Some(action) = stop {
-        return stop_file(inner, id, &mut file, downloaded, action).await;
+        return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
     }
     #[cfg(test)]
     pass_verify_gate(inner, 1).await;
@@ -840,7 +976,7 @@ pub(super) async fn execute_transfer(
         // Privacy or read-only revocation is a hard stop even without a new
         // signal, so a policy change can never leave hashing running.
         if finalize_forbidden(inner) {
-            return stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await;
+            return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?);
         }
         // Probe at most one byte past the admitted length so appends cannot extend the pass.
         let remaining = downloaded - hashed;
@@ -854,7 +990,7 @@ pub(super) async fn execute_transfer(
                 if worker_stop_action(inner, signal)?.is_none() {
                     continue;
                 }
-                return stop_file(inner, id, &mut file, downloaded, action).await;
+                return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
             }
             result = file.read(&mut buffer[..limit]) => result.map_err(|e| format!("Reading download checksum: {e}"))?,
         };
@@ -895,13 +1031,13 @@ pub(super) async fn execute_transfer(
     let digest = hex::encode(hasher.finalize());
     if let Err(error) = verify_expected_digest(&snapshot, downloaded, &digest) {
         record_verification_failure(inner, id, after, &digest, &error);
-        return Err(error);
+        return Err(error.into());
     }
     record_verification_success(inner, id, after.clone(), &digest)?;
     if let Some(action) = worker_stop_action(inner, signal)? {
-        return stop_file(inner, id, &mut file, downloaded, action).await;
+        return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
     }
-    publish_verified_download(
+    Ok(publish_verified_download(
         inner,
         id,
         file.into_std().await,
@@ -909,5 +1045,5 @@ pub(super) async fn execute_transfer(
         &digest,
         after,
         FinalizeMode::Worker,
-    )
+    )?)
 }

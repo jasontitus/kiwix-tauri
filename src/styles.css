@@ -1788,7 +1788,8 @@ button.download-open {
   padding-inline-start: 12px;
   margin: 6px 0 0;
 }
-.saved-highlights blockquote p {
+.saved-highlights blockquote p,
+.unified-highlight {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;

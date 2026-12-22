@@ -92,6 +92,10 @@ pub struct DownloadJob {
     /// True only for running/queued work interrupted by shutdown, never a manual pause.
     #[serde(default)]
     pub interrupted: bool,
+    /// Why the server cannot be used just now. The job is queued and its worker
+    /// keeps trying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<String>,
     pub downloaded: u64,
     pub total: Option<u64>,
     pub error: Option<String>,
@@ -689,6 +693,8 @@ struct Inner {
     /// Test observability: retained file position when verification detects growth.
     #[cfg(test)]
     checksum_offset_on_growth: AtomicU64,
+    #[cfg(test)]
+    unreachable_attempts: AtomicU64,
     /// Test-only per-chunk delay so a foreground cycle can be interleaved.
     #[cfg(test)]
     hash_delay: AtomicU64,
@@ -1519,6 +1525,16 @@ thread_local! {
 }
 
 impl Inner {
+    /// Attempts in a row without any progress before a waiting job fails: at
+    /// least a day of them. Counting attempts leaves out time spent asleep or behind
+    /// other downloads. Zero means that this device does not wait at all.
+    fn unreachable_attempts(&self) -> u64 {
+        #[cfg(test)]
+        return self.unreachable_attempts.load(Ordering::Relaxed);
+        #[cfg(not(test))]
+        if cfg!(mobile) { 0 } else { 24 * 12 }
+    }
+
     async fn client(&self) -> Result<&reqwest::Client, String> {
         self.client.get_or_try_init(|| async { http_client(true) }).await
     }
@@ -1715,17 +1731,17 @@ async fn download_denied(inner: &Inner, id: &str) {
     }
 }
 
-async fn download_request(inner: &Inner, id: &str, url: Url, headers: http::HeaderMap) -> Result<TransferResponse, String> {
+async fn download_request(inner: &Inner, id: &str, url: Url, headers: http::HeaderMap) -> Result<TransferResponse, TransferError> {
     let source = inner.snapshot(id)?.job.url;
     match shared_grant(inner, id, &source)? {
         Some(grant) => {
             grant.validate_url(url.as_str())?;
-            grant.request(&headers).await
+            Ok(grant.request(&headers).await?)
         }
         None => {
             checked_url(url.as_str(), true)?;
             inner.client().await?.get(url).headers(headers).send().await.map(TransferResponse::Http)
-                .map_err(|e| format!("Requesting download: {e}"))
+                .map_err(|e| request_error("Requesting download", e))
         }
     }
 }
@@ -1818,6 +1834,7 @@ fn spawn_download_worker(inner: &Arc<Inner>, state: &mut State, id: &str, mode: 
                 if let Some(stored) = state.jobs.get_mut(&id) {
                     stored.job.speed = 0;
                     stored.job.eta_seconds = None;
+                    let waiting = stored.job.waiting.take();
                     stored.job.updated_at = now();
                     match result {
                         Ok(Outcome::Complete) => {}
@@ -1829,7 +1846,7 @@ fn spawn_download_worker(inner: &Arc<Inner>, state: &mut State, id: &str, mode: 
                         Ok(Outcome::Interrupted) => {
                             stored.job.status = "paused".into();
                             stored.job.interrupted = true;
-                            stored.job.error = None;
+                            stored.job.error = waiting;
                         }
                         Ok(Outcome::Cancelled) => {
                             stored.job.status = "cancelled".into();
@@ -2012,7 +2029,76 @@ async fn execute(
     if inner.snapshot(id)?.native.is_some() {
         return execute_native(&inner, id, signal, true).await;
     }
-    execute_transfer(&inner, id, &mut signal).await
+    let mut attempt = 0u32;
+    loop {
+        let before = inner.snapshot(id)?.job.downloaded;
+        let reason = match execute_transfer(&inner, id, &mut signal).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(TransferError::Fatal(error)) => return Err(error),
+            Err(TransferError::Unreachable(reason)) => reason,
+        };
+        let stored = inner.snapshot(id)?;
+        // A nearby library is gone when its device leaves; browsing it again
+        // is what finds it.
+        if stored.job.url.starts_with("kiwix-library:") {
+            return Err(reason);
+        }
+        let reason = if reason.starts_with("Receiving download") {
+            "The connection to the download server was lost".to_owned()
+        } else {
+            reason
+        };
+        if attempt == 0 {
+            crate::diagnostics::record(&inner.store, "downloads", Some(&format!("Waiting for a download server: {reason}")));
+        }
+        // Both ends of a transfer count bytes on disk here, so this is progress
+        // that was kept.
+        if stored.job.downloaded > before {
+            attempt = 0;
+        }
+        attempt += 1;
+        let limit = inner.unreachable_attempts();
+        if limit > 0 && u64::from(attempt) > limit {
+            return Err(format!("Kiwix kept trying for more than a day. The last problem was: {reason}. What is already downloaded is kept. Choose Retry to continue"));
+        }
+        // The transfer slot is free while this job waits, so jobs that can
+        // reach their server go ahead.
+        inner.update(id, |stored| {
+            // A pause or cancel saved meanwhile must survive.
+            if matches!(stored.job.status.as_str(), "queued" | "downloading") {
+                stored.job.status = "queued".into();
+                stored.job.waiting = Some(reason);
+                stored.job.speed = 0;
+                stored.job.eta_seconds = None;
+            }
+        })?;
+        // A phone limits background time, so it stops here, keeps the reason on
+        // the row and continues when the app next resumes interrupted downloads.
+        if limit == 0 {
+            return Ok(Outcome::Interrupted);
+        }
+        let network_denied = download_denied(&inner, id);
+        tokio::select! {
+            biased;
+            _ = network_denied => return Ok(Outcome::Interrupted),
+            _ = signal.changed() => {}
+            _ = tokio::time::sleep(unreachable_delay(attempt)) => {}
+        }
+        if *signal.borrow() != Signal::Run {
+            return Ok(signal_outcome(*signal.borrow()));
+        }
+    }
+}
+
+/// Pause before trying an unreachable server again: 30 seconds, 1 minute,
+/// 2 minutes, then every 5 minutes, spread by up to a fifth so that many
+/// readers do not return to a recovering server together.
+fn unreachable_delay(attempt: u32) -> Duration {
+    #[cfg(not(test))]
+    let base = Duration::from_secs(match attempt { 0 | 1 => 30, 2 => 60, 3 => 120, _ => 300 });
+    #[cfg(test)]
+    let base = Duration::from_millis(100 * u64::from(attempt.min(3)));
+    base + base.mul_f64(f64::from(Uuid::new_v4().as_bytes()[0]) / 1280.0)
 }
 
 #[cfg(target_os = "ios")]

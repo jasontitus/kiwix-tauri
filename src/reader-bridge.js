@@ -1963,11 +1963,14 @@
     const y = readingScrollY();
     if (restore) {
       if (Math.abs(y - restore.at) <= 2) return true;
-      // A page moves by itself when it gets shorter, or when content appears
-      // above the text. Any other scrolling is the person's, even without an
-      // input event, as from assistive technology.
+      // A page moves by itself when it gets shorter, when content appears above
+      // the text, or when a taller window pushes a short page to its new end.
+      // Any other scrolling is the person's, even without an input event, as
+      // from assistive technology.
       const height = pageHeight();
-      if (height < restore.height || (height > restore.height && y > restore.at && !restore.reached)) {
+      if (height < restore.height || (!restore.reached && (y > restore.at
+        ? height > restore.height
+        : y >= height - window.innerHeight - 2))) {
         restore.height = height;
         restore.at = y;
         return true;

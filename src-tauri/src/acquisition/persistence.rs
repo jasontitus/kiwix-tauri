@@ -276,6 +276,7 @@ pub(super) fn validate_loaded_download(id: &str, stored: &mut StoredJob) -> Resu
             return Ok(());
         }
     }
+    stored.job.waiting = None;
     if matches!(stored.job.status.as_str(), "downloading" | "queued") {
         stored.job.status = "paused".into();
         stored.job.interrupted = true;

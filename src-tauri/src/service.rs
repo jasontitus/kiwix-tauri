@@ -3077,7 +3077,7 @@ impl Service {
                 .any(|job| crate::update::transfer_in_progress(&job.status))
             {
                 return Ok(Some(
-                    "A download is still in progress. Finish or cancel it before installing an update."
+                    "A download is still in progress. Finish, pause or cancel it before installing an update."
                         .into(),
                 ));
             }
@@ -3095,7 +3095,7 @@ impl Service {
                 .any(|job| crate::update::transfer_in_progress(&job.status))
             {
                 return Ok(Some(
-                    "A download is still in progress. Finish or cancel it before installing an update."
+                    "A download is still in progress. Finish, pause or cancel it before installing an update."
                         .into(),
                 ));
             }
@@ -3108,7 +3108,7 @@ impl Service {
                 .any(|job| crate::update::transfer_in_progress(&job.status))
             {
                 return Ok(Some(
-                    "A download is still in progress. Finish or cancel it before installing an update."
+                    "A download is still in progress. Finish, pause or cancel it before installing an update."
                         .into(),
                 ));
             }

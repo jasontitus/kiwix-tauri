@@ -26,7 +26,7 @@ import type {
 } from "../types";
 import { Modal, PagedResults } from "./UI";
 import { recentHistoryEntries } from "../recent-history";
-import { highlightText } from "../highlight-text";
+import { highlightMatches, highlightText } from "../highlight-text";
 
 const ARTICLE_SUGGEST_DEBOUNCE_MS = 160;
 const ARTICLE_SUGGEST_LIMIT = 20;
@@ -410,6 +410,9 @@ export default function UnifiedSearch({
                         t("Archive not in library")}
                     </span>
                     {item.note && <p>{item.note}</p>}
+                    {highlightMatches(item, needle).slice(0, 1).map((highlight) => (
+                      <p key={highlight.id} className="unified-highlight" dir="auto">{[highlight.exact, highlight.comment].filter(Boolean).join(" — ")}</p>
+                    ))}
                     <small>
                       {bookById.get(item.bookId)?.available
                         ? t("Open article in a new tab")

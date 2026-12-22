@@ -11,7 +11,7 @@ import { api, capturePrivacyContext, isPrivacyContextCurrent, isPrivacyPolicyCon
 import { diagnostics, reportError } from "../diagnostics";
 import { t, formatDate } from "../i18n";
 import type { Book, Bookmark, HistoryEntry, TabLocation } from "../types";
-import { Empty, ErrorNotice, Modal, PagedResults, PageHeader, confirmAction, errorText } from "./UI";
+import { Empty, ErrorNotice, Modal, PagedResults, PageHeader, confirmAction, errorText, withHighlightCount } from "./UI";
 import { SwipeRow } from "./SwipeRow";
 import PrivateReadingSync from "./PrivateReadingSync";
 import { recentHistoryEntries } from "../recent-history";
@@ -113,15 +113,10 @@ export default function Collections({
     if (!privacy || readOnlyRef.current || busy) return;
     if (
       !(await confirmAction(
-        item.highlights.length
-          ? t(
-            "Remove “{title}” from your reading list? Its note, tags, highlights and comments will also be removed.",
-            { title: item.title },
-          )
-          : t(
-            "Remove “{title}” from your reading list? Its note and tags will also be removed.",
-            { title: item.title },
-          ),
+        withHighlightCount(t(
+          "Remove “{title}” from your reading list? Its note and tags will also be removed.",
+          { title: item.title },
+        ), [item]),
         { confirmLabel: t("Remove"), danger: true },
       ))
     )
@@ -157,15 +152,10 @@ export default function Collections({
     if (!privacy || readOnlyRef.current || busy || !bookmarks.length) return;
     if (
       !(await confirmAction(
-        bookmarks.some((item) => item.highlights.length)
-          ? t(
-            "Remove all {count} saved articles, including their notes, tags, highlights and comments? This cannot be undone.",
-            { count: bookmarks.length },
-          )
-          : t(
-            "Remove all {count} saved articles, including their notes and tags? This cannot be undone.",
-            { count: bookmarks.length },
-          ),
+        withHighlightCount(t(
+          "Remove all {count} saved articles, including their notes and tags? This cannot be undone.",
+          { count: bookmarks.length },
+        ), bookmarks),
         { confirmLabel: t("Clear reading list"), danger: true },
       ))
     )

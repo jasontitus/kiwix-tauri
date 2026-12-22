@@ -54,6 +54,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition.rs | Invalid acquisition history component |  |
 | src-tauri/src/acquisition.rs | Invalid completed HTTP publication size |  |
 | src-tauri/src/acquisition.rs | Kiwix cannot verify this download's original file. Add the archive to your library manually |  |
+| src-tauri/src/acquisition.rs | Kiwix kept trying for more than a day. The last problem was: {reason}. What is already downloaded is kept. Choose Retry to continue |  |
 | src-tauri/src/acquisition.rs | Malformed percent-encoded filename |  |
 | src-tauri/src/acquisition.rs | Missing acquisition history filename |  |
 | src-tauri/src/acquisition.rs | NUL |  |
@@ -84,11 +85,13 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition.rs | Persisted destination is not normalized |  |
 | src-tauri/src/acquisition.rs | Persisted download key/ID mismatch |  |
 | src-tauri/src/acquisition.rs | Published archive disappeared during recovery |  |
+| src-tauri/src/acquisition.rs | Receiving download |  |
 | src-tauri/src/acquisition.rs | Refusing non-regular file: {} |  |
 | src-tauri/src/acquisition.rs | Retaining native download receipt: {error} |  |
 | src-tauri/src/acquisition.rs | Temporary download file changed identity or has hard links |  |
 | src-tauri/src/acquisition.rs | Temporary download file disappeared |  |
 | src-tauri/src/acquisition.rs | Temporary download file is missing |  |
+| src-tauri/src/acquisition.rs | The connection to the download server was lost |  |
 | src-tauri/src/acquisition.rs | The download worker stopped unexpectedly. Resume to try again |  |
 | src-tauri/src/acquisition.rs | The downloaded archive changed. Kiwix left the file unchanged; add it to your library manually if needed |  |
 | src-tauri/src/acquisition.rs | The downloaded archive was replaced or changed. Kiwix left the file unchanged; add it to your library manually if needed |  |
@@ -131,7 +134,6 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition/http_meta.rs | Metalink has no valid file size |  |
 | src-tauri/src/acquisition/http_meta.rs | Metalink resolution stopped |  |
 | src-tauri/src/acquisition/http_meta.rs | Metalink response exceeds size limit |  |
-| src-tauri/src/acquisition/http_meta.rs | Metalink server returned HTTP {} |  |
 | src-tauri/src/acquisition/http_meta.rs | Multi-file Metalinks are not supported |  |
 | src-tauri/src/acquisition/http_meta.rs | Not enough disk space: need {needed} bytes, have {free} |  |
 | src-tauri/src/acquisition/http_meta.rs | file |  |
@@ -188,17 +190,14 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition/persistence.rs | {stem}.unreadable-{}.json |  |
 | src-tauri/src/acquisition/segments.rs | 206 Content-Length does not match Content-Range |  |
 | src-tauri/src/acquisition/segments.rs | 206 range or object total changed during a segmented transfer |  |
-| src-tauri/src/acquisition/segments.rs | 416 response ended a segmented transfer |  |
 | src-tauri/src/acquisition/segments.rs | Download segment ended before its declared length |  |
 | src-tauri/src/acquisition/segments.rs | Download segment exceeds its declared length |  |
 | src-tauri/src/acquisition/segments.rs | Download segment task failed: {error} |  |
 | src-tauri/src/acquisition/segments.rs | Download server returned HTTP {other} |  |
-| src-tauri/src/acquisition/segments.rs | Download server returned HTTP {status} for a segment |  |
 | src-tauri/src/acquisition/segments.rs | Encoded HTTP download cannot be resumed safely |  |
 | src-tauri/src/acquisition/segments.rs | Invalid 206 Content-Range |  |
 | src-tauri/src/acquisition/segments.rs | Object validator changed during a segmented transfer |  |
 | src-tauri/src/acquisition/segments.rs | Receiving download segment: {error} |  |
-| src-tauri/src/acquisition/segments.rs | Requesting download segment: {error} |  |
 | src-tauri/src/acquisition/segments.rs | Segmented download ended with an incomplete range |  |
 | src-tauri/src/acquisition/segments.rs | Segmented download layout changed while it was running |  |
 | src-tauri/src/acquisition/segments.rs | Segmented download layout is missing |  |
@@ -222,11 +221,10 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition/transfer.rs | Owned HTTP part was replaced; refusing to resume writes |  |
 | src-tauri/src/acquisition/transfer.rs | Partial transfer lacks a safe resume validator |  |
 | src-tauri/src/acquisition/transfer.rs | Receiving download: {error} |  |
-| src-tauri/src/acquisition/transfer.rs | Requesting download: |  |
 | src-tauri/src/acquisition/transfer.rs | Resumed object total changed |  |
 | src-tauri/src/acquisition/transfer.rs | Server sent an unsolicited partial response |  |
-| src-tauri/src/acquisition/transfer.rs | Too many HTTP redirects |  |
-| src-tauri/src/acquisition/transfer.rs | Unsafe HTTP redirect |  |
+| src-tauri/src/acquisition/transfer.rs | The download server refused to continue the download |  |
+| src-tauri/src/acquisition/transfer.rs | The download server sent something other than the archive |  |
 | src-tauri/src/acquisition/transfer.rs | bytes={downloaded}- |  |
 | src-tauri/src/acquisition/transfer.rs | identity |  |
 | src-tauri/src/agent_connector.rs | Agent connector stopped |  |
@@ -407,6 +405,8 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/catalog_cache.rs | Reading catalog index: {error} |  |
 | src-tauri/src/catalog_cache.rs | Reading {label}: {error} |  |
 | src-tauri/src/catalog_cache.rs | The catalog did not refresh. Try again |  |
+| src-tauri/src/catalog_cache.rs | Too many HTTP redirects |  |
+| src-tauri/src/catalog_cache.rs | Unsafe HTTP redirect |  |
 | src-tauri/src/catalog_cache.rs | Unsupported or oversized catalog cache |  |
 | src-tauri/src/catalog_cache.rs | Your privacy settings changed, so the catalog did not update. Open the catalog again |  |
 | src-tauri/src/catalog_cache.rs | cache |  |

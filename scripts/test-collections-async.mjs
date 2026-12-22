@@ -16,6 +16,8 @@ async function handlers(path, names) {
   function visit(node) {
     if (ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
       found.set(node.name.text, node.getText(tree).replace(/^export /, ""));
+    if (ts.isVariableDeclaration(node) && names.includes(node.name.getText(tree)) && node.initializer && ts.isArrowFunction(node.initializer))
+      found.set(node.name.getText(tree), `var ${node.getText(tree)};`);
     ts.forEachChild(node, visit);
   }
   visit(tree);
@@ -26,6 +28,8 @@ async function handlers(path, names) {
   }).outputText;
 }
 const collectionCode = await handlers("../src/components/Collections.tsx", ["save", "remove", "clearList", "importList", "exportCollection"]);
+const warningCode = await handlers("../src/components/UI.tsx", ["withHighlightCount"]);
+const readerRemoveCode = await handlers("../src/components/Reader.tsx", ["removeBookmark"]);
 const pagedCode = await handlers("../src/components/UI.tsx", ["PagedResults"]);
 const binaryCode = await handlers("../src/api.ts", ["saveBytes", "saveResource", "saveMhtml"]);
 const pickerCode = await handlers("../src/api.ts", ["readTextFile"]);
@@ -44,7 +48,7 @@ function collection(overrides = {}) {
     isPrivacyContextCurrent: () => true,
     isPrivacyPolicyContextCurrent: () => true,
     confirmAction: async () => true,
-    t: (key) => key,
+    t: (key) => key, formatNumber: String,
     api: async () => {},
     setBusy: (value) => { state.busy = value; },
     setEdit: (value) => { state.edit = typeof value === "function" ? value(state.edit) : value; },
@@ -57,7 +61,7 @@ function collection(overrides = {}) {
     onError: (error) => { state.errors.push(error); },
     ...overrides,
   });
-  vm.runInContext(collectionCode, context);
+  vm.runInContext(warningCode + collectionCode, context);
   return { state, context };
 }
 
@@ -140,17 +144,51 @@ test("clear reading list refreshes once after success and respects declined conf
   assert.equal(cancelled.state.refreshed, 0);
 });
 
-test("removal warnings mention highlights only when there are some to lose", async () => {
+test("removal warnings count the highlights that go too, after the translated sentence", async () => {
   const highlighted = { ...bookmark(), highlights: [{ id: "h", exact: "passage", comment: "why" }] };
-  for (const [item, expected] of [[bookmark(), /note and tags/], [highlighted, /highlights and comments/]]) {
+  for (const item of [bookmark(), highlighted]) {
     const asked = [];
     const { context } = collection({ bookmarks: [bookmark(), item], confirmAction: async (message) => { asked.push(message); return false; } });
     await context.remove(item);
     await context.clearList();
     assert.equal(asked.length, 2);
-    for (const message of asked) assert.match(message, item === highlighted ? expected : /^(?!.*highlights).*notes? and tags/);
+    for (const message of asked) {
+      assert.match(message, /notes? and tags/);
+      assert.equal(/ Highlights and comments: 1\.$/.test(message), item === highlighted);
+    }
   }
 });
+
+for (const [name, item, answer, asks, removes] of [
+  ["a bare bookmark goes at once", { note: "", tags: [], highlights: [] }, false, 0, 1],
+  ["highlights are named and kept when declined", { note: "", tags: [], highlights: [{ id: "h" }, { id: "i" }] }, false, 1, 0],
+  ["a note is removed once confirmed", { note: "Mine", tags: [], highlights: [] }, true, 1, 1],
+  ["an unsaved note is kept when declined", { note: "", tags: [], highlights: [], draft: { note: "Typing", tags: "" } }, false, 1, 0],
+]) {
+  test(`removing a bookmark in the reader: ${name}`, async () => {
+    const saved = { ...bookmark(), ...item };
+    const asked = [], calls = [], busy = [];
+    const context = vm.createContext({
+      t: (key) => key, formatNumber: String,
+      tabRef: { current: {} }, bookmarkKey: () => "key", alive: { current: true }, bookmarkWrite: { current: false },
+      latest: { current: { bookmarks: [saved], settings: { readOnly: false }, workspace: { bookmarkDrafts: item.draft ? { key: item.draft } : {} }, onRefresh() {} } },
+      capturePrivacyContext: () => ({ generation: 7 }), isPrivacyContextCurrent: () => true,
+      confirmAction: async (message) => {
+        asked.push(message);
+        assert.deepEqual(busy, [], "a disabled button cannot take focus back from the question");
+        return answer;
+      },
+      api: async (command, args) => { calls.push([command, args.id]); },
+      setBookmarkBusy: (value) => busy.push(value), clearBookmarkDraft() {}, setPanel() {}, setNotice() {}, report: assert.fail,
+    });
+    vm.runInContext(warningCode + readerRemoveCode, context);
+    await context.removeBookmark();
+    assert.equal(asked.length, asks);
+    if (item.highlights.length) assert.match(asked[0], /Highlights and comments: 2/);
+    assert.deepEqual(calls, removes ? [["remove_bookmark", "one"]] : []);
+    assert.deepEqual([busy.at(-1), context.bookmarkWrite.current], [false, false]);
+  });
+}
 
 test("a privacy cutover stops the remaining batch and suppresses stale callbacks", async () => {
   let current = true, writes = 0;
