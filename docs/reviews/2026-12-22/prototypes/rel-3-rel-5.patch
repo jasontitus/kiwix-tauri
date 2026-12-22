@@ -1,0 +1,92 @@
+diff --git a/src-tauri/src/acquisition/finalize.rs b/src-tauri/src/acquisition/finalize.rs
+index 3f2eb6d..8cb00c9 100644
+--- a/src-tauri/src/acquisition/finalize.rs
++++ b/src-tauri/src/acquisition/finalize.rs
+@@ -451,8 +451,7 @@ pub(super) fn start_recovery_sweep(inner: &Arc<Inner>) {
+     handle.spawn(async move {
+         let mut ticker = tokio::time::interval(RECOVERY_SWEEP_INTERVAL);
+         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+-        // The first tick is immediate; startup already performed its own pass.
+-        ticker.tick().await;
++        // PROTOTYPE: the first tick is immediate and does the startup pass.
+         loop {
+             ticker.tick().await;
+             let Some(inner) = weak.upgrade() else {
+diff --git a/src-tauri/src/acquisition/manager.rs b/src-tauri/src/acquisition/manager.rs
+index c2d749a..9da7aba 100644
+--- a/src-tauri/src/acquisition/manager.rs
++++ b/src-tauri/src/acquisition/manager.rs
+@@ -203,26 +203,8 @@ impl DownloadManager {
+                 .map(|(id, _)| id.clone())
+                 .collect()
+         };
+-        for id in complete {
+-            match finalize_durable_download(&inner, &id, FinalizeMode::Startup) {
+-                Ok(Outcome::Complete) => {}
+-                Ok(_) => {
+-                    // A local finalize has no worker to stop it; only a policy
+-                    // revocation could reach here, and its own row state wins.
+-                }
+-                Err(error) => {
+-                    // Keep the row actionable: a failed download can be resumed
+-                    // or cancelled, unlike a permanent 100% "downloading" entry.
+-                    let _ = inner.update(&id, |stored| {
+-                        stored.job.status = "failed".into();
+-                        stored.job.interrupted = false;
+-                        stored.job.speed = 0;
+-                        stored.job.eta_seconds = None;
+-                        stored.job.error = Some(error.chars().take(2000).collect());
+-                    });
+-                }
+-            }
+-        }
++        // PROTOTYPE: rows are finished by the recovery sweep, off the constructor.
++        drop(complete);
+         start_recovery_sweep(&inner);
+         Ok(Self { inner })
+     }
+diff --git a/src-tauri/src/acquisition/segments.rs b/src-tauri/src/acquisition/segments.rs
+index 0266efd..63f7f8e 100644
+--- a/src-tauri/src/acquisition/segments.rs
++++ b/src-tauri/src/acquisition/segments.rs
+@@ -282,7 +282,11 @@ pub(super) async fn segment_worker(
+         let status = response.status();
+         match status {
+             reqwest::StatusCode::PARTIAL_CONTENT => {}
+-            reqwest::StatusCode::OK => {
++            // PROTOTYPE: only an answer that can be the archive may discard kept bytes.
++            reqwest::StatusCode::OK
++                if response_validator(response.headers()).is_some()
++                    && header_u64(response.headers(), CONTENT_LENGTH.as_str()).ok().flatten().is_none_or(|n| n >= 80) =>
++            {
+                 let changed =
+                     response_validator(response.headers()).as_deref() != Some(plan.validator.as_str());
+                 return Err(SegmentError::restart(
+@@ -290,11 +294,22 @@ pub(super) async fn segment_worker(
+                     "Server ignored a range request during a segmented transfer",
+                 ));
+             }
+-            reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
+-                return Err(SegmentError::restart(
+-                    true,
+-                    "416 response ended a segmented transfer",
+-                ));
++            reqwest::StatusCode::RANGE_NOT_SATISFIABLE
++                if response.headers().get(CONTENT_RANGE).and_then(|h| h.to_str().ok()).and_then(unsatisfied_range)
++                    .is_some_and(|total| total != plan.total) =>
++            {
++                return Err(SegmentError::restart(true, "416 response ended a segmented transfer"));
++            }
++            reqwest::StatusCode::OK | reqwest::StatusCode::RANGE_NOT_SATISFIABLE => {
++                retries += 1;
++                if retries > SEGMENT_RETRIES {
++                    return Err(SegmentError::fatal(format!("Download server sent an unusable HTTP {status} answer")));
++                }
++                if !segment_sleep(&mut stop, &mut signal, segment_delay(retries, index, None)).await? {
++                    flush_segment(&mut writer, counters, index, done).await?;
++                    return Ok(());
++                }
++                continue;
+             }
+             reqwest::StatusCode::TOO_MANY_REQUESTS | reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                 retries += 1;

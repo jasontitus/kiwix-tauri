@@ -1,0 +1,118 @@
+--- a/src/reader-bridge.js
++++ b/src/reader-bridge.js
+@@ -539,8 +539,9 @@
+     for (const video of document.querySelectorAll("video")) evaluateVideo(video);
+   }
+   prepareArchiveMedia(document.documentElement);
++  const archiveVideos = (document.getElementsByTagName?.("video") ?? { length: 1 });
+   const archiveMediaObserver = new MutationObserver((mutations) => {
+-    for (const mutation of mutations)
++    if (archiveVideos.length) for (const mutation of mutations)
+       for (const node of mutation.addedNodes) {
+         if (node.nodeType !== Node.ELEMENT_NODE) continue;
+         prepareArchiveMedia(node);
+@@ -2594,7 +2595,16 @@
+       element.hasAttribute?.("data-kiwix-notice") === true
+     );
+   }
++  // Ancestor walks matter only on a page that has a decoder. Recomputed once per
++  // observer delivery / scan chunk; sticky, because a wrapper can outlive its video.
++  const themeVideos = (document.getElementsByTagName?.("video") ?? { length: 1 });
++  const themeCanvases = (document.getElementsByTagName?.("canvas") ?? { length: 1 });
++  let themeOpaquePossible = false;
++  function refreshThemeOpaque() {
++    if (!themeOpaquePossible && (themeVideos.length || themeCanvases.length)) themeOpaquePossible = true;
++  }
+   function insideThemeOpaque(element) {
++    if (!themeOpaquePossible) return false;
+     for (
+       let node = element;
+       node && node.nodeType === Node.ELEMENT_NODE;
+@@ -2927,8 +2937,12 @@
+   }
+   function scanThemeChunk() {
+     themeState.timer = 0;
++    refreshThemeOpaque();
+     const batch = themeState.batch;
+     batch.length = 0;
++    // While the page is still arriving only the viewport is classified; the
++    // whole-document pass runs once, after DOMContentLoaded.
++    const loading = document.readyState === "loading";
+     if (themeState.front.length) {
+       let frontIndex = 0;
+       while (
+@@ -2948,7 +2962,7 @@
+     // enqueued by an earlier mutation callback while its ancestor arrives later;
+     // chunk-local sorting would still classify the descendant against a stale
+     // backdrop. Depth is strictly smaller for every proper ancestor.
+-    if (batch.length < themeBatchLimit && themeState.orderDirty) {
++    if (!loading && batch.length < themeBatchLimit && themeState.orderDirty) {
+       const pending = themeState.index ? themeState.queue.slice(themeState.index) : themeState.queue;
+       const depths = new Map();
+       const depthOf = (element) => {
+@@ -2969,6 +2983,7 @@
+     // a small, fixed number of style recalculations, and 256 elements keeps a
+     // single chunk's read/write work close to one frame on the slowest WebView.
+     while (
++      !loading &&
+       themeState.index < themeState.queue.length &&
+       batch.length < themeBatchLimit
+     ) {
+@@ -3006,24 +3021,21 @@
+           writeThemeEdge(themeState.readings[index]);
+       batch.length = 0;
+     }
+-    if (themeState.front.length || themeState.index < themeState.queue.length) {
++    if (themeState.front.length || (!loading && themeState.index < themeState.queue.length)) {
+       scheduleThemeScan();
+-    } else {
++    } else if (!loading) {
+       themeState.queue.length = 0;
+       themeState.index = 0;
+     }
+   }
+   function enqueueThemeSubtree(root, moved = false) {
+     if (!root || root.nodeType !== Node.ELEMENT_NODE) return;
++    if (themeState.queued.has(root)) { if (moved) themeState.orderDirty = true; return; }
++    if (insideThemeOpaque(root)) return;
+     const stack = [root];
+     while (stack.length) {
+       const element = stack.pop();
+-      if (
+-        !element ||
+-        element.nodeType !== Node.ELEMENT_NODE ||
+-        insideThemeOpaque(element)
+-      )
+-        continue;
++      if (themeOpaquePossible && themeOpaque(element)) continue;
+       if (themeState.queued.has(element)) {
+         // An ancestor just appended by this traversal may now follow the
+         // descendant already in the queue. A move can also invalidate the
+@@ -3037,7 +3049,8 @@
+       for (let index = children.length - 1; index >= 0; index--)
+         stack.push(children[index]);
+     }
+-    scheduleThemeScan();
++    if (document.readyState === "loading") scheduleThemeViewportPriority();
++    else scheduleThemeScan();
+   }
+   function clearThemeMarks() {
+     clearTimeout(themeState.timer);
+@@ -3060,8 +3073,8 @@
+     if (themeState.observer || typeof MutationObserver !== "function") return;
+     themeState.observer = new MutationObserver((records) => {
+       if (themeState.theme === "original") return;
++      refreshThemeOpaque();
+       for (const record of records) {
+-        if (insideThemeOpaque(record.target)) continue;
+         if (record.type === "childList") {
+           for (const node of record.addedNodes) enqueueThemeSubtree(node, true);
+         } else {
+@@ -3124,6 +3137,7 @@
+           "DOMContentLoaded",
+           () => {
+             if (themeState.theme !== "original" && document.body) {
++              refreshThemeOpaque();
+               enqueueThemeSubtree(document.body);
+               prioritizeThemeViewport();
+             }

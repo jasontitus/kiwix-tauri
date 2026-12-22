@@ -1,0 +1,87 @@
+--- a/src-tauri/src/archive.rs
++++ b/src-tauri/src/archive.rs
+@@ -21,6 +21,11 @@
+ use zimru::archive::PositionedInput;
+ use zimru::{Archive as Zim, ArchiveLimits, ClusterReadLimits, Entry, Error as ZimError, Item};
+ 
++pub(crate) fn perf_proto(k: &str) -> bool {
++    static P: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| std::env::var("KIWIX_PERF_PROTO").unwrap_or_default());
++    P.contains(k)
++}
++
+ #[derive(Debug, Default)]
+ struct ReaderGate {
+     locked: std::sync::Mutex<bool>,
+@@ -1414,7 +1419,7 @@
+         snippets: bool,
+         cancel: &CancellationToken,
+     ) -> Result<SearchResults, String> {
+-        let _guard = self.lock_reader(Some((cancel, "Search cancelled")))?;
++        let _guard = if perf_proto("C") { None } else { Some(self.lock_reader(Some((cancel, "Search cancelled")))?) };
+         self.search_reader
+             .page(query, fulltext, offset, limit, snippets, Some(cancel))
+     }
+@@ -1423,7 +1428,7 @@
+         &self, query: &str, fulltext: bool, offset: u32, limit: u32,
+         snippets: bool, cancel: &CancellationToken,
+     ) -> Result<SearchResults<RankedHit>, String> {
+-        let _guard = self.lock_reader(Some((cancel, "Search cancelled")))?;
++        let _guard = if perf_proto("C") { None } else { Some(self.lock_reader(Some((cancel, "Search cancelled")))?) };
+         self.search_reader.ranked(query, fulltext, offset, limit, snippets, cancel)
+     }
+ 
+--- a/src-tauri/src/archive_metadata/clusters.rs
++++ b/src-tauri/src/archive_metadata/clusters.rs
+@@ -38,7 +38,19 @@
+     references: &[u32],
+     cancel: Option<&CancellationToken>,
+ ) -> Result<bool, String> {
+-    check_with_workers(z, references, cancel, worker_count(references.len()))
++    if crate::archive::perf_proto("A") {
++        // Bytes already matched the archive's own checksum: check the table only.
++        let mut previous = 0;
++        for idx in 0..references.len() as u32 {
++            if idx % 4096 == 0 { check_cancel(cancel)?; }
++            let off = z.cluster_offset(idx).map_err(archive_error)?;
++            if !(80..z.header().checksum_pos).contains(&off) { return Ok(false); }
++            previous = off.max(previous);
++        }
++        return Ok(true);
++    }
++    let workers = if crate::archive::perf_proto("S") { 1 } else { worker_count(references.len()) };
++    check_with_workers(z, references, cancel, workers)
+ }
+ 
+ fn check_with_workers(
+--- a/src-tauri/src/service/dispatch.rs
++++ b/src-tauri/src/service/dispatch.rs
+@@ -1004,7 +1004,7 @@
+                 // full snapshot broadcast is skipped unless the rendered
+                 // identity actually changed.
+                 let visible = if create {
+-                    self.store.update(|state| {
++                    let change = |state: &mut store::State| {
+                         let id = edition_service::current_reading_reference(state, &id);
+                         if !state.settings.history_enabled {
+                             return Ok(false);
+@@ -1029,7 +1029,8 @@
+                         );
+                         state.history.truncate(10000);
+                         Ok(true)
+-                    })?
++                    };
++                    if crate::archive::perf_proto("B") { self.store.update_browsing(change)? } else { self.store.update(change)? }
+                 } else {
+                     self.store.update_browsing(|state| {
+                         let id = edition_service::current_reading_reference(state, &id);
+--- a/src-tauri/src/service.rs
++++ b/src-tauri/src/service.rs
+@@ -1834,7 +1834,7 @@
+                 slot
+             } else {
+                 let slot = Arc::new(OnceLock::new());
+-                if cache.len() >= ARCHIVE_CACHE_SLOTS {
++                if cache.len() >= if crate::archive::perf_proto("M") { 4 } else { ARCHIVE_CACHE_SLOTS } {
+                     cache.pop_front();
+                 }
+                 cache.push_back(CachedArchive {

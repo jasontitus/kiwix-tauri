@@ -1,0 +1,47 @@
+--- a/src/components/Reader.tsx
++++ b/src/components/Reader.tsx
+@@ -1031,6 +1031,7 @@
+   const bridgeVouched = useRef(false);
+   // The session whose reader-init is withheld until a bridge vouches.
+   const pendingInit = useRef("");
++  const announcedFrame = useRef("");
+   // `nonce` null: the session has no bound token yet, so nothing is asked until
+   // its bridge binds one. `kept` false: the probed session already lost
+   // admission (or belongs to an earlier open); its proof only vouches.
+@@ -2040,6 +2041,7 @@
+       frameNavigation.current.frameId !== active.frameId
+     )
+       return;
++    announcedFrame.current = active.frameId;
+     initializeDocument(active);
+   }, [initializeDocument]);
+   // Another document's bridge announced itself after the one this session is
+@@ -2364,6 +2366,8 @@
+       });
+       // Whatever vouched before this navigation vouched for another document.
+       bridgeVouched.current = false;
++      // The new document's own announcement admits it; `load` stays the fallback.
++      pendingInit.current = session.sessionId;
+       // Reusing the context still runs the outgoing document's real pagehide.
+       node.src = session.location.url;
+     }).catch((value) => {
+@@ -3759,6 +3763,10 @@
+             // This document's own announcement has now been answered; it does
+             // not vouch for whatever the frame holds next.
+             if (documentAnnounced.current === data.token) bridgeVouched.current = false;
++            // The authenticated bridge is in place and its appearance applied:
++            // let the page paint while it parses, unless a position must be
++            // restored first (that would show the top and then jump).
++            if (!(tabRef.current.scroll > 0)) setHeldPaint(session.frameId);
+             // A load that arrived before this binding can be put to proof now.
+             const probe = documentProbe.current;
+             if (probe?.kept && probe.nonce === null && probe.sessionId === session.sessionId)
+@@ -7203,6 +7211,8 @@
+                 resetFind();
+                 if (initializedFrame.current !== frame.frameId) {
+                   initializedFrame.current = frame.frameId;
++                  // Its own announcement already admitted this document.
++                  if (announcedFrame.current === frame.frameId && !documentReplaced(active)) return;
+                   admitLoadedDocument(node, active);
+                   return;
+                 }
