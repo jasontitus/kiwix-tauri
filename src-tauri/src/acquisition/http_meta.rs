@@ -107,13 +107,14 @@ pub(super) fn unsatisfied_range(value: &str) -> Option<u64> {
 }
 
 pub(super) struct Metalink {
-    pub(super) url: String,
+    /// Every eligible mirror, the one to use first. Never empty.
+    pub(super) mirrors: Vec<String>,
     pub(super) size: u64,
     pub(super) sha256: Option<String>,
+    pub(super) pieces: Option<Pieces>,
 }
 
-/// `after` is the mirror an earlier attempt used without keeping any bytes;
-/// see [`parse_metalink`].
+/// `after` is the mirror an earlier attempt used; see [`parse_metalink`].
 pub(super) async fn resolve_metalink(
     inner: &Inner,
     source: &Url,
@@ -173,9 +174,9 @@ pub(super) async fn resolve_metalink(
     Ok(parse_metalink(xml, &base, after)?)
 }
 
-/// Chooses the eligible mirror with the best priority. When `after` is one of
-/// the eligible mirrors, the one listed after it is chosen instead, wrapping
-/// around, so repeated attempts work through the whole list.
+/// Lists the eligible mirrors by priority. When `after` is one of them, the
+/// list starts with the one after it instead, wrapping around, so repeated
+/// attempts work through all of them.
 pub(super) fn parse_metalink(xml: &str, base: &Url, after: Option<&str>) -> Result<Metalink, String> {
     const NS: &str = "urn:ietf:params:xml:ns:metalink";
     let doc =
@@ -242,13 +243,28 @@ pub(super) fn parse_metalink(xml: &str, base: &Url, after: Option<&str>) -> Resu
         mirrors.push((priority, url.to_string()));
     }
     mirrors.sort_by_key(|(priority, _)| *priority);
-    let choice = after
-        .and_then(|after| mirrors.iter().position(|(_, url)| url == after))
-        .map_or(0, |used| (used + 1) % mirrors.len());
-    let url = mirrors
-        .into_iter()
-        .nth(choice)
-        .map(|(_, url)| url)
-        .ok_or("Metalink has no eligible HTTPS mirror (loopback HTTP is fixture-only)")?;
-    Ok(Metalink { url, size, sha256 })
+    let mut mirrors: Vec<String> = mirrors.into_iter().map(|(_, url)| url).collect();
+    if mirrors.is_empty() {
+        return Err("Metalink has no eligible HTTPS mirror (loopback HTTP is fixture-only)".into());
+    }
+    if let Some(used) = after.and_then(|after| mirrors.iter().position(|url| url == after)) {
+        let next = (used + 1) % mirrors.len();
+        mirrors.rotate_left(next);
+    }
+    // Optional: without a usable list a download simply keeps its mirror.
+    let pieces = file.children()
+        .find(|n| n.is_element() && n.tag_name().namespace() == Some(NS) && n.tag_name().name() == "pieces"
+            && n.attribute("type").is_some_and(|v| v.eq_ignore_ascii_case("sha-1")))
+        .and_then(|n| {
+            let length = n.attribute("length")?.trim().parse::<u64>().ok().filter(|length| *length > 0)?;
+            let sha1 = n.children()
+                .filter(|n| n.is_element() && n.tag_name().namespace() == Some(NS) && n.tag_name().name() == "hash")
+                .map(|n| {
+                    let mut hash = [0u8; 20];
+                    hex::decode_to_slice(n.text()?.trim(), &mut hash).ok().map(|()| hash)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (sha1.len() as u64 == size.div_ceil(length)).then_some(Pieces { length, sha1 })
+        });
+    Ok(Metalink { mirrors, size, sha256, pieces })
 }

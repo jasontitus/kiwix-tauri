@@ -148,6 +148,7 @@ impl DownloadManager {
                 generation: 0,
             }),
             limit_changed,
+            quitting: std::sync::atomic::AtomicBool::new(false),
             _process_lock: process_lock,
             history_notice,
             #[cfg(test)]
@@ -187,43 +188,6 @@ impl DownloadManager {
                 }
             }
             if !cancelled.is_empty() { inner.save(&state)?; }
-        }
-        // A loaded transfer whose journal already records every byte as
-        // durable is finished here instead of waiting for a resume: the worker
-        // that would have published it may have died at 100%, and an offline
-        // device must not need network admission to finish local work.
-        let complete: Vec<String> = {
-            let state = inner.state()?;
-            state
-                .jobs
-                .iter()
-                .filter(|(_, stored)| {
-                    (stored.job.status == "verifying"
-                        || (stored.job.status == "paused" && stored.job.interrupted))
-                        && durable_finalize_candidate(stored)
-                })
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
-        for id in complete {
-            match finalize_durable_download(&inner, &id, FinalizeMode::Startup) {
-                Ok(Outcome::Complete) => {}
-                Ok(_) => {
-                    // A local finalize has no worker to stop it; only a policy
-                    // revocation could reach here, and its own row state wins.
-                }
-                Err(error) => {
-                    // Keep the row actionable: a failed download can be resumed
-                    // or cancelled, unlike a permanent 100% "downloading" entry.
-                    let _ = inner.update(&id, |stored| {
-                        stored.job.status = "failed".into();
-                        stored.job.interrupted = false;
-                        stored.job.speed = 0;
-                        stored.job.eta_seconds = None;
-                        stored.job.error = Some(error.chars().take(2000).collect());
-                    });
-                }
-            }
         }
         start_recovery_sweep(&inner);
         Ok(Self { inner })
@@ -1120,8 +1084,7 @@ impl DownloadManager {
             None => 0,
         };
         let source = download_url(&self.inner, id, &stored.job.url)?;
-        let unresolved_metalink = source.scheme() != "kiwix-library" && stored.transfer_url.is_none()
-            && (source.path().ends_with(".meta4") || source.path().ends_with(".metalink"));
+        let unresolved_metalink = is_metalink(&source) && stored.transfer_url.is_none();
         let allocated = part_metadata.as_ref().map_or(0, |metadata| metadata.len());
         let remaining = if unresolved_metalink { None } else {
             stored.expected_size.or(stored.job.total)
@@ -1184,6 +1147,7 @@ impl DownloadManager {
 
     /// Resume only jobs that were active at shutdown. Explicit pauses stay paused.
     /// Loading state never initiates network access; the settings owner opts in here.
+    #[cfg(any(mobile, test))]
     pub async fn resume_interrupted(&self) -> Result<(), String> {
         // A foreground return is also the bounded recovery point for a worker
         // that died after its last durable sync.
@@ -1194,12 +1158,20 @@ impl DownloadManager {
                 Some(&format!("Download recovery sweep: {error}")),
             );
         }
+        self.queue_interrupted()
+    }
+
+    /// Resume the interrupted downloads that still need their server. A row
+    /// whose bytes are all here is left to the recovery sweep, so this never
+    /// waits for a checksum pass.
+    pub(crate) fn queue_interrupted(&self) -> Result<(), String> {
         let ids: Vec<String> = self
             .inner
             .state()?
             .jobs
             .values()
-            .filter(|stored| stored.job.status == "paused" && stored.job.interrupted && !stored.job.url.starts_with("kiwix-library:"))
+            .filter(|stored| stored.job.status == "paused" && stored.job.interrupted && !stored.job.url.starts_with("kiwix-library:")
+                && !durable_finalize_candidate(stored))
             .map(|stored| stored.job.id.clone())
             .collect();
         let mut first_error = None;
@@ -1236,6 +1208,7 @@ impl DownloadManager {
 
     /// Run the same recovery sweep the live ticker uses. Foreground entry and
     /// tests call this directly; it never touches the network.
+    #[cfg(any(mobile, test))]
     pub(crate) async fn recover_durable_local(&self) -> Result<(), String> {
         sweep_durable_finalize(Arc::clone(&self.inner)).await
     }
@@ -1256,6 +1229,13 @@ impl DownloadManager {
                 Ok(None)
             }
         }
+    }
+
+    /// The app is quitting for good: a checksum pass stops at its next check and
+    /// starts again at the next launch. Suspending the app does not come here.
+    #[cfg(any(desktop, target_os = "ios", test))]
+    pub(crate) fn retire(&self) {
+        self.inner.quitting.store(true, Ordering::Release);
     }
 
     /// Interrupt active workers durably without converting them into manual pauses.

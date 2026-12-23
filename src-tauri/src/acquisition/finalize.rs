@@ -4,18 +4,16 @@
 #[allow(unused_imports)]
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum FinalizeMode {
-    /// A live transfer worker: its watch channel carries stop commands.
-    Worker,
-    /// A startup finalize before the manager is published to any caller.
-    Startup,
-    /// A recovery-sweep finalize whose row is already claimed as verifying.
-    Sweep,
-}
-
 pub(super) const ZIM_ENDED_EARLY: &str = "The download ended before the whole archive arrived. Retry to fetch the rest; if it stops early again, cancel it and start a new download";
 pub(super) const ZIM_LENGTH_MISMATCH: &str = "The downloaded file is not a complete ZIM archive: its size does not match the size its own header gives. Cancel it and start a new download";
+
+pub(super) const CHECKSUM_FAILED: &str = "Downloaded archive failed its advertised SHA-256 checksum; cancel and start a new download";
+/// For a Metalink, whose own hashes tell which parts are wrong.
+pub(super) const CHECKSUM_FAILED_RETRY: &str = "Downloaded archive failed its advertised SHA-256 checksum. Choose Retry to fetch the damaged parts again";
+
+pub(super) const CHECK_STOPPED: &str = "Kiwix stopped while checking this download. Choose Resume to finish";
+
+pub(super) const ARCHIVE_REPLACED: &str = "The download servers now offer a different version of this file. What is already downloaded is kept. To get the new version, cancel this download and start a new one";
 
 /// How a file's length compares with the length its ZIM header declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -60,7 +58,8 @@ pub(super) fn verify_expected_digest(
         .as_ref()
         .is_some_and(|expected| expected != digest)
     {
-        return Err("Downloaded archive failed its advertised SHA-256 checksum; cancel and start a new download".into());
+        let repairable = snapshot.native.is_none() && Url::parse(&snapshot.job.url).is_ok_and(|source| is_metalink(&source));
+        return Err(if repairable { CHECKSUM_FAILED_RETRY } else { CHECKSUM_FAILED }.into());
     }
     if let Some(expected) = snapshot.expected_size {
         if downloaded != expected {
@@ -109,7 +108,7 @@ pub(super) fn record_verification_failure(
 }
 
 /// A live worker may ignore an interrupt (foreground/background churn) but
-/// never a pause, cancel, or a privacy/read-only revocation.
+/// never a pause, cancel, quit, or a privacy/read-only revocation.
 pub(super) fn worker_stop_action(
     inner: &Inner,
     signal: &watch::Receiver<Signal>,
@@ -122,7 +121,7 @@ pub(super) fn worker_stop_action(
     }
 }
 
-/// Startup has no worker; sweep finalizers use ordinary worker stop ownership.
+/// The stop command for a local pass, from its worker or else its saved row.
 pub(super) fn local_stop_action(inner: &Inner, id: &str) -> Result<Option<Signal>, String> {
     let state = inner.state()?;
     let action = state.running.get(id).map(|running| *running.command.borrow());
@@ -139,7 +138,7 @@ pub(super) fn local_stop_action(inner: &Inner, id: &str) -> Result<Option<Signal
 
 /// Publish bytes already hashed while retaining the exact inode. Live transfer
 /// and sweep workers re-read the latest stop command under the same state lock
-/// as publication. Startup has no published manager and uses its durable row.
+/// as publication.
 pub(super) fn publish_verified_download(
     inner: &Inner,
     id: &str,
@@ -147,7 +146,6 @@ pub(super) fn publish_verified_download(
     downloaded: u64,
     digest: &str,
     hashed_identity: Option<PartIdentity>,
-    mode: FinalizeMode,
 ) -> Result<Outcome, String> {
     let snapshot = inner.snapshot(id)?;
     let (destination, part) = paths(&snapshot.job)?;
@@ -161,35 +159,13 @@ pub(super) fn publish_verified_download(
     }
     // Publication and stop commands share this lock, giving them a clear ordering.
     let mut state = inner.state()?;
-    match mode {
-        FinalizeMode::Worker | FinalizeMode::Sweep => {
-            let action = state
-                .running
-                .get(id)
-                .map(|r| *r.command.borrow())
-                .unwrap_or(Signal::Pause);
-            if action != Signal::Run
-                && !(action == Signal::Interrupt && !finalize_forbidden(inner))
-            {
-                return Ok(signal_outcome(action));
-            }
-        }
-        FinalizeMode::Startup => {
-            let status = state
-                .jobs
-                .get(id)
-                .map(|stored| stored.job.status.as_str())
-                .unwrap_or_default();
-            if status == "cancelled" {
-                return Ok(Outcome::Cancelled);
-            }
-            if status == "paused" {
-                return Ok(Outcome::Paused);
-            }
-            if finalize_forbidden(inner) {
-                return Ok(Outcome::Interrupted);
-            }
-        }
+    let action = state
+        .running
+        .get(id)
+        .map(|r| *r.command.borrow())
+        .unwrap_or(Signal::Pause);
+    if action != Signal::Run && !(action == Signal::Interrupt && !finalize_forbidden(inner)) {
+        return Ok(signal_outcome(action));
     }
     if !verified.matches_path(&part).map_err(|e| e.to_string())? {
         return Err("Download part changed before publication".into());
@@ -277,13 +253,11 @@ pub(super) fn publish_verified_download(
 /// Finish a row whose journal already records every byte as durable: a crash
 /// after the last segment synced, or a worker that died before publication,
 /// must not strand the row at 100%. No network is used and no admission is
-/// required, so an offline device can still finish the archive. The status
-/// becomes `verifying` before the pass starts, and a matching receipt skips
-/// the pass entirely.
+/// required, so an offline device can still finish the archive. The caller has
+/// claimed the row as `verifying`, and a matching receipt skips the pass.
 pub(super) fn finalize_durable_download(
     inner: &Inner,
     id: &str,
-    mode: FinalizeMode,
 ) -> Result<Outcome, String> {
     if finalize_forbidden(inner) {
         // Never leave a claimed row pinned at verifying while policy forbids
@@ -328,19 +302,8 @@ pub(super) fn finalize_durable_download(
     }
     // A sweep already claimed verifying under the state lock. Never repeat
     // that transition here: it could erase pause/cancel arriving after claim.
-    if mode == FinalizeMode::Sweep {
-        if let Some(action) = local_stop_action(inner, id)? {
-            return Ok(signal_outcome(action));
-        }
-    } else {
-        inner.update(id, |stored| {
-            stored.job.status = "verifying".into();
-            stored.job.interrupted = false;
-            stored.job.downloaded = total;
-            stored.job.speed = 0;
-            stored.job.eta_seconds = None;
-            stored.job.error = None;
-        })?;
+    if let Some(action) = local_stop_action(inner, id)? {
+        return Ok(signal_outcome(action));
     }
     // Read directly from the retained file. Buffered read-ahead would bypass
     // the checksum pass's limit on how many bytes it reads from disk.
@@ -367,9 +330,7 @@ pub(super) fn finalize_durable_download(
         }
         match receipt.outcome {
             VerificationOutcome::Failed => {
-                return Err(receipt.error.clone().unwrap_or_else(|| {
-                    "Downloaded archive failed its advertised SHA-256 checksum; cancel and start a new download".into()
-                }))
+                return Err(receipt.error.clone().unwrap_or_else(|| CHECKSUM_FAILED.into()))
             }
             VerificationOutcome::Passed => {
                 let digest = receipt.sha256.clone();
@@ -377,7 +338,7 @@ pub(super) fn finalize_durable_download(
                 if let Some(action) = local_stop_action(inner, id)? {
                     return Ok(signal_outcome(action));
                 }
-                return publish_verified_download(inner, id, file, total, &digest, identity, mode);
+                return publish_verified_download(inner, id, file, total, &digest, identity);
             }
         }
     }
@@ -437,7 +398,7 @@ pub(super) fn finalize_durable_download(
     if let Some(action) = local_stop_action(inner, id)? {
         return Ok(signal_outcome(action));
     }
-    publish_verified_download(inner, id, file, total, &digest, after, mode)
+    publish_verified_download(inner, id, file, total, &digest, after)
 }
 
 /// Re-check a live manager for rows whose bytes are durable but whose worker
@@ -451,8 +412,8 @@ pub(super) fn start_recovery_sweep(inner: &Arc<Inner>) {
     handle.spawn(async move {
         let mut ticker = tokio::time::interval(RECOVERY_SWEEP_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick is immediate; startup already performed its own pass.
-        ticker.tick().await;
+        // The first tick is immediate. It finishes what an earlier launch left,
+        // without holding up the commands that wait for the manager.
         loop {
             ticker.tick().await;
             let Some(inner) = weak.upgrade() else {

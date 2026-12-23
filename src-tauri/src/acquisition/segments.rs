@@ -79,6 +79,8 @@ pub(super) struct SegmentError {
 enum SegmentFailure {
     /// See [`TransferError::Unreachable`].
     Unreachable,
+    /// See [`TransferError::Refused`].
+    Refused,
     Fatal,
     /// The kept bytes belong to another object, or ranges are not supported.
     Restart { changed: bool },
@@ -102,18 +104,27 @@ impl From<TransferError> for SegmentError {
     fn from(error: TransferError) -> Self {
         match error {
             TransferError::Unreachable(message) => Self::unreachable(message),
+            TransferError::Refused(message) | TransferError::Changed(message) | TransferError::Damaged(message) => {
+                Self { kind: SegmentFailure::Refused, message }
+            }
             TransferError::Fatal(message) => Self::fatal(message),
         }
     }
 }
 
 pub(super) fn response_validator(headers: &reqwest::header::HeaderMap) -> Option<String> {
-    header_text(headers, ETAG.as_str())
-        .filter(|tag| !tag.starts_with("W/") && tag.starts_with('"') && tag.ends_with('"'))
-        .or_else(|| {
-            header_text(headers, LAST_MODIFIED.as_str())
-                .filter(|value| crate::timestamps::parse_mail_date(value).is_ok())
-        })
+    let (etag, last_modified) = response_identity(headers);
+    etag.or(last_modified)
+}
+
+/// The validators worth saving: what `response_validator` can choose from.
+pub(super) fn response_identity(headers: &reqwest::header::HeaderMap) -> (Option<String>, Option<String>) {
+    (
+        header_text(headers, ETAG.as_str())
+            .filter(|tag| !tag.starts_with("W/") && tag.starts_with('"') && tag.ends_with('"')),
+        header_text(headers, LAST_MODIFIED.as_str())
+            .filter(|value| crate::timestamps::parse_mail_date(value).is_ok()),
+    )
 }
 
 pub(super) fn accepts_ranges(headers: &reqwest::header::HeaderMap) -> bool {
@@ -277,7 +288,7 @@ pub(super) async fn segment_worker(
                 Ok(response) => response,
                 Err(error) => {
                     retries += 1;
-                    if retries > SEGMENT_RETRIES {
+                    if retries > SEGMENT_RETRIES || matches!(error, TransferError::Refused(_)) {
                         return Err(error.into());
                     }
                     retry_delay = Some(segment_delay(retries, index, None));
@@ -330,9 +341,7 @@ pub(super) async fn segment_worker(
             }
             other if temporary_status(other) => Some(format!("Download server returned HTTP {other} for a segment")),
             other => {
-                return Err(SegmentError::fatal(format!(
-                    "Download server returned HTTP {other}"
-                )));
+                return Err(TransferError::Refused(format!("Download server returned HTTP {other}")).into());
             }
         };
         if let Some(reason) = unusable {
@@ -385,6 +394,9 @@ pub(super) async fn segment_worker(
                 true,
                 "Object validator changed during a segmented transfer",
             ));
+        }
+        if let Some(url) = response.final_url() {
+            remember_redirect(inner, id, transfer, url).map_err(SegmentError::fatal)?;
         }
         let mut received = 0u64;
         let stream = response
@@ -656,6 +668,7 @@ pub(super) async fn run_segments(
         return match failure.kind {
             SegmentFailure::Restart { changed } => Ok(SegmentRun::Restart { changed }),
             SegmentFailure::Unreachable => Err(TransferError::Unreachable(failure.message)),
+            SegmentFailure::Refused => Err(TransferError::Refused(failure.message)),
             SegmentFailure::Fatal => Err(TransferError::Fatal(failure.message)),
         };
     }

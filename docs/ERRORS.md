@@ -99,8 +99,10 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition.rs | This download is no longer available for import |  |
 | src-tauri/src/acquisition.rs | URL has no filename; specify one explicitly |  |
 | src-tauri/src/acquisition.rs | Unknown download ID |  |
+| src-tauri/src/acquisition.rs | Waiting for a download server: {reason} |  |
 | src-tauri/src/acquisition.rs | cancelled |  |
 | src-tauri/src/acquisition.rs | complete |  |
+| src-tauri/src/acquisition.rs | downloads |  |
 | src-tauri/src/acquisition.rs | failed |  |
 | src-tauri/src/acquisition.rs | ios |  |
 | src-tauri/src/acquisition.rs | missing |  |
@@ -113,7 +115,6 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition/finalize.rs | Download finalizer did not start |  |
 | src-tauri/src/acquisition/finalize.rs | Download part changed before publication |  |
 | src-tauri/src/acquisition/finalize.rs | Download receipt does not match the durable byte count |  |
-| src-tauri/src/acquisition/finalize.rs | Downloaded archive failed its advertised SHA-256 checksum; cancel and start a new download |  |
 | src-tauri/src/acquisition/finalize.rs | Downloaded file is too short to be a ZIM archive |  |
 | src-tauri/src/acquisition/finalize.rs | Downloaded resource is not a ZIM archive (invalid magic) |  |
 | src-tauri/src/acquisition/finalize.rs | Final download length {downloaded} differs from expected {expected} |  |
@@ -122,7 +123,6 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition/finalize.rs | The archive is available, but Kiwix could not confirm it will survive a sudden power loss. Restart the app to check the download. |  |
 | src-tauri/src/acquisition/finalize.rs | The downloaded file is not the expected size any more; resume to download it again |  |
 | src-tauri/src/acquisition/finalize.rs | The downloaded file was replaced before it could be finished; resume to download it again |  |
-| src-tauri/src/acquisition/finalize.rs | downloads |  |
 | src-tauri/src/acquisition/http_meta.rs | Advertised download size overflows available-space calculation |  |
 | src-tauri/src/acquisition/http_meta.rs | Checking free space: {e} |  |
 | src-tauri/src/acquisition/http_meta.rs | Expected an IETF Metalink document |  |
@@ -176,6 +176,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition/manager.rs | The shared archive changed; cancel the previous download before downloading it again | shared archive |
 | src-tauri/src/acquisition/manager.rs | kiwix-library: |  |
 | src-tauri/src/acquisition/manager.rs | {SHARED_EARLIER_SESSION}: {} |  |
+| src-tauri/src/acquisition/mirrors.rs | Owned HTTP part was replaced; refusing to resume writes |  |
 | src-tauri/src/acquisition/persistence.rs | A saved download could not be read and was skipped. |  |
 | src-tauri/src/acquisition/persistence.rs | Invalid native download adoption checkpoint |  |
 | src-tauri/src/acquisition/persistence.rs | Invalid persisted download status |  |
@@ -218,13 +219,14 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/acquisition/transfer.rs | Invalid download range |  |
 | src-tauri/src/acquisition/transfer.rs | Invalid download validator |  |
 | src-tauri/src/acquisition/transfer.rs | MOBILE_NETWORK_BLOCKED |  |
-| src-tauri/src/acquisition/transfer.rs | Owned HTTP part was replaced; refusing to resume writes |  |
 | src-tauri/src/acquisition/transfer.rs | Partial transfer lacks a safe resume validator |  |
 | src-tauri/src/acquisition/transfer.rs | Receiving download: {error} |  |
+| src-tauri/src/acquisition/transfer.rs | Restarting segmented download: {e} |  |
 | src-tauri/src/acquisition/transfer.rs | Resumed object total changed |  |
 | src-tauri/src/acquisition/transfer.rs | Server sent an unsolicited partial response |  |
 | src-tauri/src/acquisition/transfer.rs | The download server refused to continue the download |  |
 | src-tauri/src/acquisition/transfer.rs | The download server sent something other than the archive |  |
+| src-tauri/src/acquisition/transfer.rs | The link led to another copy of the file |  |
 | src-tauri/src/acquisition/transfer.rs | bytes={downloaded}- |  |
 | src-tauri/src/acquisition/transfer.rs | identity |  |
 | src-tauri/src/agent_connector.rs | Agent connector stopped |  |

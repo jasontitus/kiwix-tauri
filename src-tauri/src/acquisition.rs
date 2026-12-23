@@ -66,6 +66,9 @@ pub(crate) use self::finalize::*;
 mod http_meta;
 #[allow(unused_imports)]
 pub(crate) use self::http_meta::*;
+mod mirrors;
+#[allow(unused_imports)]
+pub(crate) use self::mirrors::*;
 
 const STATE_LIMIT: u64 = 16 * 1024 * 1024;
 const MAX_JOBS: usize = 2000;
@@ -613,9 +616,12 @@ fn matching_receipt<'a>(
     }
 }
 
-/// Privacy and read-only revocation are hard stops even for a purely local
-/// finalize. Any doubt about the policy fails closed.
+/// Quitting, privacy and read-only revocation are hard stops even for a purely
+/// local finalize. Any doubt about the policy fails closed.
 fn finalize_forbidden(inner: &Inner) -> bool {
+    if inner.quitting.load(Ordering::Acquire) {
+        return true;
+    }
     match (inner.store.private_mode(), inner.store.read_only()) {
         (Ok(private), Ok(read_only)) => private || read_only,
         _ => true,
@@ -679,6 +685,7 @@ struct Inner {
     download_limit: AtomicU64,
     bandwidth: Mutex<BandwidthBudget>,
     limit_changed: watch::Sender<()>,
+    quitting: std::sync::atomic::AtomicBool,
     // Held for the manager's lifetime: independent application processes cannot race.
     _process_lock: File,
     /// Set only when an unreadable saved record was quarantined this launch.
@@ -1786,7 +1793,7 @@ fn spawn_download_worker(inner: &Arc<Inner>, state: &mut State, id: &str, mode: 
                     let task_inner = Arc::clone(&inner);
                     let task_id = id.clone();
                     tokio::task::spawn_blocking(move || {
-                        finalize_durable_download(&task_inner, &task_id, FinalizeMode::Sweep)
+                        finalize_durable_download(&task_inner, &task_id)
                     }).await.map_err(|error| format!("Download finalize task failed: {error}"))
                         .and_then(|result| result)
                 }
@@ -2030,60 +2037,195 @@ async fn execute(
         return execute_native(&inner, id, signal, true).await;
     }
     let mut attempt = 0u32;
+    // The mirror answered a probe but has added nothing since.
+    let mut suspect = false;
+    // How often a link that redirects was followed again since the last
+    // progress or wait.
+    let mut followed = 0;
+    // The most bytes kept so far. A switch gives up some of them, so only more
+    // than this is progress. Otherwise two mirrors that each send a little
+    // could pass a download back and forth for ever.
+    let mut best = inner.snapshot(id)?.job.downloaded;
+    // Mirrors that failed since the last progress or pause.
+    let mut tried: Vec<String> = Vec::new();
+    // `choose_mirror` picked the mirror for the next transfer.
+    let mut chosen = false;
+    // How much was kept when `choose_mirror` last checked it.
+    let mut checked = None;
+    let mut expendable = 0;
+    // How often no server could continue the kept bytes since the last progress.
+    let mut rejected = 0;
+    // An archive without one good piece was already fetched again.
+    let mut refetched = false;
     loop {
-        let before = inner.snapshot(id)?.job.downloaded;
-        let reason = match execute_transfer(&inner, id, &mut signal).await {
+        let result = execute_transfer(&inner, id, &mut signal, std::mem::take(&mut chosen), expendable).await;
+        let (mut refused, mut changed, mut damaged) = (false, false, false);
+        let error = match result {
             Ok(outcome) => return Ok(outcome),
             Err(TransferError::Fatal(error)) => return Err(error),
-            Err(TransferError::Unreachable(reason)) => reason,
+            Err(TransferError::Unreachable(error)) => error,
+            Err(TransferError::Refused(error)) => { refused = true; error }
+            Err(TransferError::Changed(error)) => { changed = true; error }
+            Err(TransferError::Damaged(error)) => { damaged = true; error }
         };
         let stored = inner.snapshot(id)?;
-        // A nearby library is gone when its device leaves; browsing it again
-        // is what finds it.
-        if stored.job.url.starts_with("kiwix-library:") {
-            return Err(reason);
+        // A transfer that may start over counts from there afterwards.
+        if !provable(&stored) && stored.job.downloaded < best {
+            attempt = 0;
         }
-        let reason = if reason.starts_with("Receiving download") {
-            "The connection to the download server was lost".to_owned()
-        } else {
-            reason
-        };
-        if attempt == 0 {
-            crate::diagnostics::record(&inner.store, "downloads", Some(&format!("Waiting for a download server: {reason}")));
+        if !provable(&stored) || expendable > 0 {
+            best = best.min(stored.job.downloaded);
         }
         // Both ends of a transfer count bytes on disk here, so this is progress
         // that was kept.
-        if stored.job.downloaded > before {
+        if stored.job.downloaded > best {
+            best = stored.job.downloaded;
             attempt = 0;
+            suspect = false;
+            rejected = 0;
+            followed = 0;
+            tried.clear();
         }
-        attempt += 1;
-        let limit = inner.unreachable_attempts();
-        if limit > 0 && u64::from(attempt) > limit {
-            return Err(format!("Kiwix kept trying for more than a day. The last problem was: {reason}. What is already downloaded is kept. Choose Retry to continue"));
+        // A nearby library is gone when its device leaves; browsing it again
+        // is what finds it.
+        if stored.job.url.starts_with("kiwix-library:") {
+            return Err(error);
         }
+        let reason = if error.starts_with("Receiving download") {
+            "The connection to the download server was lost".to_owned()
+        } else if damaged {
+            "The downloaded file does not match its published checksum. Kiwix is looking for the damaged parts".to_owned()
+        } else {
+            error.clone()
+        };
         // The transfer slot is free while this job waits, so jobs that can
         // reach their server go ahead.
         inner.update(id, |stored| {
             // A pause or cancel saved meanwhile must survive.
-            if matches!(stored.job.status.as_str(), "queued" | "downloading") {
+            if matches!(stored.job.status.as_str(), "queued" | "downloading" | "verifying") {
                 stored.job.status = "queued".into();
-                stored.job.waiting = Some(reason);
+                stored.job.waiting = Some(reason.clone());
                 stored.job.speed = 0;
                 stored.job.eta_seconds = None;
             }
         })?;
+        let limit = inner.unreachable_attempts();
+        let mut retry_soon = false;
+        // A mirror chosen a moment ago may have had to start from nothing.
+        if stored.job.downloaded > 0 || !tried.is_empty() {
+            let current = stored.transfer_url.clone().unwrap_or_default();
+            let first = !tried.contains(&current);
+            if first {
+                tried.push(current);
+            }
+            let choice = choose_mirror(&inner, id, &mut signal, Search {
+                leave: refused || changed || damaged || suspect,
+                tried: &tried,
+                current_last: first && (changed || damaged),
+                damaged,
+                refetch: !refetched,
+                checked: !damaged && expendable == 0 && checked == Some(stored.job.downloaded),
+            }).await?;
+            if *signal.borrow() != Signal::Run {
+                // The whole size is here, so the row needs to say what is left.
+                if damaged && *signal.borrow() == Signal::Interrupt {
+                    inner.update_memory(id, |stored| stored.job.waiting = Some(CHECK_STOPPED.into()))?;
+                }
+                return Ok(signal_outcome(*signal.borrow()));
+            }
+            if require_download_network(&inner, id, &stored.job.url).is_err() {
+                return Ok(Outcome::Interrupted);
+            }
+            suspect = choice == MirrorChoice::Answers;
+            match choice {
+                MirrorChoice::Moved if !is_redirected(&stored) => {
+                    chosen = true;
+                    let kept = inner.snapshot(id)?.job.downloaded;
+                    checked = Some(kept);
+                    // Bytes that were given up are proved again. Only then: a
+                    // phone would otherwise go round for ever.
+                    if expendable > 0 {
+                        expendable = 0;
+                        rejected = 0;
+                    }
+                    refetched |= damaged && kept == 0;
+                    continue;
+                }
+                MirrorChoice::Moved if followed == 0 => {
+                    followed = 1;
+                    continue;
+                }
+                // The new address refused as well. Some work only once, and
+                // asking used this one up, so let the link hand out another for
+                // the transfer itself.
+                MirrorChoice::Moved if refused && followed == 1 => {
+                    followed = 2;
+                    inner.update(id, |stored| stored.transfer_url = Url::parse(&stored.job.url).ok().map(Into::into))?;
+                    continue;
+                }
+                // The original link would start this download over, so that is
+                // left to Retry, or to a server that has been gone for about an
+                // hour.
+                MirrorChoice::Elsewhere if refused || attempt >= 12 || limit == 0 => {
+                    inner.update(id, |stored| stored.transfer_url = Url::parse(&stored.job.url).ok().map(Into::into))?;
+                }
+                // A phone stops below and would forget that this mirror may
+                // only answer, so it finds that out now.
+                MirrorChoice::Answers if limit == 0 => continue,
+                MirrorChoice::Replaced if changed || damaged => return Err(ARCHIVE_REPLACED.into()),
+                // Starting over gives up what is kept. Without hashes nothing
+                // can save it. Otherwise it is the last resort: one name can
+                // stand for several servers, and any try may reach the one that
+                // goes on.
+                MirrorChoice::Unproven | MirrorChoice::Unchanged
+                    if changed && (choice == MirrorChoice::Unproven || rejected >= 12) =>
+                {
+                    expendable = best.max(stored.job.downloaded);
+                    checked = None;
+                    continue;
+                }
+                // The servers do answer, so a phone need not stop for this.
+                MirrorChoice::Unchanged if changed => {
+                    rejected += 1;
+                    retry_soon = limit == 0;
+                }
+                MirrorChoice::Unproven if damaged => return Err(error),
+                _ if damaged => return Err(CHECKSUM_FAILED_RETRY.into()),
+                _ => {}
+            }
+        }
+        // With nothing kept, the next start asks the original link again.
+        if refused && stored.job.downloaded == 0 && is_redirected(&stored) && followed == 0 {
+            followed = 1;
+            continue;
+        }
+        if refused {
+            return Err(reason);
+        }
+        if attempt == 0 {
+            crate::diagnostics::record(&inner.store, "downloads", Some(&format!("Waiting for a download server: {reason}")));
+        }
+        attempt += 1;
+        if limit > 0 && u64::from(attempt) > limit {
+            return Err(format!("Kiwix kept trying for more than a day. The last problem was: {reason}. What is already downloaded is kept. Choose Retry to continue"));
+        }
         // A phone limits background time, so it stops here, keeps the reason on
         // the row and continues when the app next resumes interrupted downloads.
-        if limit == 0 {
+        if limit == 0 && !retry_soon {
             return Ok(Outcome::Interrupted);
         }
+        let delay = if retry_soon { unreachable_delay(1) / 15 } else { unreachable_delay(attempt) };
         let network_denied = download_denied(&inner, id);
         tokio::select! {
             biased;
             _ = network_denied => return Ok(Outcome::Interrupted),
             _ = signal.changed() => {}
-            _ = tokio::time::sleep(unreachable_delay(attempt)) => {}
+            _ = tokio::time::sleep(delay) => {}
         }
+        tried.clear();
+        // Only here and after progress, so that a link whose downloads always
+        // start over cannot go round without a wait.
+        followed = 0;
         if *signal.borrow() != Signal::Run {
             return Ok(signal_outcome(*signal.borrow()));
         }
@@ -2389,7 +2531,7 @@ async fn execute_native_transfer(
                 if original.path().ends_with(".meta4") || original.path().ends_with(".metalink") {
                     let resolved = resolve_metalink(inner, &original, signal, None).await?;
                     inner.update(id, |stored| {
-                        stored.transfer_url = Some(resolved.url);
+                        stored.transfer_url = resolved.mirrors.into_iter().next();
                         stored.expected_size = Some(resolved.size);
                         stored.job.total = Some(resolved.size);
                         stored.job.sha256 = resolved.sha256;
@@ -2509,7 +2651,7 @@ async fn execute_native_transfer(
     let finalize_inner = Arc::clone(inner);
     let finalize_id = id.to_owned();
     tokio::task::spawn_blocking(move || {
-        finalize_durable_download(&finalize_inner, &finalize_id, FinalizeMode::Sweep)
+        finalize_durable_download(&finalize_inner, &finalize_id)
     }).await.map_err(|error| format!("Finalizing native download: {error}"))?
 }
 

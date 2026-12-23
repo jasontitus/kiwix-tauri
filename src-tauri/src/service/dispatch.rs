@@ -1537,7 +1537,7 @@ impl Service {
                             // Settings were already saved. A job that cannot
                             // resume keeps its own visible error; it must not
                             // turn the whole save into a failure.
-                            if let Err(error) = manager.resume_interrupted().await {
+                            if let Err(error) = manager.queue_interrupted() {
                                 crate::diagnostics::record(
                                     &self.store, "downloads", Some(&error),
                                 );

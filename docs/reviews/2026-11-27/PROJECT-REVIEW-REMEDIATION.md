@@ -371,7 +371,7 @@ One rule now governs the text the three crash intakes write to disk: `src-tauri/
 - **PANES:** kept-file map paths appear both in the alert text and the recovery list (accepted Nit; adv panes r5).
 - **FILES R2 proxy:** the orphan-journal rule uses "at least one non-session book" as a stand-in for fresh state (adv files r3).
 - **APPLE-R4, R9, R10:** volume identity read by path; no stale text on the expanded island; positive restart XCTests assume the host volume reports internal (adv apple r2).
-- **ACQ-6:** kept bytes keep their mirror; no cross-mirror resume.
+- **ACQ-6:** kept bytes keep their mirror; no cross-mirror resume. *Changed on 2026-12-22 by the owner: see [FIXES.md](../2026-12-22/FIXES.md#third-group-the-remaining-download-fixes-2026-12-22).*
 - **SHELL-1:** narrower than the reviewer's suggested regex (an explicit list of four producers, enforced by a scan test).
 
 ---

@@ -63,6 +63,14 @@ pub(super) fn durable_finalize_candidate(stored: &StoredJob) -> bool {
     {
         return false;
     }
+    // A stopped repair goes on in a download worker, which can fetch.
+    if stored.job.status == "paused"
+        && stored.native.is_none()
+        && provable(stored)
+        && stored.verification.as_ref().is_some_and(|receipt| receipt.outcome == VerificationOutcome::Failed)
+    {
+        return false;
+    }
     let Ok((_, part)) = paths(&stored.job) else {
         return false;
     };

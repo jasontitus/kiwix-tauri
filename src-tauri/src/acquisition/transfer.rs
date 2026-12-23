@@ -6,12 +6,20 @@ use super::*;
 
 pub(super) const BODY_RETRIES: usize = 3;
 
-/// Why a transfer stopped. Kept bytes stay valid in both cases.
+/// Why a transfer stopped. The kept bytes are still there in every case.
 #[derive(Debug)]
 pub(super) enum TransferError {
     /// The server could not be reached, or did not send the archive just now.
     /// The same request may work later.
     Unreachable(String),
+    /// This server does not have the archive. Another mirror may.
+    Refused(String),
+    /// This server cannot continue the kept bytes. `choose_mirror` may prove
+    /// them for a server that can.
+    Changed(String),
+    /// Every byte arrived, but they are not the published archive.
+    /// `choose_mirror` can tell which ones are wrong.
+    Damaged(String),
     /// Repeating the request cannot help.
     Fatal(String),
 }
@@ -30,17 +38,22 @@ impl From<&str> for TransferError {
 
 impl From<TransferError> for String {
     fn from(error: TransferError) -> Self {
-        let (TransferError::Unreachable(message) | TransferError::Fatal(message)) = error;
+        let (TransferError::Unreachable(message) | TransferError::Refused(message) | TransferError::Changed(message)
+            | TransferError::Damaged(message) | TransferError::Fatal(message)) = error;
         message
     }
 }
 
-/// A refused redirect or a malformed request fails the same way every time.
-/// Everything else that prevents a response can be over a moment later: a
+/// A malformed request fails the same way every time. So does a redirect the
+/// app does not follow, but only from this server; its address may carry a
+/// signature, so it is not shown. Everything else that prevents a response can be over a moment later: a
 /// sign-in network breaks names and certificates too. The person sees the
 /// reason while the download waits, so that a wrong address can be noticed.
 pub(super) fn request_error(action: &str, error: reqwest::Error) -> TransferError {
-    if error.is_redirect() || error.is_builder() {
+    if error.is_redirect() {
+        return TransferError::Refused("The download server sent Kiwix to an address it cannot use".into());
+    }
+    if error.is_builder() {
         return TransferError::Fatal(format!("{action}: {error}"));
     }
     let host = error.url().and_then(Url::host_str).unwrap_or("the download server");
@@ -107,10 +120,15 @@ async fn starts_as_archive(file: &mut tokio::fs::File, resume: u64) -> Result<bo
     Ok(archive)
 }
 
+/// `chosen`: `choose_mirror` just picked the mirror, so it is not looked up
+/// again. `expendable`: how many kept bytes a server that cannot continue them
+/// may replace without asking `choose_mirror` first.
 pub(super) async fn execute_transfer(
     inner: &Arc<Inner>,
     id: &str,
     signal: &mut watch::Receiver<Signal>,
+    chosen: bool,
+    expendable: u64,
 ) -> Result<Outcome, TransferError> {
     require_download_network(inner, id, &inner.snapshot(id)?.job.url)?;
     let network_denied = download_denied(inner, id);
@@ -153,14 +171,17 @@ pub(super) async fn execute_transfer(
     let part_length = file.metadata().await.map_err(|e| e.to_string())?.len();
     let mut downloaded = resume_offset(&snapshot, part_length);
     let source = download_url(inner, id, &snapshot.job.url)?;
-    let metalink = source.scheme() != "kiwix-library"
-        && (source.path().ends_with(".meta4") || source.path().ends_with(".metalink"));
+    let metalink = is_metalink(&source);
+    // With nothing kept, a link that redirects may lead anywhere again.
+    if downloaded == 0 && is_redirected(&snapshot) {
+        inner.update(id, |stored| stored.transfer_url = Some(source.to_string()))?;
+    }
     // A Metalink names several mirrors. While nothing durable is kept from the
     // one chosen earlier, each start resolves it again and moves on to the next
-    // mirror, so a retry can get past a dead or blocked one. As soon as bytes
-    // are kept the mirror stays pinned: they are only ever continued under the
-    // validator that mirror issued for them.
-    let previous = snapshot.transfer_url.clone().filter(|_| metalink && downloaded == 0);
+    // mirror, so a retry can get past a dead or blocked one. Kept bytes are only
+    // ever continued under the validator their mirror issued, unless
+    // `choose_mirror` proved them against the Metalink's own hashes.
+    let previous = snapshot.transfer_url.clone().filter(|_| metalink && downloaded == 0 && !chosen);
     if snapshot.transfer_url.is_none() || previous.is_some() {
         let mut resolution_signal = signal.clone();
         let resolution = async {
@@ -178,15 +199,14 @@ pub(super) async fn execute_transfer(
                             stored.verification = None;
                             stored.job.downloaded = 0;
                         }
-                        stored.transfer_url = Some(resolved.url);
+                        stored.transfer_url = resolved.mirrors.into_iter().next();
                         stored.expected_size = Some(resolved.size);
                         stored.job.total = Some(resolved.size);
                         stored.job.sha256 = resolved.sha256;
                     }).map_err(TransferError::from),
                     // The mirror chosen earlier is still usable when the
                     // Metalink itself cannot be fetched again.
-                    Err(TransferError::Unreachable(_)) if previous.is_some() => Ok(()),
-                    Err(TransferError::Fatal(error)) if previous.is_some() && error != "MOBILE_NETWORK_BLOCKED" => Ok(()),
+                    Err(error) if previous.is_some() && !matches!(&error, TransferError::Fatal(error) if error == "MOBILE_NETWORK_BLOCKED") => Ok(()),
                     Err(error) => Err(error),
                 }
             } else {
@@ -218,6 +238,11 @@ pub(super) async fn execute_transfer(
     }
     let mut snapshot = inner.snapshot(id)?;
     downloaded = resume_offset(&snapshot, part_length);
+    // Only a Metalink's hashes can prove kept bytes for another server.
+    let provable = provable(&snapshot);
+    let protected = |kept: u64| provable && kept > expendable;
+    let changed_error = || TransferError::Changed("The download server no longer continues this download".into());
+    let damaged_error = |message: String| if provable { TransferError::Damaged(message) } else { TransferError::Fatal(message) };
     // Resolution is complete before any payload write or resume truncation.
     // The job destination is authoritative (Metalink names never rename it).
     let (destination, _) = paths(&snapshot.job)?;
@@ -268,6 +293,11 @@ pub(super) async fn execute_transfer(
                 // early header has no checksum field and cannot.
                 && (known_total.is_some() || header[56..64] != 72u64.to_le_bytes())
         };
+    // Asking the server again could add nothing here either, and the hashes tell
+    // which bytes are wrong.
+    if provable && !snapshot.segmented && !complete_part && downloaded >= 80 && known_total == Some(downloaded) {
+        return Err(damaged_error(ZIM_LENGTH_MISMATCH.into()));
+    }
     // A byte count is not proof of object identity. Never append without If-Range.
     if !complete_part && downloaded > 0 && validator(&snapshot).is_none() {
         // Request a full response, but retain the old bytes until its declared
@@ -322,19 +352,27 @@ pub(super) async fn execute_transfer(
         let handle_identity = tokio_file_identity(&file).await?;
         let total = plan.total;
         let transfer = download_url(inner, id, snapshot.transfer_url.as_deref().ok_or("Download has no transfer URL")?)?;
-        match run_segments(
+        let run = run_segments(
             Arc::new(SegmentTransfer::new(
                 Arc::clone(inner), id.to_owned(), transfer, part.clone(), identity, handle_identity, plan,
             )),
             signal,
             download_denied(inner, id),
         )
-        .await?
+        .await;
+        // The link led one range astray, but another range already found the
+        // copy that the kept bytes belong to (`remember_redirect`).
+        if matches!(&run, Ok(SegmentRun::Restart { .. }) | Err(TransferError::Refused(_)))
+            && inner.snapshot(id)?.transfer_url != snapshot.transfer_url
         {
+            return Err(TransferError::Unreachable("The link led to another copy of the file".into()));
+        }
+        match run? {
             SegmentRun::Complete => {
                 downloaded = total;
                 break 'transfer;
             }
+            SegmentRun::Restart { .. } if protected(inner.snapshot(id)?.job.downloaded) => return Err(changed_error()),
             SegmentRun::Restart { changed } => {
                 file.set_len(0)
                     .await
@@ -440,6 +478,7 @@ pub(super) async fn execute_transfer(
                 start = archive_start(&mut response) => start,
             };
             match start {
+                Ok(Some(_)) if protected(downloaded) => return Err(changed_error()),
                 Ok(Some(start)) => full_start = Some(start),
                 other => {
                     if body_retries >= BODY_RETRIES {
@@ -453,6 +492,9 @@ pub(super) async fn execute_transfer(
                     continue;
                 }
             }
+        }
+        if !matches!(status, reqwest::StatusCode::OK | reqwest::StatusCode::PARTIAL_CONTENT | reqwest::StatusCode::RANGE_NOT_SATISFIABLE) {
+            return Err(TransferError::Refused(format!("Download server returned HTTP {status}")));
         }
         if response
             .headers()
@@ -497,9 +539,6 @@ pub(super) async fn execute_transfer(
             })?;
             break 'transfer;
         }
-        if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::PARTIAL_CONTENT {
-            return Err(format!("Download server returned HTTP {status}").into());
-        }
         let content_length = header_u64(response.headers(), CONTENT_LENGTH.as_str())?;
         let (total, response_bytes, append) = if status == reqwest::StatusCode::PARTIAL_CONTENT {
             if !resumed {
@@ -512,16 +551,16 @@ pub(super) async fn execute_transfer(
                 .and_then(parse_range)
                 .ok_or("Invalid 206 Content-Range")?;
             if range.start != downloaded || !validators_match(&snapshot, response.headers()) {
-                return Err(
+                return Err(TransferError::Refused(
                     "206 range start or object validator does not match the partial file".into(),
-                );
+                ));
             }
             let length = range.end - range.start + 1;
             if content_length.is_some_and(|n| n != length) {
                 return Err("206 Content-Length does not match Content-Range".into());
             }
             if snapshot.job.total.is_some_and(|n| n != range.total) {
-                return Err("Resumed object total changed".into());
+                return Err(TransferError::Refused("Resumed object total changed".into()));
             }
             (Some(range.total), Some(length), true)
         } else {
@@ -537,9 +576,9 @@ pub(super) async fn execute_transfer(
         };
         if let (Some(expected), Some(actual)) = (snapshot.expected_size, total) {
             if expected != actual {
-                return Err(format!(
+                return Err(TransferError::Refused(format!(
                     "Download size differs from expected size: {actual} versus {expected}"
-                ).into());
+                )));
             }
         }
         // Reject a known per-file filesystem limit before discarding a resumable part.
@@ -593,10 +632,12 @@ pub(super) async fn execute_transfer(
                 .map(|n| n.saturating_sub(downloaded))
                 .unwrap_or(DISK_RESERVE),
         )?;
-        let etag = header_text(response.headers(), ETAG.as_str())
-            .filter(|tag| !tag.starts_with("W/") && tag.starts_with('"') && tag.ends_with('"'));
-        let modified = header_text(response.headers(), LAST_MODIFIED.as_str())
-            .filter(|value| crate::timestamps::parse_mail_date(value).is_ok());
+        let (etag, modified) = response_identity(response.headers());
+        // Other copies behind the same link can have other validators, so what
+        // follows, now or after a pause, stays with the server this led to.
+        let transfer = response.final_url()
+            .filter(|url| !metalink && (etag.is_some() || modified.is_some()) && checked_url(url.as_str(), true).is_ok())
+            .cloned().unwrap_or(transfer);
         // Parallel ranges need a stable object, a known total and either a
         // server that advertises ranges or a 206 that already proved it honors
         // them. The layout is durable before the part is preallocated or any
@@ -614,6 +655,7 @@ pub(super) async fn execute_transfer(
                         inner.update(id, |stored| {
                             stored.job.downloaded = plan.durable();
                             stored.job.total = Some(total_now);
+                            stored.transfer_url = Some(transfer.to_string());
                             stored.etag = etag.clone();
                             stored.last_modified = modified.clone();
                             stored.segments = Some(plan.clone());
@@ -642,6 +684,7 @@ pub(super) async fn execute_transfer(
                                 downloaded = total_now;
                                 break 'transfer;
                             }
+                            SegmentRun::Restart { .. } if protected(inner.snapshot(id)?.job.downloaded) => return Err(changed_error()),
                             SegmentRun::Restart { changed } => {
                                 file.set_len(0).await.map_err(|e| {
                                     format!("Restarting segmented download: {e}")
@@ -685,6 +728,7 @@ pub(super) async fn execute_transfer(
         inner.update(id, |stored| {
             stored.job.downloaded = downloaded;
             stored.job.total = total;
+            stored.transfer_url = Some(transfer.to_string());
             if !append || etag.is_some() {
                 stored.etag = etag;
             }
@@ -883,7 +927,7 @@ pub(super) async fn execute_transfer(
         .await
         .map_err(|e| format!("Reading ZIM signature: {e}"))?;
     if header[..4] != *b"ZIM\x04" {
-        return Err("Downloaded resource is not a ZIM archive (invalid magic)".into());
+        return Err(damaged_error("Downloaded resource is not a ZIM archive (invalid magic)".into()));
     }
     let snapshot = inner.snapshot(id)?;
     match zim_length(&header, downloaded) {
@@ -899,7 +943,7 @@ pub(super) async fn execute_transfer(
             inner.update(id, |stored| stored.job.total = None)?;
             return Err(ZIM_ENDED_EARLY.into());
         }
-        _ => return Err(ZIM_LENGTH_MISMATCH.into()),
+        _ => return Err(damaged_error(ZIM_LENGTH_MISMATCH.into())),
     }
     file.seek(std::io::SeekFrom::Start(0))
         .await
@@ -912,11 +956,11 @@ pub(super) async fn execute_transfer(
             return Err("Download receipt does not match the durable byte count".into());
         }
         match receipt.outcome {
-            VerificationOutcome::Failed => {
-                return Err(receipt.error.clone().unwrap_or_else(|| {
-                    "Downloaded archive failed its advertised SHA-256 checksum; cancel and start a new download".into()
-                }).into())
-            }
+            VerificationOutcome::Failed => return Err(damaged_error(if provable {
+                CHECKSUM_FAILED.into()
+            } else {
+                receipt.error.clone().unwrap_or_else(|| CHECKSUM_FAILED.into())
+            })),
             VerificationOutcome::Passed => {
                 let digest = receipt.sha256.clone();
                 verify_expected_digest(&snapshot, downloaded, &digest)?;
@@ -930,7 +974,6 @@ pub(super) async fn execute_transfer(
                     downloaded,
                     &digest,
                     identity,
-                    FinalizeMode::Worker,
                 )?);
             }
         }
@@ -972,10 +1015,20 @@ pub(super) async fn execute_transfer(
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; WRITE_BUDGET];
     let mut hashed = 0u64;
+    // The recovery sweep finishes only rows with a durable layout. For any
+    // other, the next step is the reader's, so the row says so.
+    let explain_stop = |action| if action == Signal::Interrupt && durable_total(&snapshot).is_none() {
+        inner.update_memory(id, |stored| {
+            stored.job.waiting = Some(CHECK_STOPPED.into());
+        })
+    } else {
+        Ok(())
+    };
     loop {
         // Privacy or read-only revocation is a hard stop even without a new
         // signal, so a policy change can never leave hashing running.
         if finalize_forbidden(inner) {
+            explain_stop(Signal::Interrupt)?;
             return Ok(stop_file(inner, id, &mut file, downloaded, Signal::Interrupt).await?);
         }
         // Probe at most one byte past the admitted length so appends cannot extend the pass.
@@ -990,6 +1043,7 @@ pub(super) async fn execute_transfer(
                 if worker_stop_action(inner, signal)?.is_none() {
                     continue;
                 }
+                explain_stop(action)?;
                 return Ok(stop_file(inner, id, &mut file, downloaded, action).await?);
             }
             result = file.read(&mut buffer[..limit]) => result.map_err(|e| format!("Reading download checksum: {e}"))?,
@@ -1031,7 +1085,7 @@ pub(super) async fn execute_transfer(
     let digest = hex::encode(hasher.finalize());
     if let Err(error) = verify_expected_digest(&snapshot, downloaded, &digest) {
         record_verification_failure(inner, id, after, &digest, &error);
-        return Err(error.into());
+        return Err(damaged_error(if provable { CHECKSUM_FAILED.into() } else { error }));
     }
     record_verification_success(inner, id, after.clone(), &digest)?;
     if let Some(action) = worker_stop_action(inner, signal)? {
@@ -1044,6 +1098,5 @@ pub(super) async fn execute_transfer(
         downloaded,
         &digest,
         after,
-        FinalizeMode::Worker,
     )?)
 }

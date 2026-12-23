@@ -223,6 +223,7 @@ test("only Nearby sender verification failures become the sender sentence", asyn
     "Reading download checksum: Input/output error (os error 5)",
     "Download ownership changed during verification; retry the import",
     "Downloaded archive failed its advertised SHA-256 checksum; cancel and start a new download",
+    "Downloaded archive failed its advertised SHA-256 checksum. Choose Retry to fetch the damaged parts again",
     "An archive integrity check is already running",
     "A selected archive failed verification; no files were moved",
     "Catalog source changed; select this edition again",

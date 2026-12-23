@@ -165,7 +165,7 @@ fn a_metalink_retry_continues_with_the_mirror_after_the_one_already_used() {
         <url priority=\"3\">https://c.example.org/a.zim</url>\
         <url priority=\"1\">https://a.example.org/a.zim</url>\
         <url priority=\"2\">https://b.example.org/a.zim</url></file></metalink>";
-    let choose = |after: Option<&str>| parse_metalink(xml, &base, after).unwrap().url;
+    let choose = |after: Option<&str>| parse_metalink(xml, &base, after).unwrap().mirrors.remove(0);
     assert_eq!(choose(None), "https://a.example.org/a.zim");
     assert_eq!(choose(Some("https://a.example.org/a.zim")), "https://b.example.org/a.zim");
     assert_eq!(choose(Some("https://b.example.org/a.zim")), "https://c.example.org/a.zim");
@@ -940,6 +940,7 @@ fn failed_final_history_write_preserves_publication_and_recovers_on_restart() {
     let stored = durable_stored(&root, &id, &bytes, "verifying");
     let (destination, part) = paths(&stored.job).unwrap();
     manager.inner.state().unwrap().jobs.insert(id.clone(), stored);
+    let _worker = claim_as_worker(&manager, &id);
     // The first write records the recovery intent. Only the post-rename write fails.
     FAIL_JOURNAL_GENERATION.set(Some(manager.inner.journal_generation.load(Ordering::Relaxed) + 2));
     let digest = hex::encode(sha2::Sha256::digest(&bytes));
@@ -947,7 +948,7 @@ fn failed_final_history_write_preserves_publication_and_recovers_on_restart() {
     let identity = file_identity(&file).unwrap();
     assert_eq!(
         finalize::publish_verified_download(&manager.inner, &id, file,
-            bytes.len() as u64, &digest, identity, FinalizeMode::Startup).unwrap(),
+            bytes.len() as u64, &digest, identity).unwrap(),
         Outcome::Complete,
     );
     let job = manager.inner.snapshot(&id).unwrap().job;
@@ -965,6 +966,25 @@ fn failed_final_history_write_preserves_publication_and_recovers_on_restart() {
     fs::remove_dir_all(root).unwrap();
 }
 
+
+/// Makes this test the row's worker, so it may publish.
+fn claim_as_worker(manager: &DownloadManager, id: &str) -> watch::Sender<bool> {
+    let (finished, receiver) = watch::channel(false);
+    let running = Running { command: watch::channel(Signal::Run).0, finished: receiver };
+    manager.inner.state().unwrap().running.insert(id.to_owned(), running);
+    finished
+}
+
+/// Waits for the recovery sweep of a new manager to finish a saved download.
+async fn swept_job(manager: &DownloadManager, id: &str) -> StoredJob {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let stored = manager.inner.snapshot(id).unwrap();
+            if matches!(stored.job.status.as_str(), "complete" | "failed") { return stored; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the sweep must finish the row")
+}
 
 fn write_state(data_dir: &Path, stored: StoredJob) {
     fs::create_dir_all(data_dir).unwrap();
@@ -3844,8 +3864,8 @@ fn overflowing_segment_end_is_rejected_when_restoring_history() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn a_fully_durable_segmented_row_is_finalized_on_load() {
+#[tokio::test]
+async fn a_fully_durable_segmented_row_is_finalized_on_load() {
     let root = test_directory();
     let store = test_store(&root);
     let data_dir = root.join("state");
@@ -3921,7 +3941,7 @@ fn a_fully_durable_segmented_row_is_finalized_on_load() {
     .unwrap();
 
     let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
-    let loaded = manager.inner.snapshot(&id).unwrap();
+    let loaded = swept_job(&manager, &id).await;
     assert_eq!(loaded.job.status, "complete", "{:?}", loaded.job.error);
     assert!(loaded.segments.is_none() && !loaded.segmented);
     assert_eq!(loaded.job.downloaded, total);
@@ -4563,7 +4583,8 @@ async fn native_adoption_pause_and_restart_reuse_the_synced_owned_prefix() {
     assert_eq!(manager.inner.snapshot(&id).unwrap().job.status, "paused");
     assert!(!destination.exists(), "durable native adoption cannot erase a manual pause at restart");
     manager.inner.update(&id, |stored| stored.job.status = "verifying".into()).unwrap();
-    assert_eq!(finalize_durable_download(&manager.inner, &id, FinalizeMode::Startup).unwrap(), Outcome::Complete);
+    let _worker = claim_as_worker(&manager, &id);
+    assert_eq!(finalize_durable_download(&manager.inner, &id).unwrap(), Outcome::Complete);
     assert_eq!(fs::read(&destination).unwrap(), bytes);
     assert!(!part.exists());
     drop(manager);
@@ -4604,8 +4625,81 @@ fn native_adoption_rejects_a_replaced_staging_inode_without_touching_the_part() 
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Without a runtime there is no sweep, so this shows what starting up itself
+/// does: a long checksum pass must not hold up the first look at Downloads.
 #[test]
-fn a_persisted_verifying_row_finishes_on_load() {
+fn starting_up_never_waits_for_a_checksum_pass() {
+    for (status, shown) in [("verifying", "verifying"), ("downloading", "paused")] {
+        let root = test_directory();
+        let store = test_store(&root);
+        let data_dir = root.join("state");
+        let id = Uuid::new_v4().to_string();
+        write_state(&data_dir, durable_stored(&root, &id, &zim_bytes(b'l', 256 * 1024), status));
+        let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        // Automatic resuming leaves the row to the sweep too. Outside a runtime
+        // it would panic if it started a worker.
+        manager.queue_interrupted().unwrap();
+        assert_eq!(manager.list().unwrap()[0].status, shown);
+        assert_eq!(manager.inner.hash_passes.load(Ordering::SeqCst), 0);
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_stops_a_checksum_pass_and_the_next_launch_finishes_it() {
+    // By the recovery sweep, and by a worker started with Resume.
+    for resumed in [false, true] {
+        let root = test_directory();
+        let store = test_store(&root);
+        let data_dir = root.join("state");
+        let bytes = zim_bytes(b'e', 40 * 1024 * 1024);
+        let id = Uuid::new_v4().to_string();
+        let stored = durable_stored(&root, &id, &bytes, "paused");
+        write_state(&data_dir, stored);
+        let manager = DownloadManager::new(data_dir.clone(), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        manager.inner.hash_delay.store(100, Ordering::SeqCst);
+        if resumed {
+            manager.resume(&id, None).await.unwrap();
+        } else {
+            manager.inner.update(&id, |stored| stored.job.interrupted = true).unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while manager.inner.hash_passes.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(5)).await; }
+        }).await.expect("the pass starts");
+        let asked = Instant::now();
+        manager.retire();
+        manager.shutdown().await.unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(2), "resumed={resumed}: Quit took {:?}", asked.elapsed());
+        let saved = manager.inner.snapshot(&id).unwrap().job;
+        assert_eq!((saved.status.as_str(), saved.interrupted), ("paused", true));
+        // A sweep that is still scheduled must not start it again.
+        manager.recover_durable_local().await.unwrap();
+        assert_eq!(manager.inner.hash_passes.load(Ordering::SeqCst), 1);
+        drop(manager);
+
+        // The old sweep may hold its manager, and so the folder, a moment longer.
+        let manager = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match DownloadManager::new(data_dir.clone(), store.clone(), crate::update_admission::AdmissionGate::default()) {
+                    Ok(manager) => return manager,
+                    Err(error) => assert!(error.contains("Another download manager"), "{error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the folder is free after quitting");
+        let done = swept_job(&manager, &id).await.job;
+        assert_eq!(done.status, "complete", "{:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), bytes);
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_persisted_verifying_row_finishes_on_load() {
     let root = test_directory();
     let store = test_store(&root);
     let data_dir = root.join("state");
@@ -4614,7 +4708,7 @@ fn a_persisted_verifying_row_finishes_on_load() {
     let stored = durable_stored(&root, &id, &bytes, "verifying");
     write_state(&data_dir, stored);
     let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
-    let loaded = manager.inner.snapshot(&id).unwrap();
+    let loaded = swept_job(&manager, &id).await;
     assert_eq!(loaded.job.status, "complete", "{:?}", loaded.job.error);
     assert_eq!(fs::read(&loaded.job.destination).unwrap(), bytes);
     assert_eq!(manager.inner.hash_passes.load(Ordering::SeqCst), 1);
@@ -4623,8 +4717,8 @@ fn a_persisted_verifying_row_finishes_on_load() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn a_durable_row_whose_bytes_disagree_with_their_zim_header_is_not_published_on_load() {
+#[tokio::test]
+async fn a_durable_row_whose_bytes_disagree_with_their_zim_header_is_not_published_on_load() {
     let root = test_directory();
     let store = test_store(&root);
     let data_dir = root.join("state");
@@ -4637,7 +4731,7 @@ fn a_durable_row_whose_bytes_disagree_with_their_zim_header_is_not_published_on_
     let stored = durable_stored(&root, &id, &bytes, "verifying");
     write_state(&data_dir, stored);
     let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
-    let loaded = manager.inner.snapshot(&id).unwrap();
+    let loaded = swept_job(&manager, &id).await;
     assert_eq!(loaded.job.status, "failed");
     assert_eq!(loaded.job.error.as_deref(), Some(ZIM_LENGTH_MISMATCH));
     assert!(!Path::new(&loaded.job.destination).exists());
@@ -4697,8 +4791,8 @@ async fn manually_paused_durable_downloads_stay_paused_until_explicit_resume() {
     }
 }
 
-#[test]
-fn a_matching_verification_receipt_skips_the_hash_pass_on_load() {
+#[tokio::test]
+async fn a_matching_verification_receipt_skips_the_hash_pass_on_load() {
     let root = test_directory();
     let store = test_store(&root);
     let data_dir = root.join("state");
@@ -4714,7 +4808,7 @@ fn a_matching_verification_receipt_skips_the_hash_pass_on_load() {
     stored.job.sha256 = Some(digest);
     write_state(&data_dir, stored);
     let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
-    let loaded = manager.inner.snapshot(&id).unwrap();
+    let loaded = swept_job(&manager, &id).await;
     assert_eq!(loaded.job.status, "complete", "{:?}", loaded.job.error);
     assert_eq!(fs::read(&loaded.job.destination).unwrap(), bytes);
     assert_eq!(
@@ -4727,8 +4821,8 @@ fn a_matching_verification_receipt_skips_the_hash_pass_on_load() {
     fs::remove_dir_all(root).unwrap();
 }
 
-#[test]
-fn a_changed_part_identity_forces_a_fresh_hash_pass() {
+#[tokio::test]
+async fn a_changed_part_identity_forces_a_fresh_hash_pass() {
     let root = test_directory();
     let store = test_store(&root);
     let data_dir = root.join("state");
@@ -4752,7 +4846,7 @@ fn a_changed_part_identity_forces_a_fresh_hash_pass() {
     stored.job.sha256 = Some(digest);
     write_state(&data_dir, stored);
     let manager = DownloadManager::new(data_dir, store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
-    let loaded = manager.inner.snapshot(&id).unwrap();
+    let loaded = swept_job(&manager, &id).await;
     assert_eq!(loaded.job.status, "complete", "{:?}", loaded.job.error);
     assert_eq!(
         manager.inner.hash_passes.load(Ordering::SeqCst),
@@ -5492,18 +5586,21 @@ async fn a_metalink_retry_moves_to_the_next_mirror_only_while_nothing_is_kept() 
     let root = test_directory();
     let store = test_store(&root);
     let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
-    // Kept bytes pin their mirror: they are continued only by a range request
-    // under the validator that mirror issued, never handed to another one.
+    // This Metalink has no piece hashes, so kept bytes pin their mirror: they
+    // are continued only under the validator that mirror issued.
     let kept = &body[..32 * 1024];
     let id = seed_partial(&manager, &root, metalink_url, kept, body.len() as u64);
-    manager.inner.update(&id, |stored| stored.transfer_url = Some(dead_url.clone())).unwrap();
+    manager.inner.update(&id, |stored| {
+        stored.transfer_url = Some(dead_url.clone());
+        stored.job.sha256 = Some(sha256_hex(&body));
+    }).unwrap();
     let before = (dead_requests.lock().unwrap().len(), working.requests().len());
     manager.resume(&id, None).await.unwrap();
     let job = finished_job(&manager, &id).await;
     assert_eq!(job.status, "failed");
     assert_eq!(fs::read(paths(&job).unwrap().1).unwrap(), kept);
-    assert_eq!(metalink_requests.lock().unwrap().len(), 2, "a kept part must not be re-resolved");
-    assert_eq!(working.requests().len(), before.1, "a kept part must not move to another mirror");
+    assert_eq!(metalink_requests.lock().unwrap().len(), 3, "another mirror was looked for once");
+    assert_eq!(working.requests().len(), before.1, "without piece hashes a kept part must not move to another mirror");
     let dead_seen = dead_requests.lock().unwrap().clone();
     assert_eq!(dead_seen.len(), before.0 + 1);
     let request = dead_seen.last().unwrap();
@@ -5731,6 +5828,1184 @@ async fn retry_asks_the_server_again_after_a_mirror_served_a_page_instead_of_the
     }
 }
 
+
+const MIRROR_PIECE: usize = 10_000;
+
+/// A Metalink for `body` that lists `mirrors` in order, with piece hashes.
+async fn piece_metalink(body: &[u8], sha256: Option<String>, mirrors: &[&str]) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let pieces: String = body.chunks(MIRROR_PIECE).map(|piece| format!("<hash>{}</hash>", hex::encode(sha1::Sha1::digest(piece)))).collect();
+    let urls: String = mirrors.iter().enumerate().map(|(index, url)| format!("<url priority=\"{}\">{url}</url>", index + 1)).collect();
+    let whole = sha256.map(|hash| format!("<hash type=\"sha-256\">{hash}</hash>")).unwrap_or_default();
+    let xml = format!(
+        "<metalink xmlns=\"urn:ietf:params:xml:ns:metalink\"><file name=\"fixture.zim\"><size>{}</size>{whole}<pieces length=\"{MIRROR_PIECE}\" type=\"sha-1\">{pieces}</pieces>{urls}</file></metalink>",
+        body.len(),
+    );
+    let (base, requests, task) = scripted_server(move |_| {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}", xml.len()).into_bytes()
+    }).await;
+    (format!("{base}/fixture.zim.meta4"), requests, task)
+}
+
+fn sha256_hex(body: &[u8]) -> String {
+    hex::encode(Sha256::digest(body))
+}
+
+const NOT_FOUND: &[u8] = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+#[tokio::test]
+async fn a_download_whose_mirror_disappears_continues_from_another_one() {
+    let body = zim_bytes(b'q', 2 * 1024 * 1024);
+    let first = test_range_server(body.clone(), "\"first\"", Duration::ZERO).await;
+    let second = test_range_server(body.clone(), "\"second\"", Duration::ZERO).await;
+    let (metalink, _, metalink_task) = piece_metalink(&body, Some(sha256_hex(&body)), &[&first.archive_url, &second.archive_url]).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    first.hold_mid_range();
+    let job = manager.start(metalink, root.clone(), None, None, None).await.unwrap();
+    wait_for_segment_progress(&manager, &job.id).await;
+    first.state.lock().unwrap().broken = Some((Vec::new(), u32::MAX));
+    first.release();
+    let done = finished_job(&manager, &job.id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    let stored = manager.inner.snapshot(&job.id).unwrap();
+    assert_eq!(stored.transfer_url.as_deref(), Some(second.archive_url.as_str()));
+    // The second mirror sent only what was missing: each of the four ranges
+    // already had at least one whole piece of its own.
+    let asked: Vec<_> = second.requests().iter().map(|request| {
+        assert!(request.contains("if-range: \"second\"") || request.contains("range: bytes=0-0"), "{request}");
+        test_range_bounds(request).unwrap()
+    }).filter(|bounds| *bounds != (0, 0)).collect();
+    assert_eq!(asked.len(), 4, "{asked:?}");
+    let sent: u64 = asked.iter().map(|(start, end)| end - start + 1).sum();
+    assert!(sent <= body.len() as u64 - 4 * MIRROR_PIECE as u64, "{asked:?}");
+    for task in [first.task, second.task, metalink_task] { task.abort(); }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_mirror_that_answers_again_is_kept_unless_it_still_sends_nothing() {
+    // One lost connection at a time, more than the quick retries survive, as
+    // when this device was offline. Then either all is well, or the mirror
+    // answers the one-byte probe and still never sends the archive.
+    for recovers in [true, false] {
+        let body = zim_bytes(b'v', 96 * 1024);
+        let served = body.clone();
+        let lost = Arc::new(AtomicUsize::new(0));
+        let (first, first_requests, first_task) = scripted_server(move |request| {
+            if request.contains("range: bytes=0-0\r\n") {
+                return format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nETag: \"stable\"\r\nConnection: close\r\n\r\nZ", served.len()).into_bytes();
+            }
+            if !recovers || lost.fetch_add(1, Ordering::SeqCst) <= BODY_RETRIES { return Vec::new(); }
+            honest_answer(&served, "\"stable\"", request)
+        }).await;
+        let first = format!("{first}/fixture.zim");
+        let second = test_range_server(body.clone(), "\"second\"", Duration::ZERO).await;
+        let (metalink, _, metalink_task) = piece_metalink(&body, Some(sha256_hex(&body)), &[&first, &second.archive_url]).await;
+        let root = test_directory();
+        let store = test_store(&root);
+        let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        let id = seed_partial(&manager, &root, metalink, &body[..65_000], body.len() as u64);
+        manager.inner.update(&id, |stored| {
+            stored.transfer_url = Some(first.clone());
+            stored.job.sha256 = Some(sha256_hex(&body));
+        }).unwrap();
+        manager.resume(&id, None).await.unwrap();
+        let done = finished_job(&manager, &id).await;
+        assert_eq!(done.status, "complete", "{:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), body);
+        assert_eq!(second.requests().is_empty(), recovers);
+        let probes = first_requests.lock().unwrap().iter().filter(|request| request.contains("bytes=0-0\r\n")).count();
+        assert_eq!(probes, 1);
+        for task in [first_task, second.task, metalink_task] { task.abort(); }
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_switch_skips_unfit_mirrors_and_fetches_damaged_pieces_again() {
+    let body = zim_bytes(b'r', 96 * 1024);
+    let (gone, gone_requests, gone_task) = scripted_server(|_| NOT_FOUND.to_vec()).await;
+    let gone = format!("{gone}/fixture.zim");
+    let other = test_range_server(zim_bytes(b's', 97 * 1024), "\"other\"", Duration::ZERO).await;
+    let whole_only = test_range_server(body.clone(), "\"whole\"", Duration::ZERO).await;
+    whole_only.state.lock().unwrap().ignore_ranges = true;
+    let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+    let (metalink, metalink_requests, metalink_task) = piece_metalink(
+        &body, Some(sha256_hex(&body)), &[&gone, &other.archive_url, &whole_only.archive_url, &good.archive_url],
+    ).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let mut kept = body[..65_000].to_vec();
+    kept[3 * MIRROR_PIECE + 5] ^= 1;
+    let id = seed_partial(&manager, &root, metalink, &kept, body.len() as u64);
+    manager.inner.update(&id, |stored| {
+        stored.transfer_url = Some(gone.clone());
+        stored.job.sha256 = Some(sha256_hex(&body));
+    }).unwrap();
+    manager.resume(&id, None).await.unwrap();
+    let done = finished_job(&manager, &id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    assert_eq!((gone_requests.lock().unwrap().len(), metalink_requests.lock().unwrap().len()), (1, 1));
+    assert_eq!((other.requests().len(), whole_only.requests().len()), (1, 1));
+    let requests = good.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(requests[1].contains("range: bytes=30000-\r\n") && requests[1].contains("if-range: \"good\""), "{}", requests[1]);
+    for task in [gone_task, other.task, whole_only.task, good.task, metalink_task] { task.abort(); }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_download_never_changes_mirrors_without_the_same_whole_file_checksum() {
+    let body = zim_bytes(b't', 96 * 1024);
+    let kept = &body[..65_000];
+    let ours = sha256_hex(&body);
+    for (saved, listed) in [(Some(ours.clone()), None), (Some(ours.clone()), Some("ab".repeat(32))), (None, Some(ours.clone())), (None, None)] {
+        let (gone, _, gone_task) = scripted_server(|_| NOT_FOUND.to_vec()).await;
+        let gone = format!("{gone}/fixture.zim");
+        let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+        let (metalink, _, metalink_task) = piece_metalink(&body, listed.clone(), &[&gone, &good.archive_url]).await;
+        let root = test_directory();
+        let store = test_store(&root);
+        let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        let id = seed_partial(&manager, &root, metalink, kept, body.len() as u64);
+        manager.inner.update(&id, |stored| {
+            stored.transfer_url = Some(gone.clone());
+            stored.job.sha256 = saved.clone();
+        }).unwrap();
+        for _ in 0..2 {
+            manager.resume(&id, None).await.unwrap();
+            let job = finished_job(&manager, &id).await;
+            assert_eq!(job.status, "failed", "{saved:?} {listed:?}");
+            assert!(job.error.as_deref().unwrap().contains("404"), "{:?}", job.error);
+            assert_eq!(fs::read(paths(&job).unwrap().1).unwrap(), kept);
+        }
+        assert_eq!(manager.inner.snapshot(&id).unwrap().transfer_url, Some(gone));
+        assert!(good.requests().is_empty(), "{saved:?} {listed:?}");
+        for task in [gone_task, good.task, metalink_task] { task.abort(); }
+        drop(manager);
+        drop(store);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn pausing_while_kept_pieces_are_checked_changes_nothing() {
+    let body = zim_bytes(b'u', 96 * 1024);
+    let kept = &body[..65_000];
+    let (gone, _, gone_task) = scripted_server(|_| NOT_FOUND.to_vec()).await;
+    let gone = format!("{gone}/fixture.zim");
+    let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+    let (metalink, _, metalink_task) = piece_metalink(&body, Some(sha256_hex(&body)), &[&gone, &good.archive_url]).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let id = seed_partial(&manager, &root, metalink, kept, body.len() as u64);
+    manager.inner.update(&id, |stored| {
+        stored.transfer_url = Some(gone.clone());
+        stored.job.sha256 = Some(sha256_hex(&body));
+    }).unwrap();
+    manager.inner.hash_delay.store(1_000, Ordering::SeqCst);
+    manager.resume(&id, None).await.unwrap();
+    let checking = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let job = manager.inner.snapshot(&id).unwrap().job;
+            if job.waiting.as_deref().is_some_and(|reason| reason.contains("checking")) { return job; }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }).await.expect("the check is shown");
+    assert_eq!((checking.status.as_str(), checking.speed), ("queued", 0));
+    let asked = Instant::now();
+    manager.stop(&id, Signal::Pause).await.unwrap();
+    let paused = manager.inner.snapshot(&id).unwrap().job;
+    assert!(asked.elapsed() < Duration::from_secs(3), "a stop must not wait for the whole pass");
+    assert_eq!((paused.status.as_str(), paused.waiting, paused.error), ("paused", None, None));
+    let stored = manager.inner.snapshot(&id).unwrap();
+    assert_eq!((stored.transfer_url.as_deref(), stored.etag.as_deref()), (Some(gone.as_str()), Some("\"stable\"")));
+    assert_eq!(fs::read(paths(&stored.job).unwrap().1).unwrap(), kept);
+
+    manager.inner.hash_delay.store(0, Ordering::SeqCst);
+    manager.resume(&id, None).await.unwrap();
+    let done = finished_job(&manager, &id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    for task in [gone_task, good.task, metalink_task] { task.abort(); }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+struct MirrorRig { manager: DownloadManager, root: PathBuf, _store: Arc<Store> }
+
+impl MirrorRig {
+    fn new() -> Self {
+        let root = test_directory();
+        let store = test_store(&root);
+        let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+        Self { manager, root, _store: store }
+    }
+
+    /// A paused Metalink download of `body` that kept `kept` from `mirror`.
+    fn seed(&self, metalink: &str, mirror: &str, kept: &[u8], body: &[u8]) -> String {
+        let id = seed_partial(&self.manager, &self.root, metalink.to_owned(), kept, body.len() as u64);
+        self.manager.inner.update(&id, |stored| {
+            stored.transfer_url = Some(mirror.to_owned());
+            stored.job.sha256 = Some(sha256_hex(body));
+        }).unwrap();
+        id
+    }
+
+    async fn resume(&self, id: &str) -> DownloadJob {
+        self.manager.resume(id, None).await.unwrap();
+        finished_job(&self.manager, id).await
+    }
+
+    /// Resumes, expects the exact archive and returns the mirror it came from.
+    async fn completes(&self, id: &str, body: &[u8]) -> String {
+        let done = self.resume(id).await;
+        assert_eq!(done.status, "complete", "{:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), body);
+        self.manager.inner.snapshot(id).unwrap().transfer_url.unwrap()
+    }
+}
+
+impl Drop for MirrorRig {
+    fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
+}
+
+/// A mirror that answers the one-byte question itself, and everything else
+/// with `respond`. Its address, and the requests for the archive.
+async fn probed_mirror(size: usize, etag: &'static str, respond: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> (String, impl Fn() -> usize) {
+    let (base, requests, _) = scripted_server(move |request| {
+        if request.contains("range: bytes=0-0\r\n") {
+            return format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{size}\r\nContent-Length: 1\r\nETag: {etag}\r\nConnection: close\r\n\r\nZ").into_bytes();
+        }
+        respond(request)
+    }).await;
+    (format!("{base}/fixture.zim"), move || requests.lock().unwrap().iter().filter(|request| !request.contains("bytes=0-0\r\n")).count())
+}
+
+/// The first `count` bytes of the body, then a lost connection.
+fn cut_short(mut answer: Vec<u8>, count: usize) -> Vec<u8> {
+    let head = answer.windows(4).position(|window| window == b"\r\n\r\n").unwrap() + 4;
+    answer.truncate(head + count);
+    answer
+}
+
+#[tokio::test]
+async fn a_switch_works_before_one_whole_piece_is_kept() {
+    let body = zim_bytes(b'a', 96 * 1024);
+    let gone = probed_mirror(1, "\"gone\"", |_| NOT_FOUND.to_vec()).await;
+    let refusing = probed_mirror(body.len(), "\"no\"", |_| NOT_FOUND.to_vec()).await;
+    let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+    // Either way the refusing mirror qualifies first, and must be left again.
+    for kept in [6_000, 65_000] {
+        let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&gone.0, &refusing.0, &good.archive_url]).await;
+        let rig = MirrorRig::new();
+        let id = rig.seed(&metalink, &gone.0, &body[..kept], &body);
+        assert_eq!(rig.completes(&id, &body).await, good.archive_url);
+    }
+    assert_eq!((gone.1(), refusing.1()), (2, 2), "each is asked once");
+}
+
+#[tokio::test]
+async fn mirrors_that_all_refuse_end_the_download_with_its_bytes_kept() {
+    let body = zim_bytes(b'b', 96 * 1024);
+    let mut mirrors = Vec::new();
+    for etag in ["\"1\"", "\"2\"", "\"3\""] { mirrors.push(probed_mirror(body.len(), etag, |_| NOT_FOUND.to_vec()).await); }
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&mirrors[0].0, &mirrors[1].0, &mirrors[2].0]).await;
+    let rig = MirrorRig::new();
+    let id = rig.seed(&metalink, &mirrors[0].0, &body[..65_000], &body);
+    let failed = rig.resume(&id).await;
+    assert!(failed.error.as_deref().unwrap().contains("404"), "{:?}", failed.error);
+    assert_eq!(mirrors.iter().map(|mirror| mirror.1()).collect::<Vec<_>>(), [1, 1, 1]);
+    assert_eq!(fs::read(paths(&failed).unwrap().1).unwrap(), &body[..60_000], "whole pieces stay");
+}
+
+#[tokio::test]
+async fn mirrors_that_each_send_a_little_do_not_pass_a_download_around_for_ever() {
+    let body = zim_bytes(b'c', 96 * 1024);
+    for refuses in [true, false] {
+        let mut mirrors = Vec::new();
+        for etag in ["\"one\"", "\"two\""] {
+            let served = body.clone();
+            mirrors.push(probed_mirror(body.len(), etag, move |request| {
+                // Less than a piece, so the next switch gives it up again.
+                if request.contains("range: bytes=30000-") { return cut_short(honest_answer(&served, etag, request), 2_000); }
+                if refuses { NOT_FOUND.to_vec() } else { Vec::new() }
+            }).await);
+        }
+        let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&mirrors[0].0, &mirrors[1].0]).await;
+        let rig = MirrorRig::new();
+        rig.manager.inner.unreachable_attempts.store(3, Ordering::Relaxed);
+        let id = rig.seed(&metalink, &mirrors[0].0, &body[..30_000], &body);
+        rig.manager.inner.update(&id, |stored| stored.etag = Some("\"one\"".into())).unwrap();
+        let failed = rig.resume(&id).await;
+        assert_eq!(failed.status, "failed");
+        assert!(mirrors[0].1() + mirrors[1].1() < 60, "{} {}", mirrors[0].1(), mirrors[1].1());
+        assert!(fs::metadata(paths(&failed).unwrap().1).unwrap().len() >= 30_000);
+    }
+}
+
+#[tokio::test]
+async fn a_mirror_with_two_kinds_of_copies_never_costs_what_was_kept() {
+    // One name in front of two servers with their own validators. It says "x"
+    // when asked, "y" to the request after that, and "x" again from then on.
+    let body = zim_bytes(b'd', 96 * 1024);
+    let gone = probed_mirror(1, "\"gone\"", |_| NOT_FOUND.to_vec()).await;
+    let (served, turn) = (body.clone(), AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let ranges = Arc::clone(&seen);
+    let (mixed, ..) = scripted_server(move |request| {
+        let etag = if turn.fetch_add(1, Ordering::SeqCst) == 1 { "\"y\"" } else { "\"x\"" };
+        let start = request.lines().find_map(|line| line.strip_prefix("range: bytes=")).map(str::to_owned);
+        ranges.lock().unwrap().push(start.clone());
+        if start.as_deref() == Some("0-0") {
+            return format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nETag: {etag}\r\nConnection: close\r\n\r\nZ", served.len()).into_bytes();
+        }
+        honest_answer(&served, etag, request)
+    }).await;
+    let mixed = format!("{mixed}/fixture.zim");
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&gone.0, &mixed]).await;
+    let rig = MirrorRig::new();
+    let id = rig.seed(&metalink, &gone.0, &body[..65_000], &body);
+    assert_eq!(rig.completes(&id, &body).await, mixed);
+    let seen: Vec<_> = seen.lock().unwrap().iter().map(|range| range.clone().unwrap()).collect();
+    assert_eq!(seen, ["0-0", "60000-", "0-0", "60000-"]);
+}
+
+#[tokio::test]
+async fn a_parallel_download_survives_a_mirror_with_two_kinds_of_copies() {
+    let body = zim_bytes(b'e', 2 * 1024 * 1024);
+    let first = test_range_server(body.clone(), "\"first\"", Duration::ZERO).await;
+    let (served, turn, sent) = (body.clone(), AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let total = Arc::clone(&sent);
+    let (mixed, ..) = scripted_server(move |request| {
+        let etag = if turn.fetch_add(1, Ordering::SeqCst) == 2 { "\"y\"" } else { "\"x\"" };
+        let asked = request.lines().find_map(|line| line.strip_prefix("if-range:")).map(str::trim);
+        let (status, bounds) = match test_range_bounds(request).filter(|_| asked.is_none_or(|asked| asked == etag)) {
+            Some((start, end)) => (format!("206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}", served.len()), start as usize..end as usize + 1),
+            None => ("200 OK".into(), 0..served.len()),
+        };
+        total.fetch_add(bounds.len(), Ordering::SeqCst);
+        let mut answer = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n", bounds.len()).into_bytes();
+        answer.extend_from_slice(&served[bounds]);
+        answer
+    }).await;
+    let mixed = format!("{mixed}/fixture.zim");
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&first.archive_url, &mixed]).await;
+    let rig = MirrorRig::new();
+    first.hold_mid_range();
+    let job = rig.manager.start(metalink, rig.root.clone(), None, None, None).await.unwrap();
+    wait_for_segment_progress(&rig.manager, &job.id).await;
+    first.state.lock().unwrap().broken = Some((NOT_FOUND.to_vec(), u32::MAX));
+    first.release();
+    let mut least = u64::MAX;
+    while rig.manager.inner.state().unwrap().running.contains_key(&job.id) {
+        let row = rig.manager.inner.snapshot(&job.id).unwrap();
+        if row.transfer_url.as_deref() == Some(mixed.as_str()) { least = least.min(row.job.downloaded); }
+        tokio::time::sleep(Duration::from_micros(200)).await;
+    }
+    let done = rig.manager.inner.snapshot(&job.id).unwrap().job;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    assert!(least >= 4 * MIRROR_PIECE as u64, "kept pieces were thrown away: {least}");
+}
+
+/// Like `honest_answer`, but also for ranges with an end.
+fn ranged_answer(body: &[u8], etag: &str, request: &str) -> Vec<u8> {
+    let asked = request.lines().find_map(|line| line.strip_prefix("if-range:")).map(str::trim);
+    let Some((start, end)) = test_range_bounds(request).filter(|_| asked.is_none_or(|asked| asked == etag)) else {
+        return honest_answer(body, etag, request);
+    };
+    let mut answer = format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n", body.len(), end - start + 1).into_bytes();
+    answer.extend_from_slice(&body[start as usize..=end as usize]);
+    answer
+}
+
+#[tokio::test]
+async fn a_download_of_a_file_that_was_replaced_stops_and_keeps_its_part() {
+    let old = zim_bytes(b'f', 96 * 1024);
+    let new = zim_bytes(b'g', 96 * 1024);
+    let server = test_range_server(new.clone(), "\"new\"", Duration::ZERO).await;
+    let (metalink, ..) = piece_metalink(&new, Some(sha256_hex(&new)), &[&server.archive_url]).await;
+    let rig = MirrorRig::new();
+    let id = rig.seed(&metalink, &server.archive_url, &old[..65_000], &old);
+    let failed = rig.resume(&id).await;
+    assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some(ARCHIVE_REPLACED)));
+    assert_eq!(fs::read(paths(&failed).unwrap().1).unwrap(), &old[..65_000]);
+    assert_eq!(server.requests().len(), 1, "the other file is not downloaded");
+}
+
+#[tokio::test]
+async fn kept_bytes_wait_while_the_metalink_cannot_be_fetched() {
+    // The mirror has the same file under a new validator.
+    let busy = &b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..];
+    let page = &b"HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n<html>Log in"[..];
+    for (phone, away_answer) in [(true, busy), (true, NOT_FOUND), (true, page), (false, busy), (false, NOT_FOUND)] {
+        let body = zim_bytes(b'm', 96 * 1024);
+        let server = test_range_server(body.clone(), "\"new\"", Duration::ZERO).await;
+        let (good, _, _) = piece_metalink(&body, Some(sha256_hex(&body)), &[&server.archive_url]).await;
+        let xml = reqwest::get(&good).await.unwrap().text().await.unwrap();
+        let away = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let gone = Arc::clone(&away);
+        let (metalink, asked, _) = scripted_server(move |_| {
+            if gone.load(Ordering::SeqCst) { return away_answer.to_vec(); }
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{xml}", xml.len()).into_bytes()
+        }).await;
+        let rig = MirrorRig::new();
+        let id = rig.seed(&format!("{metalink}/fixture.zim.meta4"), &server.archive_url, &body[..65_000], &body);
+        if phone {
+            rig.manager.inner.unreachable_attempts.store(0, Ordering::Relaxed);
+            assert!(rig.resume(&id).await.interrupted);
+            away.store(false, Ordering::SeqCst);
+        } else {
+            rig.manager.resume(&id, None).await.unwrap();
+            // More often than a download may be rejected.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while asked.lock().unwrap().len() < 14 { tokio::time::sleep(Duration::from_millis(5)).await; }
+            }).await.unwrap();
+            away.store(false, Ordering::SeqCst);
+        }
+        assert_eq!(fs::metadata(paths(&rig.manager.inner.snapshot(&id).unwrap().job).unwrap().1).unwrap().len(), 65_000);
+        if phone { rig.completes(&id, &body).await; } else {
+            let done = finished_job(&rig.manager, &id).await;
+            assert_eq!(fs::read(&done.destination).unwrap(), body);
+        }
+        assert!(server.requests().iter().all(|request| request.contains("range:")), "nothing was started over");
+    }
+}
+
+#[tokio::test]
+async fn starting_over_is_the_last_resort_of_a_server_without_ranges() {
+    // Every try gets the whole archive. That ends in a new start, but first
+    // the server has many chances to continue.
+    for phone in [false, true] {
+        let body = zim_bytes(b'n', 96 * 1024);
+        let server = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+        server.state.lock().unwrap().ignore_ranges = true;
+        let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&server.archive_url]).await;
+        let rig = MirrorRig::new();
+        if phone { rig.manager.inner.unreachable_attempts.store(0, Ordering::Relaxed); }
+        let id = rig.seed(&metalink, &server.archive_url, &body[..65_000], &body);
+        rig.completes(&id, &body).await;
+        let tries = server.requests().iter().filter(|request| request.contains("range: bytes=65000-")).count();
+        assert_eq!(tries, 14, "phone: {phone}");
+    }
+}
+
+#[tokio::test]
+async fn bytes_proved_for_a_new_mirror_are_protected_again() {
+    // A cannot continue until Kiwix gives up on what is kept, then sends
+    // nothing. C comes back, qualifies, and answers once with another validator.
+    let body = zim_bytes(b'o', 96 * 1024);
+    let phase = Arc::new(AtomicUsize::new(0));
+    let (tries, served) = (Arc::clone(&phase), body.clone());
+    let (a, ..) = scripted_server(move |request| {
+        if request.contains("range: bytes=0-0\r\n") { return NOT_FOUND.to_vec(); }
+        if tries.fetch_add(1, Ordering::SeqCst) < 13 { honest_answer(&served, "\"other\"", request) } else { Vec::new() }
+    }).await;
+    let (tries, served, turn) = (Arc::clone(&phase), body.clone(), AtomicUsize::new(0));
+    let (c, seen, _) = scripted_server(move |request| {
+        if tries.load(Ordering::SeqCst) < 14 { return NOT_FOUND.to_vec(); }
+        // The odd answer brings only part of the file, so giving up shows.
+        if turn.fetch_add(1, Ordering::SeqCst) == 1 { return cut_short(ranged_answer(&served, "\"y\"", request), 1_000); }
+        ranged_answer(&served, "\"x\"", request)
+    }).await;
+    let (a, c) = (format!("{a}/fixture.zim"), format!("{c}/fixture.zim"));
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&a, &c]).await;
+    let rig = MirrorRig::new();
+    let id = rig.seed(&metalink, &a, &body[..65_000], &body);
+    assert_eq!(rig.completes(&id, &body).await, c);
+    let asked: Vec<_> = seen.lock().unwrap().iter().filter(|request| !request.contains("bytes=0-0\r\n"))
+        .map(|request| request.contains("range: bytes=60000-")).collect();
+    assert_eq!(asked, [true, true], "the odd answer did not replace what was proved");
+}
+
+#[tokio::test]
+async fn retry_repairs_a_file_whose_start_is_damaged() {
+    // The Metalink was away for the first repair, and this server's answer to
+    // an empty rest carries no validator, as real ones do.
+    let body = zim_bytes(b'p', 96 * 1024);
+    let mut wrong = body.clone();
+    wrong[1] ^= 1;
+    let served = body.clone();
+    let (server, ..) = scripted_server(move |request| {
+        if request.contains(&format!("range: bytes={}-", served.len())) {
+            return format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", served.len()).into_bytes();
+        }
+        ranged_answer(&served, "\"stable\"", request)
+    }).await;
+    let server = format!("{server}/fixture.zim");
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&server]).await;
+    let rig = MirrorRig::new();
+    let id = rig.seed(&metalink, &server, &wrong, &body);
+    rig.completes(&id, &body).await;
+}
+
+#[tokio::test]
+async fn mirrors_with_a_wholly_different_file_are_not_all_downloaded() {
+    let body = zim_bytes(b'q', 96 * 1024);
+    let other = zim_bytes(b'r', 96 * 1024);
+    let mut mirrors = Vec::new();
+    for etag in ["\"1\"", "\"2\"", "\"3\"", "\"4\""] { mirrors.push(test_range_server(other.clone(), etag, Duration::ZERO).await); }
+    let urls: Vec<&str> = mirrors.iter().map(|mirror| mirror.archive_url.as_str()).collect();
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &urls).await;
+    let rig = MirrorRig::new();
+    let job = rig.manager.start(metalink, rig.root.clone(), None, None, None).await.unwrap();
+    let failed = finished_job(&rig.manager, &job.id).await;
+    assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some(CHECKSUM_FAILED_RETRY)));
+    let fetched = mirrors.iter().flat_map(|mirror| mirror.requests()).filter(|request| !request.contains("bytes=0-0\r\n")).count();
+    assert_eq!(fetched, 2);
+}
+
+#[tokio::test]
+async fn a_phone_leaves_a_mirror_that_only_answers_the_question() {
+    let body = zim_bytes(b'h', 96 * 1024);
+    let silent = probed_mirror(body.len(), "\"stable\"", |_| Vec::new()).await;
+    let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&silent.0, &good.archive_url]).await;
+    let rig = MirrorRig::new();
+    rig.manager.inner.unreachable_attempts.store(0, Ordering::Relaxed);
+    let id = rig.seed(&metalink, &silent.0, &body[..65_000], &body);
+    assert_eq!(rig.completes(&id, &body).await, good.archive_url);
+}
+
+#[tokio::test]
+async fn an_archive_that_fails_its_checksum_gets_only_its_damaged_parts_again() {
+    for size in [96 * 1024, 2 * 1024 * 1024] {
+        let body = zim_bytes(b'i', size);
+        let mut wrong = body.clone();
+        wrong[size - 25_000] ^= 1;
+        let damaged = test_range_server(wrong.clone(), "\"damaged\"", Duration::ZERO).await;
+        let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+        let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&damaged.archive_url, &good.archive_url]).await;
+        let rig = MirrorRig::new();
+        let job = rig.manager.start(metalink, rig.root.clone(), None, None, None).await.unwrap();
+        let done = finished_job(&rig.manager, &job.id).await;
+        assert_eq!(done.status, "complete", "{:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), body);
+        let asked: u64 = good.requests().iter().filter_map(|request| test_range_bounds(request)).map(|(start, end)| end - start + 1).sum();
+        assert_eq!(asked, 1 + MIRROR_PIECE as u64, "{:?}", good.requests());
+    }
+}
+
+#[tokio::test]
+async fn quitting_during_a_repair_check_continues_the_repair_at_the_next_launch() {
+    for size in [96 * 1024, 2 * 1024 * 1024] {
+        let body = zim_bytes(b's', size);
+        let mut wrong = body.clone();
+        wrong[45_000] ^= 1;
+        let damaged = test_range_server(wrong.clone(), "\"damaged\"", Duration::ZERO).await;
+        let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+        let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&damaged.archive_url, &good.archive_url]).await;
+        let root = test_directory();
+        let store = test_store(&root);
+        let open = || DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default());
+        let manager = open().unwrap();
+        let job = manager.start(metalink, root.clone(), None, None, None).await.unwrap();
+        manager.inner.hash_delay.store(60, Ordering::SeqCst);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            // The repair check reads as waiting, with its own reason.
+            while !manager.inner.snapshot(&job.id).unwrap().job.waiting.is_some_and(|reason| reason.starts_with("Kiwix is checking")) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }).await.expect("the check is shown");
+        manager.retire();
+        manager.shutdown().await.unwrap();
+        let saved = manager.inner.snapshot(&job.id).unwrap().job;
+        assert_eq!((saved.status.as_str(), saved.interrupted, saved.error.as_deref()), ("paused", true, Some(CHECK_STOPPED)));
+        assert_eq!(fs::read(paths(&saved).unwrap().1).unwrap(), wrong);
+        drop(manager);
+
+        let manager = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match open() {
+                    Ok(manager) => return manager,
+                    Err(error) => assert!(error.contains("Another download manager"), "{error}"),
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the folder is free after quitting");
+        manager.recover_durable_local().await.unwrap();
+        assert_eq!(manager.inner.snapshot(&job.id).unwrap().job.status, "paused", "the sweep cannot fetch");
+        manager.queue_interrupted().unwrap();
+        let done = finished_job(&manager, &job.id).await;
+        assert_eq!(done.status, "complete", "{:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), body);
+        drop(manager);
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_link_whose_downloads_always_start_over_ends() {
+    // Every address works once. The server answers a question with a range, but
+    // sends the whole file for the transfer, a little less of it each time.
+    for phone in [false, true] {
+        let body = zim_bytes(b'v', 96 * 1024);
+        let (served, used, starts) = (body.clone(), Mutex::new(HashSet::new()), AtomicUsize::new(0));
+        let (server, seen, _) = scripted_server(move |request| {
+            if !used.lock().unwrap().insert(request.split_whitespace().nth(1).unwrap().to_owned()) { return NOT_FOUND.to_vec(); }
+            if request.contains("range: bytes=0-0\r\n") { return ranged_answer(&served, "\"e\"", request); }
+            let count = 60_000usize.saturating_sub(100 * starts.fetch_add(1, Ordering::SeqCst)).max(1_000);
+            cut_short(honest_answer(&served, "\"e\"", "GET / HTTP/1.1\r\n\r\n"), count)
+        }).await;
+        let token = AtomicUsize::new(0);
+        let (link, ..) = scripted_server(move |_| {
+            format!("HTTP/1.1 302 Found\r\nLocation: {server}/fixture.zim?t={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", token.fetch_add(1, Ordering::SeqCst)).into_bytes()
+        }).await;
+        let rig = MirrorRig::new();
+        if phone { rig.manager.inner.unreachable_attempts.store(0, Ordering::Relaxed); }
+        let job = rig.manager.start(format!("{link}/fixture.zim"), rig.root.clone(), None, None, None).await.unwrap();
+        // Following the link again without a wait happens a few times at most.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !matches!(rig.manager.inner.snapshot(&job.id).unwrap().job.status.as_str(), "failed" | "paused") {
+                assert!(seen.lock().unwrap().len() < 100, "phone={phone}: it goes round and round");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("the download ends");
+    }
+}
+
+#[tokio::test]
+async fn a_copy_that_was_started_over_gets_its_own_patience() {
+    // The first server is gone for good, so the download starts over from B.
+    // B has a short outage while the link already names C.
+    let body = zim_bytes(b'w', 96 * 1024);
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (count, served) = (Arc::clone(&sent), body.clone());
+    let busy = b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (b, ..) = scripted_server(move |request| {
+        if count.load(Ordering::SeqCst) == 0 && request.contains("range: bytes=0-0\r\n") { return ranged_answer(&served, "\"b\"", request); }
+        match count.fetch_add(1, Ordering::SeqCst) {
+            0 => cut_short(honest_answer(&served, "\"b\"", request), 30_000),
+            1..=5 => busy.to_vec(),
+            _ => honest_answer(&served, "\"b\"", request),
+        }
+    }).await;
+    let served = body.clone();
+    let (c, c_seen, _) = scripted_server(move |request| ranged_answer(&served, "\"c\"", request)).await;
+    let (link, ..) = scripted_server(move |_| {
+        let to = if sent.load(Ordering::SeqCst) > 0 { &c } else { &b };
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}/fixture.zim\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }).await;
+    let (gone, ..) = scripted_server(|_| busy.to_vec()).await;
+    let rig = MirrorRig::new();
+    let id = redirected_partial(&rig.manager, &rig.root, &format!("{link}/fixture.zim"), &format!("{gone}/fixture.zim"), &body);
+    rig.completes(&id, &body).await;
+    assert!(c_seen.lock().unwrap().iter().all(|request| request.contains("range: bytes=0-0\r\n")), "what B sent was not thrown away");
+}
+
+#[tokio::test]
+async fn a_link_that_changes_its_mind_does_not_postpone_the_attempt_limit() {
+    // It names another copy, then a server with the right one that only ever
+    // sends headers. Nothing arrives.
+    let body = zim_bytes(b'n', 96 * 1024);
+    let total = body.len();
+    let (silent, ..) = scripted_server(move |request| {
+        if request.contains("range: bytes=0-0\r\n") { return b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(); }
+        format!("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 65000-{}/{total}\r\nContent-Length: {}\r\nETag: \"stable\"\r\nConnection: close\r\n\r\n", total - 1, total - 65_000).into_bytes()
+    }).await;
+    let served = body.clone();
+    let (other, ..) = scripted_server(move |request| ranged_answer(&served, "\"other\"", request)).await;
+    let target = silent.clone();
+    let (link, ..) = scripted_server(move |request| {
+        let to = if request.contains("range: bytes=0-0\r\n") { &other } else { &target };
+        format!("HTTP/1.1 302 Found\r\nLocation: {to}/fixture.zim\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }).await;
+    let rig = MirrorRig::new();
+    rig.manager.inner.unreachable_attempts.store(14, Ordering::Relaxed);
+    let id = redirected_partial(&rig.manager, &rig.root, &format!("{link}/fixture.zim"), &format!("{silent}/fixture.zim"), &body);
+    rig.manager.resume(&id, None).await.unwrap();
+    let failed = tokio::time::timeout(Duration::from_secs(20), finished_job(&rig.manager, &id)).await.expect("the limit holds");
+    assert_eq!((failed.status.as_str(), failed.downloaded), ("failed", 65_000), "{:?}", failed.error);
+}
+
+#[test]
+fn only_a_paused_repair_is_left_out_of_the_recovery_sweep() {
+    let root = test_directory();
+    let mut stored = durable_stored(&root, &Uuid::new_v4().to_string(), &zim_bytes(b'u', 256 * 1024), "paused");
+    stored.job.url = "http://127.0.0.1:9/fixture.zim.meta4".into();
+    stored.job.sha256 = Some("ab".repeat(32));
+    let part = paths(&stored.job).unwrap().1;
+    stored.verification = Some(VerificationReceipt {
+        version: VERIFICATION_RECEIPT_VERSION,
+        identity: PartIdentity { size: 256 * 1024, ..part_receipt_identity(&part).unwrap() },
+        sha256: "cd".repeat(32),
+        outcome: VerificationOutcome::Failed,
+        error: None,
+    });
+    assert!(!durable_finalize_candidate(&stored));
+    let mut other = stored.clone();
+    other.job.status = "queued".into();
+    assert!(durable_finalize_candidate(&other));
+    // The system transfer on iOS has no repair.
+    let mut native = stored.clone();
+    native.native = Some(NativeAcquisition {
+        generation: Uuid::new_v4().to_string(), copied: 256 * 1024, total: Some(256 * 1024),
+        stage_identity: None, retirement_error: None,
+    });
+    assert!(durable_finalize_candidate(&native));
+    stored.job.url = "http://127.0.0.1:9/fixture.zim".into();
+    assert!(durable_finalize_candidate(&stored));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_damaged_catalog_download_checked_at_launch_offers_retry() {
+    let root = test_directory();
+    let store = test_store(&root);
+    let id = Uuid::new_v4().to_string();
+    let mut stored = durable_stored(&root, &id, &zim_bytes(b't', 256 * 1024), "verifying");
+    stored.job.url = "http://127.0.0.1:9/fixture.zim.meta4".into();
+    stored.job.sha256 = Some("ab".repeat(32));
+    write_state(&root.join("state"), stored);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let failed = swept_job(&manager, &id).await.job;
+    assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some(CHECKSUM_FAILED_RETRY)));
+    drop(manager);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn retry_repairs_an_archive_that_failed_its_checksum_before() {
+    // The only mirror sent one bad piece. It has the right one now.
+    let body = zim_bytes(b'j', 96 * 1024);
+    let mut wrong = body.clone();
+    wrong[45_000] ^= 1;
+    let server = test_range_server(wrong, "\"stable\"", Duration::ZERO).await;
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&server.archive_url]).await;
+    let rig = MirrorRig::new();
+    let job = rig.manager.start(metalink, rig.root.clone(), None, None, None).await.unwrap();
+    let failed = finished_job(&rig.manager, &job.id).await;
+    assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some(CHECKSUM_FAILED_RETRY)));
+    assert!(!Path::new(&failed.destination).exists());
+    server.set_body(body.clone(), "\"stable\"");
+    let before = server.requests().len();
+    rig.completes(&job.id, &body).await;
+    let asked: Vec<_> = server.requests()[before..].iter().filter_map(|request| test_range_bounds(request)).collect();
+    assert_eq!(asked, [(0, 0), (40_000, 49_999)]);
+}
+
+#[tokio::test]
+async fn hashes_that_contradict_each_other_never_publish_or_loop() {
+    // Every piece matches, the whole file does not.
+    let body = zim_bytes(b'k', 96 * 1024);
+    let server = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    let (metalink, ..) = piece_metalink(&body, Some("ab".repeat(32)), &[&server.archive_url]).await;
+    let rig = MirrorRig::new();
+    let job = rig.manager.start(metalink, rig.root.clone(), None, None, None).await.unwrap();
+    let failed = finished_job(&rig.manager, &job.id).await;
+    assert_eq!((failed.status.as_str(), failed.error.as_deref()), ("failed", Some(CHECKSUM_FAILED)));
+    assert!(!Path::new(&failed.destination).exists());
+    assert_eq!(fs::read(paths(&failed).unwrap().1).unwrap(), body);
+}
+
+#[tokio::test]
+async fn a_switch_refuses_a_part_that_was_replaced() {
+    let body = zim_bytes(b'l', 96 * 1024);
+    let rig = MirrorRig::new();
+    let part = Arc::new(Mutex::new(PathBuf::new()));
+    let (swap, foreign) = (Arc::clone(&part), body[..75_000].to_vec());
+    let gone = probed_mirror(1, "\"gone\"", move |_| {
+        // Another file takes the part's name while the mirror answers.
+        let path = swap.lock().unwrap().clone();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, &foreign).unwrap();
+        NOT_FOUND.to_vec()
+    }).await;
+    let good = test_range_server(body.clone(), "\"good\"", Duration::ZERO).await;
+    let (metalink, ..) = piece_metalink(&body, Some(sha256_hex(&body)), &[&gone.0, &good.archive_url]).await;
+    let id = rig.seed(&metalink, &gone.0, &body[..65_000], &body);
+    let path = paths(&rig.manager.inner.snapshot(&id).unwrap().job).unwrap().1;
+    let ownership = crate::torrent::CleanupEntry::retain(&path, &File::open(&path).unwrap()).unwrap();
+    rig.manager.inner.update(&id, |stored| stored.part_ownership = Some(ownership)).unwrap();
+    *part.lock().unwrap() = path.clone();
+    let failed = rig.resume(&id).await;
+    assert!(failed.error.as_deref().unwrap().contains("replaced"), "{:?}", failed.error);
+    assert_eq!(fs::metadata(&path).unwrap().len(), 75_000, "the other file is untouched");
+}
+
+/// A link that sends each request to the next of `targets`, then to the last.
+async fn redirecting_link(targets: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let asked = AtomicUsize::new(0);
+    let (base, requests, task) = scripted_server(move |_| {
+        let target = &targets[asked.fetch_add(1, Ordering::SeqCst).min(targets.len() - 1)];
+        format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes()
+    }).await;
+    (format!("{base}/fixture.zim"), requests, task)
+}
+
+/// A paused single-stream download of a link that led to `transfer`.
+fn redirected_partial(manager: &DownloadManager, root: &Path, link: &str, transfer: &str, body: &[u8]) -> String {
+    let id = seed_partial(manager, root, link.to_owned(), &body[..65_000], body.len() as u64);
+    manager.inner.update(&id, |stored| {
+        stored.transfer_url = Some(transfer.to_owned());
+        stored.expected_size = None;
+    }).unwrap();
+    id
+}
+
+#[tokio::test]
+async fn a_link_that_redirects_to_different_copies_keeps_its_progress_across_a_pause() {
+    let body = zim_bytes(b'x', 2 * 1024 * 1024);
+    let first = test_range_server(body.clone(), "\"first\"", Duration::ZERO).await;
+    let second = test_range_server(body.clone(), "\"second\"", Duration::ZERO).await;
+    let (link, asked, link_task) = redirecting_link(vec![first.archive_url.clone(), second.archive_url.clone()]).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    first.hold_mid_range();
+    let job = manager.start(link.clone(), root.clone(), None, None, None).await.unwrap();
+    wait_for_segment_progress(&manager, &job.id).await;
+    manager.stop(&job.id, Signal::Pause).await.unwrap();
+    let paused = manager.inner.snapshot(&job.id).unwrap();
+    assert!(paused.job.downloaded > 0);
+    assert_eq!((paused.job.url.as_str(), paused.transfer_url.as_deref()), (link.as_str(), Some(first.archive_url.as_str())));
+    first.release();
+    manager.resume(&job.id, None).await.unwrap();
+    let done = finished_job(&manager, &job.id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    assert_eq!((asked.lock().unwrap().len(), second.requests().len()), (1, 0));
+    assert_eq!(first.requests().len() - first.range_requests().len(), 1, "nothing was started over");
+    for task in [first.task, second.task, link_task] { task.abort(); }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn an_expired_redirect_address_is_renewed_through_the_original_link() {
+    let body = zim_bytes(b'y', 96 * 1024);
+    // A compressed error page is still an error, not a broken archive.
+    let (expired, expired_requests, expired_task) = scripted_server(|_| {
+        b"HTTP/1.1 403 Forbidden\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+    }).await;
+    let expired = format!("{expired}/fixture.zim?signature=old");
+    let fresh = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    let renewed = format!("{}?signature=new", fresh.archive_url);
+    let (link, _, link_task) = redirecting_link(vec![renewed.clone()]).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let id = redirected_partial(&manager, &root, &link, &expired, &body);
+    manager.resume(&id, None).await.unwrap();
+    let done = finished_job(&manager, &id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    assert_eq!(expired_requests.lock().unwrap().len(), 1);
+    assert_eq!(manager.inner.snapshot(&id).unwrap().transfer_url, Some(renewed));
+    let requests = fresh.requests();
+    assert!(requests.last().unwrap().contains("range: bytes=65000-"), "{requests:?}");
+    assert_eq!(requests.len(), 2);
+    for task in [expired_task, fresh.task, link_task] { task.abort(); }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_link_that_leads_to_another_copy_starts_over_only_with_retry() {
+    let body = zim_bytes(b'z', 96 * 1024);
+    let (gone, _, gone_task) = scripted_server(|_| NOT_FOUND.to_vec()).await;
+    let gone = format!("{gone}/fixture.zim");
+    let other = test_range_server(body.clone(), "\"other\"", Duration::ZERO).await;
+    let (link, _, link_task) = redirecting_link(vec![other.archive_url.clone()]).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let id = redirected_partial(&manager, &root, &link, &gone, &body);
+    manager.resume(&id, None).await.unwrap();
+    let failed = finished_job(&manager, &id).await;
+    assert_eq!(failed.status, "failed");
+    assert!(failed.error.as_deref().unwrap().contains("404"), "{:?}", failed.error);
+    assert_eq!(fs::read(paths(&failed).unwrap().1).unwrap(), &body[..65_000]);
+    manager.resume(&id, None).await.unwrap();
+    let done = finished_job(&manager, &id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    for task in [gone_task, other.task, link_task] { task.abort(); }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_short_outage_does_not_move_a_redirected_download_to_another_copy() {
+    let body = zim_bytes(b'w', 96 * 1024);
+    let pinned = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    pinned.state.lock().unwrap().broken = Some((Vec::new(), u32::MAX));
+    let other = test_range_server(body.clone(), "\"other\"", Duration::ZERO).await;
+    let (link, _, link_task) = redirecting_link(vec![other.archive_url.clone()]).await;
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let id = redirected_partial(&manager, &root, &link, &pinned.archive_url, &body);
+    manager.resume(&id, None).await.unwrap();
+    wait_for_waiting(&manager, &id).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while other.requests().len() < 2 { tokio::time::sleep(Duration::from_millis(5)).await; }
+    }).await.expect("the original link is asked after each failed attempt");
+    pinned.state.lock().unwrap().broken = None;
+    let done = finished_job(&manager, &id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    assert!(other.requests().iter().all(|request| request.contains("range: bytes=0-0")));
+    assert_eq!(pinned.requests().len(), pinned.range_requests().len(), "nothing was started over");
+    for task in [pinned.task, other.task, link_task] { task.abort(); }
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A link whose every address works for one request. The first full answer
+/// loses its connection after `cut` bytes.
+async fn single_use_link(body: Vec<u8>, cut: Option<usize>) -> String {
+    let (issued, used) = (AtomicUsize::new(0), Mutex::new(HashSet::new()));
+    let (cut, base) = (Mutex::new(cut), Arc::new(Mutex::new(String::new())));
+    let own = Arc::clone(&base);
+    let (address, ..) = scripted_server(move |request| {
+        let path = request.split_whitespace().nth(1).unwrap().to_owned();
+        if path == "/fixture.zim" {
+            let token = issued.fetch_add(1, Ordering::SeqCst);
+            return format!("HTTP/1.1 302 Found\r\nLocation: {}/once.zim?token={token}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", own.lock().unwrap()).into_bytes();
+        }
+        if !used.lock().unwrap().insert(path) { return b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(); }
+        let (status, bounds) = match request.lines().find_map(|line| line.strip_prefix("range: bytes=")?.split_once('-')) {
+            Some((start, end)) => {
+                let (start, end) = (start.parse::<usize>().unwrap(), end.parse().unwrap_or(body.len() - 1));
+                (format!("206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}", body.len()), start..end + 1)
+            }
+            None => ("200 OK\r\nAccept-Ranges: bytes".into(), 0..body.len()),
+        };
+        let mut answer = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"one\"\r\nConnection: close\r\n\r\n", bounds.len()).into_bytes();
+        let full = bounds.len() == body.len();
+        answer.extend_from_slice(&body[bounds]);
+        match cut.lock().unwrap().take_if(|_| full) { Some(count) => cut_short(answer, count), None => answer }
+    }).await;
+    *base.lock().unwrap() = address.clone();
+    format!("{address}/fixture.zim")
+}
+
+#[tokio::test]
+async fn links_whose_addresses_work_once_still_finish_and_resume() {
+    for (size, cut) in [(96 * 1024, Some(50_000)), (2 * 1024 * 1024, None)] {
+        let body = zim_bytes(b'q', size);
+        let link = single_use_link(body.clone(), cut).await;
+        let rig = MirrorRig::new();
+        let job = rig.manager.start(link, rig.root.clone(), None, None, None).await.unwrap();
+        let done = finished_job(&rig.manager, &job.id).await;
+        assert_eq!(done.status, "complete", "{size} {:?}", done.error);
+        assert_eq!(fs::read(&done.destination).unwrap(), body);
+    }
+}
+
+#[tokio::test]
+async fn an_expired_address_that_redirects_somewhere_unusable_is_renewed() {
+    let body = zim_bytes(b'y', 96 * 1024);
+    let (expired, ..) = scripted_server(|_| b"HTTP/1.1 302 Found\r\nLocation: http://login.example/?back=SECRET\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()).await;
+    let expired = format!("{expired}/fixture.zim?signature=SECRET");
+    let fresh = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+    let (link, ..) = redirecting_link(vec![expired.clone(), fresh.archive_url.clone()]).await;
+    let rig = MirrorRig::new();
+    let id = redirected_partial(&rig.manager, &rig.root, &link, &expired, &body);
+    // While the link leads nowhere else, the row does not show the address.
+    let failed = rig.resume(&id).await;
+    assert_eq!(failed.status, "failed");
+    assert!(!failed.error.as_deref().unwrap().contains("SECRET"), "{:?}", failed.error);
+    assert_eq!(rig.completes(&id, &body).await, fresh.archive_url);
+    assert!(fresh.requests().iter().all(|request| request.contains("range:")), "nothing was started over");
+}
+
+#[tokio::test]
+async fn a_saved_layout_that_still_asks_the_link_stays_with_the_copy_it_reaches() {
+    // Either no byte was kept yet, or an earlier version saved the row.
+    for upgraded in [false, true] {
+        let body = zim_bytes(b'x', 2 * 1024 * 1024);
+        let first = test_range_server(body.clone(), "\"first\"", Duration::ZERO).await;
+        let second = test_range_server(body.clone(), "\"second\"", Duration::ZERO).await;
+        let mut targets = vec![first.archive_url.clone(); 5];
+        targets.push(second.archive_url.clone());
+        let (link, ..) = redirecting_link(targets).await;
+        let rig = MirrorRig::new();
+        let saved = |id: &str| rig.manager.inner.snapshot(id).unwrap();
+        if !upgraded { first.state.lock().unwrap().broken = Some((Vec::new(), u32::MAX)); }
+        first.hold_mid_range();
+        let job = rig.manager.start(link.clone(), rig.root.clone(), None, None, None).await.unwrap();
+        if upgraded {
+            wait_for_segment_progress(&rig.manager, &job.id).await;
+        } else {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while saved(&job.id).segments.is_none() { tokio::time::sleep(Duration::from_millis(2)).await; }
+            }).await.unwrap();
+        }
+        rig.manager.stop(&job.id, Signal::Pause).await.unwrap();
+        if upgraded { rig.manager.inner.update(&job.id, |stored| stored.transfer_url = Some(link.clone())).unwrap(); }
+        first.state.lock().unwrap().broken = None;
+        rig.manager.resume(&job.id, None).await.unwrap();
+        wait_for_segment_progress(&rig.manager, &job.id).await;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while saved(&job.id).transfer_url.as_deref() != Some(first.archive_url.as_str()) { tokio::time::sleep(Duration::from_millis(2)).await; }
+        }).await.expect("the address is kept");
+        rig.manager.stop(&job.id, Signal::Pause).await.unwrap();
+        first.release();
+        rig.completes(&job.id, &body).await;
+        assert!(second.requests().is_empty(), "progress was thrown away");
+    }
+}
+
+#[tokio::test]
+async fn a_single_stream_from_a_link_stays_with_its_copy_across_a_pause() {
+    let body = zim_bytes(b'p', 96 * 1024);
+    let (served, turn) = (body.clone(), AtomicUsize::new(0));
+    let (first, ..) = scripted_server(move |request| {
+        let answer = honest_answer(&served, "\"first\"", request);
+        if turn.fetch_add(1, Ordering::SeqCst) <= BODY_RETRIES { cut_short(answer, 10_000) } else { answer }
+    }).await;
+    let first = format!("{first}/fixture.zim");
+    let second = test_range_server(body.clone(), "\"second\"", Duration::ZERO).await;
+    let (link, asked, _) = redirecting_link(vec![first.clone(), second.archive_url.clone()]).await;
+    let rig = MirrorRig::new();
+    let job = rig.manager.start(link, rig.root.clone(), None, None, None).await.unwrap();
+    let done = finished_job(&rig.manager, &job.id).await;
+    assert_eq!(done.status, "complete", "{:?}", done.error);
+    assert_eq!(fs::read(&done.destination).unwrap(), body);
+    assert_eq!((asked.lock().unwrap().len(), second.requests().len()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_saved_layout_survives_a_link_that_leads_one_range_astray() {
+    for refused in [false, true] {
+        let body = zim_bytes(b'x', 8 * 1024 * 1024);
+        let mirror = |etag: &'static str, cut: bool| {
+            let (served, cut) = (body.clone(), std::sync::atomic::AtomicBool::new(cut));
+            scripted_server(move |request| {
+                let asked = request.lines().find_map(|line| line.strip_prefix("if-range:")).map(str::trim);
+                let (status, bounds) = match test_range_bounds(request).filter(|_| asked.is_none_or(|asked| asked == etag)) {
+                    Some((start, end)) => (format!("206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}", served.len()), start as usize..end as usize + 1),
+                    None => ("200 OK".into(), 0..served.len()),
+                };
+                let last = bounds.end == served.len();
+                let mut answer = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: {etag}\r\nConnection: close\r\n\r\n", bounds.len()).into_bytes();
+                answer.extend_from_slice(&served[bounds]);
+                // The last range loses its connection once.
+                if last && cut.swap(false, Ordering::SeqCst) { cut_short(answer, 100_000) } else { answer }
+            })
+        };
+        let (first, first_seen, _) = mirror("\"first\"", !refused).await;
+        let (second, second_seen, _) = mirror("\"second\"", false).await;
+        let (none, ..) = scripted_server(|_| NOT_FOUND.to_vec()).await;
+        let first = format!("{first}/fixture.zim");
+        let mut targets = vec![first.clone(); if refused { 3 } else { 4 }];
+        if refused { targets.push(format!("{none}/fixture.zim")); }
+        targets.push(format!("{second}/fixture.zim"));
+        let (link, ..) = redirecting_link(targets).await;
+        let rig = MirrorRig::new();
+        // Four ranges, each half kept, saved before addresses were remembered.
+        let id = seed_partial(&rig.manager, &rig.root, link.clone(), &body, body.len() as u64);
+        let quarter = body.len() as u64 / 4;
+        rig.manager.inner.update(&id, |stored| {
+            stored.transfer_url = Some(link.clone());
+            stored.expected_size = None;
+            stored.etag = Some("\"first\"".into());
+            stored.job.downloaded = body.len() as u64 / 2;
+            stored.segmented = true;
+            stored.segments = Some(SegmentPlan {
+                total: body.len() as u64,
+                validator: "\"first\"".into(),
+                ranges: (0..4).map(|n| SegmentRange { start: n * quarter, end: (n + 1) * quarter - 1, done: quarter / 2 }).collect(),
+            });
+        }).unwrap();
+        assert_eq!(rig.completes(&id, &body).await, first);
+        // Anything but a probe or a continuation would be a new start.
+        let restarts = |seen: &Arc<Mutex<Vec<String>>>| seen.lock().unwrap().iter()
+            .filter(|request| !request.contains("range: bytes=0-0\r\n") && !request.contains("if-range: \"first\"")).count();
+        assert_eq!((restarts(&first_seen), restarts(&second_seen)), (0, 0), "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn a_download_that_started_over_counts_its_progress_from_there() {
+    // Every address sends 8,000 bytes and has then expired. That is steady
+    // progress, however much an earlier copy had kept.
+    let body = zim_bytes(b'v', 96 * 1024);
+    let (served, used) = (body.clone(), Mutex::new(HashSet::new()));
+    let expiring = probed_mirror(body.len(), "\"new\"", move |request| {
+        if !used.lock().unwrap().insert(request.split_whitespace().nth(1).unwrap().to_owned()) { return NOT_FOUND.to_vec(); }
+        cut_short(honest_answer(&served, "\"new\"", request), 8_000)
+    }).await;
+    let token = AtomicUsize::new(0);
+    let (link, ..) = scripted_server(move |_| {
+        format!("HTTP/1.1 302 Found\r\nLocation: {}?t={}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", expiring.0, token.fetch_add(1, Ordering::SeqCst)).into_bytes()
+    }).await;
+    let link = format!("{link}/fixture.zim");
+    let rig = MirrorRig::new();
+    let id = redirected_partial(&rig.manager, &rig.root, &link, &link, &body);
+    rig.completes(&id, &body).await;
+}
+
+#[tokio::test]
+async fn an_error_page_behind_the_link_does_not_replace_a_good_address() {
+    let body = zim_bytes(b'z', 96 * 1024);
+    let away = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (gone, served) = (Arc::clone(&away), body.clone());
+    let (pinned, ..) = scripted_server(move |request| {
+        if gone.load(Ordering::SeqCst) { NOT_FOUND.to_vec() } else { honest_answer(&served, "\"stable\"", request) }
+    }).await;
+    let pinned = format!("{pinned}/fixture.zim");
+    let (page, ..) = scripted_server(|_| error_page("")).await;
+    let (link, ..) = redirecting_link(vec![format!("{page}/fixture.zim")]).await;
+    let rig = MirrorRig::new();
+    let id = redirected_partial(&rig.manager, &rig.root, &link, &pinned, &body);
+    assert_eq!(rig.resume(&id).await.status, "failed");
+    away.store(false, Ordering::SeqCst);
+    assert_eq!(rig.completes(&id, &body).await, pinned);
+}
+
+#[tokio::test]
+async fn a_server_gone_for_long_gives_way_to_the_copy_the_link_leads_to() {
+    for phone in [false, true] {
+        let body = zim_bytes(b'w', 96 * 1024);
+        let pinned = test_range_server(body.clone(), "\"stable\"", Duration::ZERO).await;
+        pinned.state.lock().unwrap().broken = Some((Vec::new(), u32::MAX));
+        let other = test_range_server(body.clone(), "\"other\"", Duration::ZERO).await;
+        let (link, ..) = redirecting_link(vec![other.archive_url.clone()]).await;
+        let rig = MirrorRig::new();
+        let id = redirected_partial(&rig.manager, &rig.root, &link, &pinned.archive_url, &body);
+        if phone {
+            rig.manager.inner.unreachable_attempts.store(0, Ordering::Relaxed);
+            let stopped = rig.resume(&id).await;
+            assert_eq!((stopped.status.as_str(), stopped.interrupted, stopped.downloaded), ("paused", true, 65_000));
+        }
+        assert_eq!(rig.completes(&id, &body).await, other.archive_url);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_while_a_single_stream_download_is_checked_says_what_to_do() {
+    let bytes = zim_bytes(b'e', 24 * 1024 * 1024);
+    let rig = MirrorRig::new();
+    let id = seed_partial(&rig.manager, &rig.root, "http://127.0.0.1:9/fixture.zim".into(), &bytes, bytes.len() as u64);
+    rig.manager.inner.hash_delay.store(50, Ordering::SeqCst);
+    rig.manager.resume(&id, None).await.unwrap();
+    while rig.manager.inner.hash_passes.load(Ordering::SeqCst) == 0 { tokio::time::sleep(Duration::from_millis(2)).await; }
+    rig.manager.retire();
+    rig.manager.shutdown().await.unwrap();
+    let stopped = rig.manager.inner.snapshot(&id).unwrap().job;
+    assert_eq!((stopped.status.as_str(), stopped.interrupted), ("paused", true));
+    assert!(stopped.error.as_deref().is_some_and(|error| error.contains("Choose Resume")), "{:?}", stopped.error);
+}
 
 /// An error page as a mirror, cache or proxy sends it in place of the archive.
 fn error_page(headers: &str) -> Vec<u8> {

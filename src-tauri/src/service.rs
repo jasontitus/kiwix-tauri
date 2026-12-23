@@ -1577,13 +1577,18 @@ impl Service {
                 let manager = blocking(move || DownloadManager::new(directory, manager_store, admission)).await?;
                 manager.set_download_limit(settings.download_limit)?;
                 #[cfg(target_os = "ios")]
-                manager.reconcile_native().await?;
+                if let Err(error) = manager.reconcile_native().await {
+                    // Its recovery sweep may be reading a file already, and
+                    // would keep the folder from the next attempt.
+                    manager.retire();
+                    return Err(error);
+                }
                 if settings.auto_resume_downloads && !cfg!(target_os = "android")
                     && crate::transfer_policy::require_internet().is_ok() {
                     // A job that cannot auto-resume must not leave the cell
                     // uninitialized: the manager records the reason on that job
                     // and stays available to list, pause or cancel it.
-                    if let Err(error) = manager.resume_interrupted().await {
+                    if let Err(error) = manager.queue_interrupted() {
                         crate::diagnostics::record(&store, "downloads", Some(&error));
                     }
                 }
@@ -4044,6 +4049,8 @@ impl Service {
                     let transport = DownloadManager::saved_transport(row);
                     let mut row = row.clone();
                     if let Some(row) = row.as_object_mut() {
+                        // Internal, and it can carry a temporary signature.
+                        row.remove("transferUrl");
                         row.insert("transport".into(), value(transport)?);
                     }
                     jobs.push(row);
@@ -4208,6 +4215,9 @@ impl Service {
         // verification stops at its next read and registers nothing. The
         // token is never replaced once stopping is set.
         self.cancel_imports();
+        // The same for a finished download's checksum pass, which a command
+        // holding the privacy lease may be waiting for.
+        if let Some(manager) = self.downloads.get() { manager.retire(); }
         #[cfg(desktop)]
         self.agent_connector_stop();
         // Cancel admitted share-code attempts before joining Nearby or the
@@ -4274,6 +4284,7 @@ impl Service {
             for manager in sensors.values() { manager.deactivate(); }
         }
         if let Some(manager) = self.downloads.get() {
+            manager.retire();
             if let Err(error) = manager.shutdown().await {
                 errors.push(format!("Pausing downloads: {error}"));
             }

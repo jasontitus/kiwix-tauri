@@ -8,7 +8,7 @@ A review of kiwix-tauri for reliability, usability and performance, with propose
 | [Usability](USABILITY.md) | 22 | 5 | 13 | 4 |
 | [Performance](PERFORMANCE.md) | 6 | 2 | 1 | 3 |
 
-**Update:** the seven small fixes in the first group below are done, and so are REL-2 and REL-3 from the downloads group. [FIXES.md](FIXES.md) records them. The three review documents still describe `cdfbf18`, before the fixes.
+**Update:** the seven small fixes in the first group below are done, and so is the downloads group (REL-2, REL-3, REL-5, REL-6 and REL-7). [FIXES.md](FIXES.md) records them. The three review documents still describe `cdfbf18`, before the fixes.
 
 ## In short
 
@@ -46,7 +46,7 @@ These proposals reverse or question a choice already recorded in the repository.
 
 | Decision | Recorded choice | Recommendation |
 |---|---|---|
-| REL-6 | Kept bytes stay with their mirror (ACQ-6, 2026-11-27) | Change it. Kiwix Metalinks publish a hash for every 4 MiB piece |
+| REL-6 (approved and done, 2026-12-22) | Kept bytes stay with their mirror (ACQ-6, 2026-11-27) | Change it. Kiwix Metalinks publish a hash for every 4 MiB piece |
 | REL-13 | Android and iOS tests run locally only | Change it for Android. The plugin tests ran on Linux without a device |
 | PERF-1 | The article frame stays non-interactive until its `ready` message | Allow an earlier reveal, but only with an admission tied to the new document. The prototype's shortcut could hand `reader-init` to the outgoing page |
 | PERF-2 | Imports decode every cluster | Skip it for downloads whose published SHA-256 matched. Keep it for maps built on the device, edition replacement and the user-requested check |

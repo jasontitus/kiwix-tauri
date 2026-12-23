@@ -125,3 +125,63 @@ The reviewer checked the fixes twice more and cleared the final code for pushing
 - A waiting download delays an app update until it is paused, cancelled or finished.
 - If automatic resuming is off, or the app stays open, an interrupted download on Android waits for Resume.
 - Android, iOS, macOS and Windows were not run. A full day of waiting and a sleeping laptop were not tried.
+
+# Third group: the remaining download fixes, 2026-12-22
+
+Base: `1c1c29d`. REL-6 reverses a choice recorded on 2026-11-27 (ACQ-6). The owner approved that on 2026-12-22, on the condition that a checksum proves the finished file is the one that was asked for.
+
+| Finding | What changed for the user | Where |
+|---|---|---|
+| REL-6 | When a mirror stops working during a catalog download, the download continues from another mirror by itself and keeps what it has. If the mirror was only away for a moment, or this device was offline, it stays with the same one | `acquisition/mirrors.rs` (new), `acquisition.rs`, `acquisition/http_meta.rs`, `transfer.rs`, `segments.rs` |
+| REL-6, from its review | A catalog download that arrives whole but fails its checksum is repaired: only the damaged pieces are fetched again, from another mirror if there is one. Until now it had to be cancelled and started over. **Retry** repairs downloads that failed this way before | the same files, `acquisition/finalize.rs` |
+| REL-5 | Quitting while a finished download is being checked no longer waits for the check, and the next start shows Downloads at once. The check runs in the background and starts again from the beginning. A download that came as one stream (from a server that sends no parallel parts, or a file under 4 MiB) waits for **Resume** instead, and says so | `acquisition/finalize.rs`, `manager.rs`, `service.rs`, `service/dispatch.rs` |
+| REL-7 | A download from a link that redirects stays with the server it first led to, so pausing no longer loses progress. When that address expires, the original link is asked for a new one | `acquisition/mirrors.rs`, `transfer.rs`, `acquisition.rs` |
+
+How the owner's condition is met:
+
+- No switch happens unless Kiwix publishes a SHA-256 for the whole file and it is still the one saved when the download began. The finished file must match it before it is added to the library.
+- Kiwix also publishes a hash for every 4 MiB piece. All kept pieces are checked against those before the switch, and any that do not match are fetched again.
+- Without either, the download stays with its mirror, as before.
+- When one address is served by several computers with different `ETag`s, kept data is checked again for the new `ETag`. Before, the download started over. It still does as a last resort, see the limits.
+
+## Independent review of the third group
+
+Two reviewers who had not written the changes tried to break them, one for REL-6 and one for REL-5 and REL-7. Each reviewed the first version and two corrected ones, as complete snapshots with new files included. The REL-6 reviewer then checked the last corrections (snapshots `5c5ffd7`, `60a7c38` and `c039081`, scratch commits that are not in this repository). Neither found a way to add a file to the library whose checksum differs from the one saved when the download began. The REL-6 reviewer's random server faults (more than 1,900 downloads) and about 1,080 copies of the saved state taken in the middle of a switch or repair all ended with the exact file; some of the copies needed **Retry**. Findings and outcomes:
+
+| Finding | Outcome |
+|---|---|
+| Kept data was given up when mirrors identified the same file differently, when Kiwix's list was briefly away, or after a few refusals (at once on phones) | Fixed, with tests. Starting over is now the last resort, see the limits |
+| Two mirrors that each send a little could pass a download back and forth for ever | Fixed, with a test |
+| Less than one good piece kept, a good third mirror not tried, and a phone that stayed with a mirror that only answers questions | Fixed, with tests |
+| A damaged copy was a permanent failure, and the first repair could fetch the whole file up to five times | Fixed, with tests. A file without one good piece is fetched again once |
+| When Kiwix had replaced the file, the whole new file was downloaded and then rejected | Fixed, with a test |
+| Quitting during a repair left a failed or unexplained download | Fixed, with a test. For Windows, see the limits |
+| **Retry** could not repair a file whose first bytes are damaged | Fixed, with a test |
+| A redirecting link lost progress when an address worked only once, when it led one of the parallel parts to another copy, or after a download had started over | Fixed, with tests |
+| A link that keeps changing its mind could postpone the attempt limit for ever | Fixed, with a test. The first version of that fix let a link whose downloads always start over go round without a pause; fixed, with a test |
+| The address a link led to could appear in private and read-only mode | Fixed by reading the code. No automatic test |
+| Several statements in the documents were wrong | Corrected |
+
+Not covered by an automatic test, among others, as found by removing the code: beginning a new count of refusals after progress or after a switch, protecting kept data when a newly planned parallel download is restarted, repairing a file whose stated length is wrong, stopping the connections when Kiwix quits (`Service::shutdown`), dropping the saved address in private mode, starting the background check at once rather than 5 seconds later, a parallel part giving up at once on a refusal, forgetting failed mirrors after a wait, skipping a repeated check of unchanged data, and the network permission check after looking for a mirror.
+
+## Tests of the third group
+
+- Rust library: 1,615 pass, 0 fail, 17 ignored. Clippy reports no warnings.
+- `npm test` with Chromium: 612 pass, 0 fail, 2 skipped. `npm run check` passes.
+- In the running app on Linux, with local servers and a real 34 MB file from Kiwix: a mirror that disappeared (continued elsewhere after about 80 seconds), a mirror that lost the file (after seconds), a damaged file (repaired by fetching 4 MB), a redirecting link paused three times, and quitting during the check (at most 1.4 seconds, on a disk slowed down for the test). Every file was identical to the original.
+- Not checked: Android, iOS, macOS and Windows in use, and Kiwix's real mirrors failing.
+
+## Known limits of the third group
+
+- Only whole pieces can be checked. A switch fetches up to about 8 MiB again for each of the four parallel parts, so the progress shown can step back by up to about 32 MiB.
+- A damaged piece in the middle of one of those parts makes the rest of that part be fetched again.
+- Reading back a large part takes time: about 11 minutes for 100 GB at 150 MB/s (calculated). Downloads says that it is checking. Quitting or pausing during the check is safe, and the check then starts again at the next start or with Resume. On Windows, and when the damage is first found at a start, the download shows as failed instead, and **Retry** repairs it.
+- When the mirrors answer but none continues what is kept, Kiwix tries twelve more times: over about an hour on a computer, over about half a minute on a phone. After that the download starts over. If one address is served by several computers and only some of them could continue, that can lose good data. It can also make a download wait again and again, even a new one, because its four parallel parts need the same computer.
+- If the current mirror no longer continues a download and Kiwix's list of mirrors and checksums cannot be read, the download never starts over by itself. It waits with everything it has: on a phone until the next resume, on a computer for at least a day, and then it shows as failed. It shows as failed at once, also with everything kept, if the mirror refuses the file or the finished file is damaged. If neither the list nor a fitting mirror comes back, only cancelling and downloading again helps.
+- When Kiwix has replaced the file with another version since the download began, the download stops, keeps what it has and says so.
+- A repair keeps the four longest undamaged stretches of the file. With damage in more places, some good pieces are fetched again too.
+- Catalog downloads on iOS use the system's own transfers and still keep their mirror.
+- A plain link to a `.zim` file has no published checksums. It moves to another server only when that one identifies its copy with the same `ETag` or date.
+- When the server behind such a link has the file no more, and the link now leads to a different copy, the download fails and keeps its part. Retry then starts over, as before. When the server cannot be reached, that happens by itself after about an hour of trying, on Android and iOS at the next resume.
+- The address a link led to is saved in the download history file, also when it carries a temporary signature. It is not written to the log or shown.
+- A partial download that an earlier version saved returns to the server its first good part came from. Until its next start, each new connection still goes through the link.

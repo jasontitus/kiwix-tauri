@@ -22,6 +22,11 @@ impl TransferResponse {
         match self { Self::Http(response) => response.status(), Self::Quic(response) => response.status() }
     }
 
+    /// Where redirects led, for a server on the Internet.
+    pub(crate) fn final_url(&self) -> Option<&url::Url> {
+        match self { Self::Http(response) => Some(response.url()), Self::Quic(_) => None }
+    }
+
     pub(crate) fn headers(&self) -> &HeaderMap {
         match self { Self::Http(response) => response.headers(), Self::Quic(response) => response.headers() }
     }
