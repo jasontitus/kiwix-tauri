@@ -121,6 +121,7 @@ On Linux, Tauri registers the app's custom URI schemes (`tauri://`, `ipc://`) on
 - **Autoplay default.** When autoplay is off, the patch requires a user action for audible media but lets silent video autoplay. That is Kiwix policy, not a bug. To upstream it, propose a configurable media-autoplay attribute.
 - **Picture-in-picture.** Upstream sets the private macOS key `allowsPictureInPictureMediaPlayback` on `WKPreferences` for every Apple target. The patch limits that to macOS and sets the public `WKWebViewConfiguration` property on iOS, which already defaults to YES. This is tidier, but it is not a demonstrated upstream bug.
 - The patch also moves `allowsInlineMediaPlayback` into the iOS block; the effect is unchanged.
+- **No WebRTC.** The patch sets the private `WKPreferences` key `peerConnectionEnabled` to false, because archive pages must not reach the network. That is Kiwix policy, not a bug. It is type-checked for macOS and iOS but was not run on either.
 
 ### wry: WebView2 on Windows (added 2026-11-15/16)
 

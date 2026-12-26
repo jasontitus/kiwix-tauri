@@ -402,6 +402,20 @@ impl InnerWebView {
           ns_string!("allowsPictureInPictureMediaPlayback"),
         );
       }
+      // Archive network policy for Kiwix Workbench: no WebRTC. Content policy
+      // does not govern it here, and a user script does not run in the initial
+      // document of a frame that is still loading, whose window a script can
+      // already use. NOTE: private KVC key on WKPreferences, like the one for
+      // fullscreen below; a system without it raises an exception.
+      let no_peer_connections = objc2::exception::catch(AssertUnwindSafe(|| {
+        _preference.setValue_forKey(
+          Some(&NSNumber::numberWithBool(false)),
+          ns_string!("peerConnectionEnabled"),
+        );
+      }));
+      if no_peer_connections.is_err() {
+        eprintln!("This system cannot turn WebRTC off for archive pages");
+      }
 
       if attributes.javascript_disabled {
         // <https://developer.apple.com/documentation/webkit/wkwebviewconfiguration/defaultwebpagepreferences>
