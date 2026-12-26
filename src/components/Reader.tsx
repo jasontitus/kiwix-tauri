@@ -2354,6 +2354,7 @@ export default function Reader(props: ReaderProps) {
         return;
       }
       const previousRegistration = storageRegistration.current;
+        installationId: session.installationId,
       storageRegistration.current = registration;
       frameNavigation.current = { node, frameId: session.frameId, session };
       previousRegistration?.();

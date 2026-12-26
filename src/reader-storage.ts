@@ -9,6 +9,8 @@ import { t } from "./i18n";
 type Binding = {
   origin: string;
   bookId: string;
+  /** The library installation whose native listener serves this origin. */
+  installationId?: string | null;
   privacyGeneration: number;
   retirementUrl: string;
   retirementProof: string;
@@ -25,6 +27,8 @@ type RegisteredBinding = Binding & {
   retired?: boolean;
   restoreBlocked?: boolean;
   quarantined?: boolean;
+  /** Its installation left the library, and its native listener with it. */
+  detached?: boolean;
 };
 type StorageBatch = {
   id: string;
@@ -100,6 +104,14 @@ const blockedQueue: BlockedBatch[] = [];
 let blockedHead = 0;
 let blockedBytes = 0;
 let privacyGeneration = 0;
+// Handshakes that a listener retired meanwhile can no longer answer.
+const retirementChecks = new Set<() => void>();
+/** Native stopped serving this origin and refuses its writes. No document there
+ * can load a successor page or save anything, so none is asked to. Another
+ * window can cause this: privacy and library changes reach all listeners. */
+function listenerRetired(binding: RegisteredBinding): boolean {
+  return Boolean(binding.detached) || binding.privacyGeneration < privacyGeneration;
+}
 type FreezeLease = {
   id: string;
   privacyGeneration: number;
@@ -444,7 +456,24 @@ export function retireReaderStorageGeneration(newGeneration: number): void {
       }
     }
   }
+  for (const check of [...retirementChecks]) check();
   settleNavigationWaiters();
+}
+
+/** Native retired the listeners of every installation that is not listed. */
+export function retireReaderStorageInstallations(installed: Iterable<string>): void {
+  const live = new Set(installed);
+  for (const registered of origins.values())
+    for (const binding of registered)
+      if (binding.installationId && !live.has(binding.installationId))
+        binding.detached = true;
+  for (const [id, drain] of drains) {
+    if (drain.binding.detached) {
+      drains.delete(id);
+      drain.resolve();
+    }
+  }
+  for (const check of [...retirementChecks]) check();
 }
 
 function pump(): Promise<void> {
@@ -609,7 +638,7 @@ window.addEventListener("message", (event: MessageEvent<unknown>) => {
     message.sequence >= 0
   ) {
     if (binding.retired || binding.quarantined) return;
-    if (binding.privacyGeneration < privacyGeneration || binding.failed) {
+    if (listenerRetired(binding) || binding.failed) {
       source.postMessage(
         { type: "kiwix-storage-failed", documentId: message.documentId },
         binding.origin,
@@ -988,6 +1017,20 @@ export function discardQuarantinedReaderStorage(): void {
   settleNavigationWaiters();
 }
 
+function retireSource(source: WindowProxy): void {
+  for (const registered of bindings.get(source) ?? []) {
+    registered.retired = true;
+    registered.ready = false;
+  }
+  // Hiding is advisory and can arrive late. The trusted successor
+  // retires every outgoing stream, not only ones already hiding.
+  for (const stream of [...streams])
+    if (stream.source === source) closeStream(stream);
+  for (const registered of bindings.get(source) ?? [])
+    releaseBinding(source, registered);
+  currentDocuments.delete(source);
+}
+
 function retireDocuments(restoreOnFailure = true): Promise<() => void> {
   if (quarantinedBindings.size)
     return Promise.reject(
@@ -1039,7 +1082,7 @@ function retireDocuments(restoreOnFailure = true): Promise<() => void> {
         frame.contentWindow !== source ||
         !currentUrl ||
         active.get(source) !== binding ||
-        binding.privacyGeneration < privacyGeneration
+        listenerRetired(binding)
       )
         continue;
       binding.retired = false;
@@ -1053,6 +1096,11 @@ function retireDocuments(restoreOnFailure = true): Promise<() => void> {
         targets.flatMap(({ source, binding, frame, deactivation }) => [
           deactivation,
           new Promise<void>((resolve, reject) => {
+            if (listenerRetired(binding)) {
+              retireSource(source);
+              resolve();
+              return;
+            }
             const error = new Error(
               t("The archive could not finish closing its document."),
             );
@@ -1073,6 +1121,7 @@ function retireDocuments(restoreOnFailure = true): Promise<() => void> {
               binding.privacyGeneration >= privacyGeneration &&
               frame.src === url;
             const cleanup = () => {
+              retirementChecks.delete(listenerCheck);
               clearTimeout(timer);
               window.removeEventListener("message", acknowledged);
             };
@@ -1081,18 +1130,14 @@ function retireDocuments(restoreOnFailure = true): Promise<() => void> {
               // subtree's pagehide dispatch and microtasks. Child mutations
               // used the direct frame's synchronous producer/delivery channel.
               await messageFence();
-              if (!stillCurrent()) throw error;
-              for (const registered of bindings.get(source) ?? []) {
-                registered.retired = true;
-                registered.ready = false;
-              }
-              // Hiding is advisory and can arrive late. The trusted successor
-              // retires every outgoing stream, not only ones already hiding.
-              for (const stream of [...streams])
-                if (stream.source === source) closeStream(stream);
-              for (const registered of bindings.get(source) ?? [])
-                releaseBinding(source, registered);
-              currentDocuments.delete(source);
+              if (!listenerRetired(binding) && !stillCurrent()) throw error;
+              retireSource(source);
+            };
+            const listenerCheck = () => {
+              if (!listenerRetired(binding)) return;
+              cleanup();
+              retireSource(source);
+              resolve();
             };
             const acknowledged = (event: MessageEvent<unknown>) => {
               if (
@@ -1114,6 +1159,7 @@ function retireDocuments(restoreOnFailure = true): Promise<() => void> {
               reject(error);
             }, 5000);
             window.addEventListener("message", acknowledged);
+            retirementChecks.add(listenerCheck);
             // Keep the actual frame alive through its real pagehide and
             // durable handoff. DOM removal cannot provide this boundary.
             try {
@@ -1130,9 +1176,10 @@ function retireDocuments(restoreOnFailure = true): Promise<() => void> {
       await flushReaderStorage();
       for (const { source, binding, frame } of targets)
         if (
-          !frame?.isConnected ||
-          frame.contentWindow !== source ||
-          active.get(source) !== binding
+          !listenerRetired(binding) &&
+          (!frame?.isConnected ||
+            frame.contentWindow !== source ||
+            active.get(source) !== binding)
         )
           throw new Error(
             t("The archive could not finish closing its document."),
@@ -1191,7 +1238,7 @@ function drainFrame(
   freeze?: string,
 ): Promise<void> {
   if (binding.retired) return Promise.resolve();
-  if (binding.privacyGeneration < privacyGeneration) return Promise.resolve();
+  if (listenerRetired(binding)) return Promise.resolve();
   if (binding.failed) return Promise.reject(binding.failed);
   if (!binding.ready && !freeze) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -1241,7 +1288,7 @@ export function flushReaderStorage(): Promise<void> {
       await messageFence();
       const failed = [...active.values()].find(
         (binding) =>
-          binding.privacyGeneration >= privacyGeneration && binding.failed,
+          !listenerRetired(binding) && binding.failed,
       );
       if (failed?.failed) throw failed.failed;
     } while (queued());
@@ -1316,7 +1363,7 @@ export async function freezeReaderStorage(): Promise<
     resumed = true;
     freezeLeases.delete(lease.id);
     for (const [binding, { source }] of lease.targets)
-      if (binding.privacyGeneration >= privacyGeneration)
+      if (!listenerRetired(binding))
         source.postMessage(
           { type: "kiwix-storage-resume", freeze: lease.id },
           binding.origin,

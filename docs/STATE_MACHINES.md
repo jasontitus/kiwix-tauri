@@ -370,7 +370,7 @@ Invariant: tab IDs are unique within a window (React keys, workspace keys, `clos
 
 ### 6.5 Reader storage leases (`src/reader-storage.ts`)
 
-`freezeLeases`, `retiringDocuments`, `suppressFreezeRestore` (sticky), `deferredRestores`, `quarantinedBindings` (terminal; never cleared by `retireReaderStorageGeneration`). `adoptFreeze` skips pre-ready registered iframes (`!binding.ready`) rather than waiting 5 s. Restore waits until there are no leases, no retirement and no quarantine. The double-close race was traced and is handled.
+`freezeLeases`, `retiringDocuments`, `suppressFreezeRestore` (sticky), `deferredRestores`, `quarantinedBindings` (terminal; never cleared by `retireReaderStorageGeneration`). `adoptFreeze` skips pre-ready registered iframes (`!binding.ready`) rather than waiting 5 s. Restore waits until there are no leases, no retirement and no quarantine. A binding whose listener native has already retired (an older privacy generation, or an installation that left the library, both possibly from another window) is retired without the `retire.html` handshake: its writes are refused and no successor page can load there. A handshake in progress ends the same way. The double-close race was traced and is handled.
 
 ---
 

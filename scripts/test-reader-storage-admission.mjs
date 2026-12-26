@@ -550,3 +550,70 @@ test("freeze completes immediately without waiting 5s on a registered pre-ready 
   resume();
   assert.equal(root.canNavigateReaderStorage(), true);
 });
+
+/** A connected reader frame whose document has reported ready. */
+function openArticle(root, installationId = "installation") {
+  const producer = frame();
+  const element = {
+    isConnected: true, contentWindow: producer.source, src: `${archiveOrigin}/book/A/one`,
+    addEventListener() {}, removeEventListener() {},
+  };
+  const calls = { retired: 0, restored: 0 };
+  assert.equal(typeof root.registerReaderStorage(producer.source, { ...binding(), installationId }, element,
+    () => { calls.retired += 1; }, () => { calls.restored += 1; }), "function");
+  ready(root, producer, documentId(1));
+  return { producer, element, calls };
+}
+const settled = (promise) => Promise.race([
+  promise.then(() => "retired", (error) => `failed: ${error.message}`),
+  new Promise((resolve) => setTimeout(resolve, 1000, "still waiting").unref()),
+]);
+// What another window can do to the listener of this window's article.
+const retirements = {
+  "a privacy or read-only change": (root) => root.retireReaderStorageGeneration(1),
+  "a removed or replaced archive": (root) => root.retireReaderStorageInstallations(["other"]),
+};
+
+for (const [name, retireListener] of Object.entries(retirements)) {
+  test(`${name} in another window lets this one close its article`, async () => {
+    const root = storage();
+    const { producer, element, calls } = openArticle(root);
+    const url = element.src;
+    retireListener(root);
+    assert.equal(await settled(root.retireReaderDocuments({ discardQuarantine: true })), "retired");
+    assert.equal(calls.retired, 1, "sensors still stop");
+    assert.equal(element.src, url, "nothing is requested from the retired listener");
+    assert.equal(root.canNavigateReaderStorage(), true);
+    // Its document is not admitted again, and nothing brings it back.
+    producer.messages.length = 0;
+    ready(root, producer, documentId(2));
+    assert.equal(producer.messages.some((message) => message.type === "kiwix-storage-credit"), false);
+    assert.equal(calls.restored, 0);
+  });
+
+  test(`${name} during the closing handshake ends it`, async () => {
+    const root = storage();
+    const { element } = openArticle(root);
+    const closing = root.retireReaderDocuments();
+    assert.match(element.src, /retire\.html\?retire=/);
+    retireListener(root);
+    assert.equal(await settled(closing), "retired");
+    assert.equal(root.canNavigateReaderStorage(), true);
+  });
+}
+
+test("an article of an installed archive still has to finish its handshake", async () => {
+  const root = storage();
+  const { producer, element } = openArticle(root);
+  root.retireReaderStorageInstallations(["installation", "other"]);
+  const closing = root.retireReaderDocuments();
+  const id = new URL(element.src).searchParams.get("retire");
+  let done = false;
+  void closing.then(() => { done = true; });
+  await turn();
+  await turn();
+  assert.equal(done, false);
+  root.window.dispatchEvent({ type: "message", origin: archiveOrigin, source: producer.source,
+    data: { type: "kiwix-storage-retired", id, proof: "b".repeat(32) } });
+  assert.equal(await settled(closing), "retired");
+});

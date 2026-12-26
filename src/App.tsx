@@ -61,6 +61,7 @@ import {
   freezeReaderStorage,
   retireReaderDocuments,
   retireReaderStorageGeneration,
+  retireReaderStorageInstallations,
 } from "./reader-storage";
 import type { Book, DownloadAdmission, DownloadJob, DownloadNotificationAction, DownloadTarget, ImportResult, MapJob, Snapshot, Tab, TabLocation } from "./types";
 import { downloadStatusDecision, readyDownloadBooks } from "./download-state";
@@ -1033,6 +1034,7 @@ export default function App() {
       if (!current()) return null;
       mobileBooks.current = data.books;
       retireReaderStorageGeneration(data.privacyGeneration);
+      retireReaderStorageInstallations(data.books.map((book) => book.installationId));
       const previousPrivacy = observedPrivacy.current;
       const boundaryChanged =
         previousPrivacy !== null &&
