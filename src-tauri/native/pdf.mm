@@ -140,7 +140,11 @@ static NSMutableDictionary<NSNumber *, KiwixPdfRequest *> *activePdfRequests() {
             CGContextFillRect(request.pdfContext, CGRectMake(0, 0, KiwixPaperWidth, KiwixPaperHeight));
             CGContextSaveGState(request.pdfContext);
             CGContextClipToRect(request.pdfContext, target);
-            CGContextConcatCTM(request.pdfContext, CGPDFPageGetDrawingTransform(page, kCGPDFMediaBox, target, 0, true));
+            // Not CGPDFPageGetDrawingTransform: it only ever scales down, and a
+            // phone's page is narrower than the paper.
+            CGContextTranslateCTM(request.pdfContext, target.origin.x, target.origin.y);
+            CGContextScaleCTM(request.pdfContext, target.size.width / source.size.width, target.size.height / source.size.height);
+            CGContextTranslateCTM(request.pdfContext, -source.origin.x, -source.origin.y);
             CGContextDrawPDFPage(request.pdfContext, page);
             CGContextRestoreGState(request.pdfContext);
             CGPDFContextEndPage(request.pdfContext);
