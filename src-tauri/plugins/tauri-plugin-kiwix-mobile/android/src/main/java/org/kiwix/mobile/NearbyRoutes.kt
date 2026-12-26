@@ -67,7 +67,8 @@ internal object NearbyRouteChecks {
             }
         }
         val routed = properties.routes.any { route ->
-            (Build.VERSION.SDK_INT < 29 || route.type == RouteInfo.RTN_UNICAST) &&
+            // The type of a route is hidden before API 33.
+            (Build.VERSION.SDK_INT < 33 || route.type == RouteInfo.RTN_UNICAST) &&
                 route.destination.prefixLength > 0 && route.getInterface() == properties.interfaceName &&
                 (route.gateway == null || route.gateway!!.isAnyLocalAddress) && route.destination.contains(peer)
         }
