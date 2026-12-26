@@ -588,6 +588,60 @@ fn ensure_projection_ids(sync: &mut ReadingSync) {
     }
 }
 
+/// The article inside its archive. Records of one bookmark in two editions of
+/// an archive share it, together with a local ID of the bookmark they came from.
+fn resource(path: &str) -> &str { path.split('#').next().unwrap_or(path) }
+fn same_moved_bookmark(a: &BookmarkRecord, b: &BookmarkRecord) -> bool {
+    resource(a.path.value()) == resource(b.path.value()) && !a.origin_ids.is_disjoint(&b.origin_ids)
+}
+
+/// Replacing an edition moves its bookmarks to another archive UUID on this
+/// device only. A peer may still hold the earlier edition, so both records stay
+/// live and each device shows the one whose archive it has. Without either
+/// archive, the one already shown stays. Nothing here is stored or sent.
+fn hidden_bookmarks(sync: &ReadingSync, state: &State) -> BTreeSet<String> {
+    let mut related: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
+    let mut live: BTreeMap<&str, &BookmarkRecord> = BTreeMap::new();
+    for (key, gs) in &sync.bookmarks {
+        let Some((_, record)) = live_bookmark(gs) else { continue; };
+        live.insert(key, record);
+        for id in &record.origin_ids { related.entry((id, resource(record.path.value()))).or_default().push(key); }
+    }
+    if related.values().all(|keys| keys.len() < 2) { return BTreeSet::new(); }
+    let installed: BTreeSet<&str> = state.books.iter().map(|book| book.metadata.id.as_str()).collect();
+    let shown: BTreeSet<&str> = state.bookmarks.iter().map(|b| b.id.as_str()).collect();
+    let rank = |key: &str| {
+        let installed = installed.contains(live[key].book_id.value().as_str());
+        let shown = sync.projection_ids.get(key).is_some_and(|id| shown.contains(id.as_str()));
+        (!installed, !shown, key.to_owned())
+    };
+    live.iter().filter(|(_, record)| !installed.contains(record.book_id.value().as_str()))
+        .filter(|(key, record)| record.origin_ids.iter()
+            .flat_map(|id| &related[&(id.as_str(), resource(record.path.value()))])
+            .any(|other| other != *key && rank(other) < rank(key)))
+        .map(|(key, _)| (*key).to_owned()).collect()
+}
+
+/// Carry a bookmark's whole causal history to its key in another edition, so a
+/// peer that makes the same move later merges with it instead of competing.
+/// Returns how the bookmark looks there before this transaction's own edits.
+fn move_bookmark(sync: &mut ReadingSync, from: &str, to: &str, book_id: &str) -> Result<Option<Bookmark>, String> {
+    let Some(mut view) = projected_bookmark(sync, from)? else { return Ok(None) };
+    let stamp = sync.stamp()?;
+    let Some((birth, mut record)) = sync.bookmarks.get(from).and_then(live_bookmark).map(|(g, b)| (g.clone(), b.clone())) else { return Ok(None) };
+    record.book_id.set(&stamp, book_id.into());
+    let target = sync.bookmarks.entry(to.into()).or_default();
+    if let Some(g) = live_bookmark(target).map(|(g, _)| g.clone()) {
+        merge_bookmark(target.get_mut(&g).expect("selected generation"), &record)?;
+    } else {
+        // A deletion of an earlier bookmark at that key stays a deletion.
+        let g = if target.contains_key(&birth) { stamp.dot.id() } else { birth };
+        target.insert(g, record);
+    }
+    view.book_id = book_id.into();
+    Ok(Some(view))
+}
+
 #[derive(PartialEq)]
 struct PositionView<'a> { book_id: &'a str, path: &'a str, title: &'a str, scroll: f64 }
 impl PositionView<'_> {
@@ -669,7 +723,7 @@ pub fn capture(before: &State, after: &mut State) -> Result<(), String> {
         && before.reading_sync == after.reading_sync
         && (!track_bookmarks
             || (before.bookmarks == after.bookmarks
-                && projected_bookmarks(&after.reading_sync)
+                && projected_bookmarks(&after.reading_sync, after)
                     .is_ok_and(|projected| projected == after.bookmarks)))
         && (!track_positions || position_producers(before) == position_producers(after))
     {
@@ -692,18 +746,48 @@ pub fn capture(before: &State, after: &mut State) -> Result<(), String> {
             }
         }
         ensure_projection_ids(&mut sync);
+        // Replacing or rolling back an edition gives bookmarks another archive
+        // UUID. That is not a deletion: a peer may still hold the old edition.
+        let hidden = hidden_bookmarks(&sync, before);
+        let installed: BTreeSet<&str> = after.books.iter().map(|book| book.metadata.id.as_str()).collect();
+        let owners: BTreeMap<String, String> = sync.projection_ids.iter().map(|(key, id)| (id.clone(), key.clone())).collect();
+        let mut baseline: BTreeMap<&str, Bookmark> = BTreeMap::new();
+        let mut moved: BTreeSet<String> = BTreeSet::new();
+        for (key, group) in &after_groups {
+            for b in group {
+                let Some(from) = owners.get(&b.id).filter(|from| *from != key && !after_groups.contains_key(*from) && !hidden.contains(*from)) else { continue; };
+                let Some((_, record)) = sync.bookmarks.get(from).and_then(live_bookmark) else { continue; };
+                if record.book_id.value() == &b.book_id || installed.contains(record.book_id.value().as_str())
+                    || resource(record.path.value()) != resource(&b.path) { continue; }
+                moved.insert(from.clone());
+                if before_groups.contains_key(key) || baseline.contains_key(key.as_str()) {
+                    // A bookmark this device already showed there keeps its own
+                    // content; the moved one joins it below as an alternative.
+                    let origins = record.origin_ids.clone();
+                    if let Some(gs) = sync.bookmarks.get_mut(key) { for b in gs.values_mut() { b.origin_ids.extend(origins.iter().cloned()); } }
+                    continue;
+                }
+                if let Some(view) = move_bookmark(&mut sync, from, key, &b.book_id)? { baseline.insert(key.as_str(), view); }
+            }
+        }
         // A bookmark removed from the live profile keeps its tombstone so a stale
         // snapshot cannot resurrect it. Keys absent from `after` cannot be edited
-        // below, so this runs before the baseline is materialized.
+        // below, so this runs before the baseline is materialized. The person sees
+        // one bookmark, so its hidden records in other editions go with it.
+        let removed: Vec<BookmarkRecord> = sync.bookmarks.iter()
+            .filter(|(key, _)| !after_groups.contains_key(key.as_str()) && !hidden.contains(*key) && !moved.contains(*key))
+            .filter_map(|(_, gs)| live_bookmark(gs).map(|(_, b)| b.clone())).collect();
         for (key, gs) in &mut sync.bookmarks {
-            if !after_groups.contains_key(key.as_str()) && live_bookmark(gs).is_some() {
+            if after_groups.contains_key(key.as_str()) || moved.contains(key) { continue; }
+            let Some((_, live)) = live_bookmark(gs) else { continue; };
+            if !hidden.contains(key) || removed.iter().any(|b| same_moved_bookmark(b, live)) {
                 for b in gs.values_mut() { b.deleted = true; }
             }
         }
         // Durable baseline captures explicit bookmark writes deferred while private.
         // Only articles this transaction still holds need their pre-edit content.
-        let mut baseline: BTreeMap<&str, Bookmark> = BTreeMap::new();
         for key in after_groups.keys() {
+            if baseline.contains_key(key.as_str()) { continue; }
             if let Some(bookmark) = projected_bookmark(&sync, key)? { baseline.insert(key.as_str(), bookmark); }
         }
         let mut owners = projection_owners(&sync.projection_ids);
@@ -738,7 +822,7 @@ pub fn capture(before: &State, after: &mut State) -> Result<(), String> {
         if (admitting_bookmarks || admitting_positions) && error == FULL { ADMISSION_FULL.to_string() } else { error }
     })?;
     // Keep the materialized scalar aligned with the durable conflict projection.
-    let bookmarks = if sync.tracked_categories.bookmarks { Some(projected_bookmarks(&sync)?) } else { None };
+    let bookmarks = if sync.tracked_categories.bookmarks { Some(projected_bookmarks(&sync, after)?) } else { None };
     after.reading_sync = sync;
     if let Some(bookmarks) = bookmarks { after.bookmarks = bookmarks; }
     Ok(())
@@ -837,9 +921,10 @@ fn projected_bookmark(sync: &ReadingSync, id: &str) -> Result<Option<Bookmark>, 
     store::validate_bookmark(&bookmark)?;
     Ok(Some(bookmark))
 }
-fn projected_bookmarks(sync: &ReadingSync) -> Result<Vec<Bookmark>, String> {
+fn projected_bookmarks(sync: &ReadingSync, state: &State) -> Result<Vec<Bookmark>, String> {
+    let hidden = hidden_bookmarks(sync, state);
     let mut result = Vec::new();
-    for id in sync.bookmarks.keys() {
+    for id in sync.bookmarks.keys().filter(|id| !hidden.contains(*id)) {
         if let Some(bookmark) = projected_bookmark(sync, id)? { result.push(bookmark); }
     }
     Ok(result)
@@ -867,7 +952,7 @@ pub fn apply(state: &mut State, snapshot: WireSnapshot, categories: Categories) 
     }
     ensure_projection_ids(&mut sync);
     validate(&sync)?;
-    let projected = if categories.bookmarks { Some(projected_bookmarks(&sync)?) } else { None };
+    let projected = if categories.bookmarks { Some(projected_bookmarks(&sync, state)?) } else { None };
     let changed = sync != state.reading_sync;
     state.reading_sync = sync;
     if let Some(bookmarks) = projected { state.bookmarks = bookmarks; }
@@ -890,7 +975,8 @@ fn add_conflict<T: Clone + PartialEq + Serialize>(out: &mut Vec<Conflict>, id: &
 }
 pub fn conflicts(state: &State) -> Vec<Conflict> {
     let mut out = Vec::new();
-    for (id, gs) in &state.reading_sync.bookmarks {
+    let hidden = hidden_bookmarks(&state.reading_sync, state);
+    for (id, gs) in state.reading_sync.bookmarks.iter().filter(|(id, _)| !hidden.contains(*id)) {
         let Some((g, b)) = live_bookmark(gs) else { continue; };
         let title = b.title.value();
         let recreations: Vec<_> = gs.iter().filter(|(_, r)| !r.deleted).collect();
@@ -981,7 +1067,7 @@ pub fn resolve(state: &mut State, conflict: &str, alternative: &str) -> Result<(
     }
     if !found { return Err("The reading conflict no longer exists".into()); }
     validate(&sync)?;
-    let bookmarks = projected_bookmarks(&sync)?;
+    let bookmarks = projected_bookmarks(&sync, state)?;
     state.reading_sync = sync;
     state.bookmarks = bookmarks;
     Ok(())

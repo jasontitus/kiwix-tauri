@@ -824,3 +824,125 @@ fn unrelated_store_mutations_succeed_even_when_sync_positions_are_at_capacity() 
     assert_eq!(state.settings.theme, "dark");
     assert_eq!(positions(&state).len(), MAX_RECORDS);
 }
+
+/// Both devices hold the archive; a replacement gives it another UUID.
+fn book(id: &str) -> Book {
+    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.zim");
+    let mut book = crate::imports::load_book(path.to_str().unwrap(), false, true).unwrap();
+    book.metadata.id = id.into();
+    book
+}
+fn paired_editions() -> (State, State) {
+    let (mut a, mut b) = pair();
+    for device in [&mut a, &mut b] { edit(device, |s| s.books.push(book("archive-uuid"))); }
+    exchange(&mut a, &mut b);
+    (a, b)
+}
+/// What `State::transition_book` does to the library and its bookmarks.
+fn transition(state: &mut State, from: &str, to: &str) {
+    edit(state, |s| {
+        for book in s.books.iter_mut().filter(|book| book.metadata.id == from) { book.metadata.id = to.into(); }
+        for bookmark in s.bookmarks.iter_mut().filter(|b| b.book_id == from) { bookmark.book_id = to.into(); }
+    });
+}
+fn only(state: &State) -> &Bookmark { assert_eq!(state.bookmarks.len(), 1, "{:?}", state.bookmarks); &state.bookmarks[0] }
+
+#[test]
+fn replacing_an_edition_keeps_the_bookmark_on_a_peer_with_the_old_edition() {
+    let (mut a, mut b) = paired_editions();
+    let (id_a, before) = (only(&a).id.clone(), only(&b).clone());
+    transition(&mut a, "archive-uuid", "new-uuid");
+    exchange(&mut a, &mut b);
+    exchange(&mut a, &mut b);
+    assert_eq!(only(&a).book_id, "new-uuid");
+    assert_eq!(only(&a).id, id_a, "open tabs and exports keep their reference");
+    assert_eq!(only(&b), &before, "the peer still reads the old edition");
+
+    // Edits continue on both sides, in different fields.
+    edit(&mut a, |s| s.bookmarks[0].note = "Written in the new edition".into());
+    edit(&mut b, |s| s.bookmarks[0].tags = vec!["old edition".into()]);
+    exchange(&mut a, &mut b);
+    assert_eq!(only(&b).note, "Original note");
+
+    // The peer follows later. Neither side's work is lost or repeated.
+    transition(&mut b, "archive-uuid", "new-uuid");
+    exchange(&mut a, &mut b);
+    for device in [&a, &b] {
+        assert_eq!(only(device).book_id, "new-uuid");
+        assert_eq!(only(device).note, "Written in the new edition");
+        assert_eq!(only(device).tags, ["old edition"]);
+        assert_eq!(only(device).highlights.len(), 1);
+        assert!(conflicts(device).is_empty(), "{:?}", conflicts(device));
+    }
+}
+
+#[test]
+fn rolling_an_edition_back_keeps_the_edits_of_both_devices() {
+    let (mut a, mut b) = paired_editions();
+    transition(&mut a, "archive-uuid", "new-uuid");
+    exchange(&mut a, &mut b);
+    edit(&mut a, |s| s.bookmarks[0].note = "From the new edition".into());
+    edit(&mut b, |s| s.bookmarks[0].title = "From the old edition".into());
+    exchange(&mut a, &mut b);
+    transition(&mut a, "new-uuid", "archive-uuid");
+    exchange(&mut a, &mut b);
+    exchange(&mut a, &mut b);
+    for device in [&a, &b] {
+        assert_eq!(only(device).book_id, "archive-uuid");
+        assert_eq!(only(device).note, "From the new edition");
+        assert_eq!(only(device).title, "From the old edition");
+        assert!(conflicts(device).is_empty(), "{:?}", conflicts(device));
+    }
+    // And once more forward: the same two records are reused.
+    transition(&mut a, "archive-uuid", "new-uuid");
+    exchange(&mut a, &mut b);
+    assert_eq!(only(&a).note, "From the new edition");
+    assert_eq!(only(&b).book_id, "archive-uuid");
+    assert_eq!(a.reading_sync.bookmarks.len(), 2);
+}
+
+#[test]
+fn deleting_a_bookmark_removes_it_from_every_edition_on_every_device() {
+    for on_the_new_edition in [true, false] {
+        let (mut a, mut b) = paired_editions();
+        transition(&mut a, "archive-uuid", "new-uuid");
+        exchange(&mut a, &mut b);
+        edit(if on_the_new_edition { &mut a } else { &mut b }, |s| s.bookmarks.clear());
+        exchange(&mut a, &mut b);
+        exchange(&mut a, &mut b);
+        assert!(a.bookmarks.is_empty(), "{:?}", a.bookmarks);
+        assert!(b.bookmarks.is_empty(), "{:?}", b.bookmarks);
+        // A replacement afterwards does not bring it back.
+        transition(&mut b, "archive-uuid", "new-uuid");
+        exchange(&mut a, &mut b);
+        assert!(a.bookmarks.is_empty() && b.bookmarks.is_empty());
+    }
+}
+
+#[test]
+fn a_device_without_either_edition_shows_a_moved_bookmark_once() {
+    let (mut a, b) = paired_editions();
+    let mut c = device("Tablet");
+    apply(&mut c, export(&b, ALL).unwrap(), ALL).unwrap();
+    let shown = only(&c).clone();
+    transition(&mut a, "archive-uuid", "new-uuid");
+    edit(&mut c, |s| { let from_a = export(&a, ALL).unwrap(); apply(s, from_a, ALL).unwrap(); });
+    assert_eq!(only(&c), &shown);
+    // Adding the new edition shows the bookmark there without losing the other.
+    edit(&mut c, |s| s.books.push(book("new-uuid")));
+    assert_eq!(only(&c).book_id, "new-uuid");
+    edit(&mut c, |s| s.books.push(book("archive-uuid")));
+    assert_eq!(c.bookmarks.len(), 2, "each installed edition has its bookmark");
+}
+
+/// Relinking a bookmark to another archive while its own is still installed is
+/// not an edition replacement; the old location is given up, as before.
+#[test]
+fn a_bookmark_moved_away_from_an_installed_archive_leaves_no_copy() {
+    let (mut a, mut b) = paired_editions();
+    edit(&mut a, |s| s.books.push(book("other-uuid")));
+    edit(&mut a, |s| s.bookmarks[0].book_id = "other-uuid".into());
+    assert_eq!(only(&a).book_id, "other-uuid");
+    exchange(&mut a, &mut b);
+    assert_eq!(only(&b).book_id, "other-uuid");
+}
