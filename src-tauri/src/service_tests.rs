@@ -4357,7 +4357,11 @@ async fn restored_completed_maps_reconcile_in_library_but_replacement_requires_a
         let restored = Service::new(profile.0.clone(), false, false).unwrap();
         // Library startup, not a Maps pane or an ephemeral frontend watcher,
         // discovers the retained receipt and queues real libzim verification.
+        // Held until that snapshot is done: it would register a verification
+        // that finishes while it still runs, and Ready would never be seen.
+        let (_, verify) = restored.import_manager().unwrap().block_before_read();
         restored.clone().dispatch("snapshot", json!({})).await.unwrap();
+        verify.send(()).unwrap();
         wait_for_import(&restored, &receipt, ImportState::Ready).await;
         let snapshot = restored.clone().dispatch("snapshot", json!({})).await.unwrap();
         if replacement {
