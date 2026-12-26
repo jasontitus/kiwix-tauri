@@ -70,7 +70,8 @@ internal object NearbyRouteChecks {
             // The type of a route is hidden before API 33.
             (Build.VERSION.SDK_INT < 33 || route.type == RouteInfo.RTN_UNICAST) &&
                 route.destination.prefixLength > 0 && route.getInterface() == properties.interfaceName &&
-                (route.gateway == null || route.gateway!!.isAnyLocalAddress) && route.destination.contains(peer)
+                (route.gateway == null || route.gateway!!.isAnyLocalAddress) &&
+                inPrefix(route.destination.address, peer, route.destination.prefixLength)
         }
         // Attached-prefix check also excludes own/network/broadcast addresses.
         return attached && routed
