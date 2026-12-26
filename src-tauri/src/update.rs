@@ -788,21 +788,35 @@ pub(crate) fn start_daily_check(service: Arc<Service>) {
 #[cfg(test)]
 async fn until_cancelled<T, F>(
     work: F,
-    cancelled: impl FnMut() -> bool,
+    mut cancelled: impl FnMut() -> bool,
     poll: Duration,
 ) -> Result<T, String>
 where
     F: Future<Output = T>,
 {
     let token = CancellationToken::new();
-    until_cancelled_or_token(work, cancelled, &token, poll).await
+    let stopped = || cancelled().then(|| DOWNLOAD_CANCELLED.to_string());
+    until_cancelled_or_token(work, stopped, &token, poll).await
 }
 
 const USER_DOWNLOAD_CANCELLED: &str = "The update download was cancelled.";
 
+/// Why a running download must end now. It holds no lease, so a change of the
+/// profile's policy or a Quit proceeds at once and the download gives way.
+fn download_stopped(service: &Service, generation: Option<u64>) -> Option<String> {
+    if service.ensure_running().is_err() {
+        return Some(DOWNLOAD_CANCELLED.into());
+    }
+    match service.store.settings() {
+        Ok(settings) => mode_blocker(&settings)
+            .or_else(|| service.ensure_update_generation(generation).err()),
+        Err(error) => Some(error),
+    }
+}
+
 async fn until_cancelled_or_token<T, F>(
     work: F,
-    mut cancelled: impl FnMut() -> bool,
+    mut stopped: impl FnMut() -> Option<String>,
     token: &CancellationToken,
     poll: Duration,
 ) -> Result<T, String>
@@ -815,8 +829,8 @@ where
             result = &mut work => return Ok(result),
             _ = token.cancelled() => return Err(USER_DOWNLOAD_CANCELLED.into()),
             _ = tokio::time::sleep(poll) => {
-                if cancelled() {
-                    return Err(DOWNLOAD_CANCELLED.into());
+                if let Some(reason) = stopped() {
+                    return Err(reason);
                 }
             }
         }
@@ -844,18 +858,11 @@ pub(crate) async fn install(
     expected_version: Option<&str>,
     generation: Option<u64>,
 ) -> Result<(), String> {
-    // Hold only the privacy read lease while downloading. Installation
-    // admission is deliberately not held yet: a policy cutover still cannot
-    // begin mid-download, but ordinary commands (including `save_settings`'
-    // admission read) may proceed. We drop this lease before waiting for the
-    // install writer in `update_install_handoff`; see the ordering proof there.
-    let download_lease = service.update_download_lease().await;
-    service.ensure_running()?;
-    service.ensure_update_generation(generation)?;
-    let settings = service.store.settings()?;
-    if let Some(reason) = mode_blocker(&settings) {
-        return Err(reason);
-    }
+    // Refuse early. No lease outlives these checks, so settings, reading and
+    // Quit go on while the artifact downloads. `download_stopped` ends the
+    // download when one of the conditions changes, and all of them are checked
+    // again under the install writer.
+    service.update_download_checks(generation).await?;
     let capability = capability_for(current_platform());
     if !capability.self_update {
         return Err(capability.explanation);
@@ -863,13 +870,6 @@ pub(crate) async fn install(
     let app = app_handle(service)?;
     let _config = channel_config(&app)?;
     let _operation = OPERATION.try_begin().ok_or_else(|| BUSY.to_string())?;
-    // Keep the download lease alive across the snapshot and the awaited
-    // artifact download. The blocker is checked once before downloading to
-    // refuse early, and again after the handoff under the install writer.
-    service.ensure_running()?;
-    if let Some(reason) = service.update_install_blocker().await? {
-        return Err(reason);
-    }
     let update = {
         let pending = PENDING
             .lock()
@@ -901,8 +901,8 @@ pub(crate) async fn install(
     // The plugin returns the verified artifact as one buffer and `install`
     // takes those bytes, so streaming to disk could not lower the peak here;
     // a disk-backed install needs an upstream plugin API. What this boundary
-    // does own is cancellation: Quit waits for this command's privacy lease,
-    // so the download is dropped as soon as the service starts retiring.
+    // does own is cancellation: the download is dropped as soon as the service
+    // starts retiring or the profile's privacy or read-only policy changes.
     let download = until_cancelled_or_token(
         update.download(
             move |chunk, content_length| {
@@ -924,7 +924,7 @@ pub(crate) async fn install(
             },
             || {},
         ),
-        || service.ensure_running().is_err(),
+        || download_stopped(service, generation),
         active_cancel.token(),
         SHUTDOWN_POLL,
     )
@@ -955,13 +955,12 @@ pub(crate) async fn install(
             phase: "verifying".into(),
         }),
     );
-    // The download privacy lease is released here, before waiting for the
-    // install writer. Everything read before the download may now have
-    // changed (privacy/read-only policy, generation, the pending artifact, or
-    // an active transfer), so recheck all of it under the install writer and
-    // a fresh privacy read lease. `_installation` stays alive through the
+    // Everything read before the download may now have changed
+    // (privacy/read-only policy, generation, the pending artifact, or an
+    // active transfer), so recheck all of it under the install writer and a
+    // privacy read lease. `_installation` stays alive through the
     // installer call; dropping it on any early return releases admission.
-    let (_installation, _privacy) = service.update_install_handoff(download_lease).await;
+    let (_installation, _privacy) = service.update_install_handoff().await;
     let update = match recheck_before_install(service, expected_version, generation, update).await {
         Ok(update) => update,
         Err(error) => {
@@ -1404,34 +1403,31 @@ mod tests {
         (service, directory)
     }
 
-    /// Admission ordering proof: the download privacy lease must be gone
-    /// before the install writer is awaited. Otherwise a `save_settings` that
-    /// already holds an admission read would wait for the privacy writer while
-    /// the updater waits for the install writer — a cycle.
+    /// Admission ordering proof: nothing is held while the install writer is
+    /// awaited. Otherwise a `save_settings` that already holds an admission
+    /// read would wait for the privacy writer while the updater waits for the
+    /// install writer — a cycle.
     #[cfg(desktop)]
     #[tokio::test]
-    async fn install_handoff_releases_the_download_lease_before_waiting_for_admission() {
+    async fn install_handoff_holds_no_privacy_lease_while_waiting_for_admission() {
         let (service, directory) = update_test_service();
         let privacy = service.update_privacy_gate();
-        let download = service.update_download_lease().await;
         let admitted = service.update_admission.admit().await;
-        let handoff = service.update_install_handoff(download);
+        let handoff = service.update_install_handoff();
         tokio::pin!(handoff);
         assert!(
             matches!(futures_util::poll!(&mut handoff), std::task::Poll::Pending),
             "an in-flight admitted operation delays installation"
         );
-        // The download lease was released before the writer wait, so a
-        // privacy writer can proceed while admission is still occupied.
         assert!(
             privacy.try_write().is_ok(),
-            "the download privacy lease must not outlive the handoff wait"
+            "a privacy writer can proceed while admission is still occupied"
         );
         drop(admitted);
         let (installation, install_privacy) = handoff.await;
         assert!(
             privacy.try_write().is_err(),
-            "the install holds a fresh privacy read lease"
+            "the install holds a privacy read lease"
         );
         let later = service.update_admission.install();
         tokio::pin!(later);
@@ -1447,78 +1443,53 @@ mod tests {
         std::fs::remove_dir_all(directory).ok();
     }
 
-    /// A policy cutover that starts during the download is observed by the
-    /// post-handoff recheck and fails the install closed.
+    /// A settings save, the commands behind it and Quit must not wait for the
+    /// network. A policy cutover ends the download and fails the install closed.
     #[cfg(desktop)]
     #[tokio::test]
-    async fn a_policy_change_during_download_fails_the_post_download_recheck() {
+    async fn settings_and_quit_do_not_wait_for_an_update_download() {
         let (service, directory) = update_test_service();
-        let generation = service.launch_generation();
-        let download = service.update_download_lease().await;
-        let save = service
-            .clone()
-            .dispatch("save_settings", json!({"settings": {"privateMode": true}}));
-        tokio::pin!(save);
-        assert!(
-            matches!(futures_util::poll!(&mut save), std::task::Poll::Pending),
-            "the settings writer waits for the download privacy lease"
+        let generation = Some(service.launch_generation());
+        service.update_download_checks(generation).await.unwrap();
+        let token = CancellationToken::new();
+        let download = until_cancelled_or_token(
+            std::future::pending::<()>(),
+            || download_stopped(&service, generation),
+            &token,
+            Duration::from_millis(5),
         );
-        // Let the spawned save reach the privacy writer while holding its
-        // admission read; otherwise the handoff could win the install writer
-        // first and deadlock outside the production ordering under test.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !service.settings_save_in_flight() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("the settings save reaches the privacy writer");
-        // Dropping the download lease lets the settings save proceed; the
-        // install writer is only granted after that save releases admission.
-        let (_installation, _privacy) = service.update_install_handoff(download).await;
-        save.await.unwrap();
-        assert!(service.store.settings().unwrap().private_mode);
-        assert!(mode_blocker(&service.store.settings().unwrap()).is_some());
-        assert!(
-            service.ensure_update_generation(Some(generation)).is_err(),
-            "the privacy generation advanced during the download"
-        );
-        drop(_installation);
-        drop(_privacy);
-        service.shutdown().await.unwrap();
-        std::fs::remove_dir_all(directory).ok();
-    }
-
-    /// Retirement during the download closes the post-handoff gate even though
-    /// the install writer itself is free.
-    #[cfg(desktop)]
-    #[tokio::test]
-    async fn retirement_during_download_is_refused_after_the_handoff() {
-        let (service, directory) = update_test_service();
-        let download = service.update_download_lease().await;
-        let retiring = tokio::spawn({
-            let service = service.clone();
-            async move { service.shutdown().await }
-        });
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while service.ensure_running().is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("shutdown marks the service as retiring");
-        let (_installation, _privacy) = service.update_install_handoff(download).await;
-        assert!(
-            service.ensure_running().is_err(),
-            "a retiring install phase must refuse"
-        );
-        drop(_installation);
-        drop(_privacy);
-        tokio::time::timeout(Duration::from_secs(5), retiring)
+        tokio::pin!(download);
+        assert!(futures_util::poll!(&mut download).is_pending());
+        let within = Duration::from_secs(5);
+        let setting = |patch: Value| {
+            tokio::time::timeout(within, service.clone().dispatch("save_settings", json!({"settings": patch})))
+        };
+        setting(json!({"externalLinks": "deny"}))
             .await
-            .expect("shutdown is not blocked by the handoff")
-            .unwrap()
+            .expect("an ordinary setting is saved during the download")
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(futures_util::poll!(&mut download).is_pending(), "and does not stop it");
+
+        setting(json!({"privateMode": true}))
+            .await
+            .expect("private mode starts during the download")
+            .unwrap();
+        let reason = tokio::time::timeout(within, &mut download).await.unwrap().unwrap_err();
+        assert_eq!(Some(reason), mode_blocker(&service.store.settings().unwrap()));
+        setting(json!({"privateMode": false})).await.unwrap().unwrap();
+        assert!(
+            download_stopped(&service, generation).is_some(),
+            "a mode that was changed and changed back still ends the download"
+        );
+        let (installation, privacy) = service.update_install_handoff().await;
+        assert!(service.ensure_update_generation(generation).is_err());
+        drop((installation, privacy));
+
+        let generation = Some(service.launch_generation());
+        service.update_download_checks(generation).await.unwrap();
+        tokio::time::timeout(within, service.shutdown()).await.expect("Quit does not wait").unwrap();
+        assert_eq!(download_stopped(&service, generation).as_deref(), Some(DOWNLOAD_CANCELLED));
         std::fs::remove_dir_all(directory).ok();
     }
 
@@ -1530,8 +1501,9 @@ mod tests {
     async fn a_quiet_profile_passes_the_post_download_checks_under_the_handoff_guards() {
         let (service, directory) = update_test_service();
         let generation = service.launch_generation();
-        let download = service.update_download_lease().await;
-        let (_installation, _privacy) = service.update_install_handoff(download).await;
+        service.update_download_checks(Some(generation)).await.unwrap();
+        assert_eq!(download_stopped(&service, Some(generation)), None);
+        let (_installation, _privacy) = service.update_install_handoff().await;
         service.ensure_running().expect("nothing is retiring");
         service
             .ensure_update_generation(Some(generation))
@@ -1973,7 +1945,7 @@ mod tests {
         let started = Instant::now();
         let result = until_cancelled_or_token(
             std::future::pending::<()>(),
-            || false,
+            || None,
             &token,
             Duration::from_secs(30),
         )
@@ -1991,9 +1963,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let service =
             Service::new(dir.path().to_path_buf(), false, false).expect("create test service");
-        // Simulate an active update download holding the read lease while a
-        // privacy cutover queues a writer on Tokio's write-fair `privacy_gate`.
-        let download_lease = service.update_download_lease().await;
+        // Simulate a command holding a read lease during an update download while
+        // a privacy cutover queues a writer on Tokio's write-fair `privacy_gate`.
+        let command_lease = service.update_privacy_gate().read_owned().await;
         let active = ActiveDownloadCancel::register();
         let writer_service = service.clone();
         let writer = tokio::spawn(async move {
@@ -2013,7 +1985,7 @@ mod tests {
         assert_eq!(cancelled, Value::Bool(true));
         assert!(active.token().is_cancelled());
         drop(active);
-        drop(download_lease);
+        drop(command_lease);
         writer.await.unwrap();
     }
 }

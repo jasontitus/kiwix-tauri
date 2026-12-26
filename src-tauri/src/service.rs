@@ -3299,34 +3299,43 @@ impl Service {
         Ok(None)
     }
 
-    /// Hold the privacy read lease while the updater downloads its artifact.
-    /// Installation admission is deliberately not part of this lease: ordinary
-    /// commands may keep running, and the download must never wait for the
-    /// install writer while holding the privacy lock.
+    /// Everything that must hold before the updater downloads its artifact.
+    /// The privacy read lease covers these checks only: a lease held through
+    /// the download would keep every settings save, and behind its queued
+    /// writer nearly every other command and Quit, waiting for the network.
+    /// `update::download_stopped` watches the same conditions meanwhile, and
+    /// installation checks them again after `update_install_handoff`.
     #[cfg(desktop)]
-    pub(crate) async fn update_download_lease(
+    pub(crate) async fn update_download_checks(
         &self,
-    ) -> tokio::sync::OwnedRwLockReadGuard<()> {
-        self.privacy_gate.clone().read_owned().await
+        generation: Option<u64>,
+    ) -> Result<(), String> {
+        let _privacy = self.privacy_gate.clone().read_owned().await;
+        self.ensure_running()?;
+        self.ensure_update_generation(generation)?;
+        if let Some(reason) = crate::update::mode_blocker(&self.store.settings()?) {
+            return Err(reason);
+        }
+        match self.update_install_blocker().await? {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
     }
 
-    /// Hand the download lease back for installation. The download's privacy
-    /// lease is dropped first, then the install writer is acquired, then a
-    /// fresh privacy read lease is taken for the install itself. That is the
-    /// documented `admission` before `privacy` order: waiting for the install
-    /// writer while still holding privacy would deadlock `save_settings`,
-    /// which holds an admission read while waiting for the privacy writer.
-    /// Callers must recheck retirement, generation, settings, the pending
-    /// artifact and the install blocker after this returns.
+    /// Admit the installation of a downloaded artifact: acquire the install
+    /// writer, then a privacy read lease. That is the documented `admission`
+    /// before `privacy` order: waiting for the install writer while holding
+    /// privacy would deadlock `save_settings`, which holds an admission read
+    /// while waiting for the privacy writer. Callers must recheck retirement,
+    /// generation, settings, the pending artifact and the install blocker
+    /// after this returns.
     #[cfg(desktop)]
     pub(crate) async fn update_install_handoff(
         &self,
-        download: tokio::sync::OwnedRwLockReadGuard<()>,
     ) -> (
         tokio::sync::OwnedRwLockWriteGuard<()>,
         tokio::sync::OwnedRwLockReadGuard<()>,
     ) {
-        drop(download);
         let installation = self.update_admission.install().await;
         let privacy = self.privacy_gate.clone().read_owned().await;
         (installation, privacy)
@@ -3351,14 +3360,6 @@ impl Service {
     #[cfg(test)]
     pub(crate) fn update_privacy_gate(&self) -> Arc<tokio::sync::RwLock<()>> {
         self.privacy_gate.clone()
-    }
-
-    /// Test observation only: a settings save holds its serial across the
-    /// privacy writer, so this becomes true once `save_settings` has taken its
-    /// admission read and is waiting for (or holding) the policy writer.
-    #[cfg(test)]
-    pub(crate) fn settings_save_in_flight(&self) -> bool {
-        self.settings_writes.try_lock().is_err()
     }
 
     async fn operation(self: Arc<Self>, command: &str, args: Value) -> Result<Value, String> {
