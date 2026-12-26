@@ -935,22 +935,23 @@ final class KiwixMobilePlugin: Plugin, UIDocumentPickerDelegate, UIAdaptivePrese
         throw MobileFailure("invalid_operation")
       }
     } catch {
-      if committed || (error as? MobileFailure)?.code == "sync_failed" {
-        let retained = staging?.url.path
-        DispatchQueue.main.async { self.fail(current, error, retainedDirectory: retained) }
-      } else if current.cancellation.isCancelled, let destination = staging {
+      let cancelled = current.cancellation.isCancelled
+      if let destination = staging {
+        // The person's own files are untouched: these are this attempt's
+        // copies, which nothing lists or uses once the import has failed.
         do {
+          if committed { throw error }
           try destination.cancelAndRemoveOwnedFiles()
-          DispatchQueue.main.async { self.finishCancelled(current) }
-        } catch {
+          DispatchQueue.main.async { cancelled ? self.finishCancelled(current) : self.fail(current, error) }
+        } catch let cleanup {
+          let reported = cancelled ? cleanup : error
           let retained = destination.url.path
-          DispatchQueue.main.async { self.fail(current, error, retainedDirectory: retained) }
+          DispatchQueue.main.async { self.fail(current, reported, retainedDirectory: retained) }
         }
-      } else if current.cancellation.isCancelled {
+      } else if cancelled {
         DispatchQueue.main.async { self.finishCancelled(current) }
       } else {
-        let retained = staging?.url.path
-        DispatchQueue.main.async { self.fail(current, error, retainedDirectory: retained) }
+        DispatchQueue.main.async { self.fail(current, error) }
       }
     }
   }
