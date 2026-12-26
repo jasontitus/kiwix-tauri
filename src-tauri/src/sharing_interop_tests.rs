@@ -369,6 +369,9 @@ async fn protected_browser_and_native_bootstrap_never_issue_before_pin_authentic
     assert_eq!(response.status(), StatusCode::OK);
     assert!(!response.headers().contains_key("set-cookie"));
     assert!(!response.headers().contains_key("location"));
+    // Under no-referrer a browser posts the form with `Origin: null`, which the
+    // authority check refuses, so the PIN could never be sent.
+    assert_eq!(response.headers()["referrer-policy"], "same-origin");
     let html = String::from_utf8(bytes(response).await).unwrap();
     assert!(html.contains("type=\"password\""));
     assert!(!html.contains(&state.token));
@@ -391,6 +394,7 @@ async fn protected_browser_and_native_bootstrap_never_issue_before_pin_authentic
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
     assert_eq!(response.headers()["content-type"], "text/html; charset=utf-8");
     assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(response.headers()["referrer-policy"], "same-origin", "a second attempt posts from this page");
     assert!(!response.headers().contains_key("set-cookie"));
     assert!(!response.headers().contains_key("location"));
     let html = String::from_utf8(bytes(response).await).unwrap();
@@ -401,6 +405,11 @@ async fn protected_browser_and_native_bootstrap_never_issue_before_pin_authentic
     assert!(!html.contains(&state.token));
     assert!(!html.contains("000000"));
     assert!(!html.contains("493781"));
+    // What the browser sends under each policy.
+    form.insert("origin", "null".parse().unwrap());
+    let response = library_request(State(state.clone()), Method::POST, uri.clone(), form.clone(), Body::from("pin=493781")).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    form.insert("origin", "http://127.0.0.1:8080".parse().unwrap());
     let response = library_request(State(state.clone()), Method::POST, uri, form, Body::from("pin=493781")).await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()["location"], "/secret/");

@@ -2359,6 +2359,9 @@ fn bootstrap_page(state: &LibraryIndex, headers: &HeaderMap, status: StatusCode,
     let mut response = page(format!("<!doctype html><html lang=\"{}\" dir=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{}</title><style>body{{max-width:38rem;margin:10vh auto;padding:2rem;background:#f6f2e8;color:#183b35;font:19px/1.6 Georgia,serif}}h1{{border-top:8px solid;padding-top:1rem}}label{{display:block}}input,button,a{{font:inherit;padding:.5rem}}a{{color:inherit}}</style></head><body><h1>{}</h1><p>{}</p>{}</body></html>",
         escape(locale.lang()), escape(locale.dir()), t(state.session.name()), t(state.session.name()),
         t("Read-only sharing over an unencrypted local connection. Use only a trusted network."), action));
+    // This page posts its PIN form to itself. Under `no-referrer` browsers send
+    // `Origin: null` with that post, which the authority check must refuse.
+    response.headers_mut().insert("Referrer-Policy", axum::http::HeaderValue::from_static("same-origin"));
     *response.status_mut() = status;
     response
 }
