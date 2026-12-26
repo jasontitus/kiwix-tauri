@@ -2832,6 +2832,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/server/preview_seeds.rs | result |  |
 | src-tauri/src/server/preview_seeds.rs | shell.localhost |  |
 | src-tauri/src/server/preview_seeds.rs | test-token |  |
+| src-tauri/src/service.rs | .zim* |  |
 | src-tauri/src/service.rs | A download must have exactly one verified archive |  |
 | src-tauri/src/service.rs | A map receipt must contain exactly one verified archive |  |
 | src-tauri/src/service.rs | An acquisition must identify exactly one archive for verification |  |
@@ -2868,6 +2869,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/service.rs | Nearby sharing stopped. Turn it on again |  |
 | src-tauri/src/service.rs | Nearby sharing was stopped. Select the share or resume the download again. |  |
 | src-tauri/src/service.rs | No archive in the library has ID {}; import it before opening this link |  |
+| src-tauri/src/service.rs | No folder |  |
 | src-tauri/src/service.rs | Open Kiwix from the app window to continue |  |
 | src-tauri/src/service.rs | Open the archive before changing restricted mode |  |
 | src-tauri/src/service.rs | Opening an external URL requires explicit confirmation |  |
@@ -2914,6 +2916,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/service.rs | Unknown download cleanup source |  |
 | src-tauri/src/service.rs | Window state unavailable |  |
 | src-tauri/src/service.rs | Writing the last reading position: {error} |  |
+| src-tauri/src/service.rs | aa |  |
 | src-tauri/src/service.rs | crash_report |  |
 | src-tauri/src/service.rs | crash_report_acknowledge |  |
 | src-tauri/src/service.rs | crash_report_delete |  |

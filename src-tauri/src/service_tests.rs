@@ -6884,20 +6884,70 @@ async fn a_cancelled_staged_copy_is_removed_only_where_the_app_owns_it_exclusive
     service.clone().dispatch("save_settings", json!({"settings":{"privateMode":false}})).await.unwrap();
 
     // Never a file an entry points at, never one outside the staging folders.
-    service.discard_cancelled_staged_copy(admitted.to_str().unwrap());
+    service.discard_staged_copy(admitted.to_str().unwrap(), true);
     assert!(admitted.is_file());
     let library = profile.0.join("library");
     std::fs::create_dir_all(&library).unwrap();
     let outside = library.join("outside.zim");
     std::fs::copy(fixture(), &outside).unwrap();
-    service.discard_cancelled_staged_copy(outside.to_str().unwrap());
+    service.discard_staged_copy(outside.to_str().unwrap(), true);
     assert!(outside.is_file());
     let foreign = profile.0.join("archives/mobile-imports-v1/not-a-uuid");
     std::fs::create_dir_all(&foreign).unwrap();
     std::fs::copy(fixture(), foreign.join("x.zim")).unwrap();
-    service.discard_cancelled_staged_copy(foreign.join("x.zim").to_str().unwrap());
+    service.discard_staged_copy(foreign.join("x.zim").to_str().unwrap(), true);
     assert!(foreign.join("x.zim").is_file());
     service.shutdown().await.unwrap();
+}
+
+#[test]
+fn a_staged_copy_the_library_refuses_is_not_left_on_the_device() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let staging = profile.0.join("archives/mobile-imports-v1");
+    let attempt = || staging.join(Uuid::new_v4().to_string());
+    let import = |path: &Path| {
+        let result = service.import_paths(vec![path.to_string_lossy().into_owned()], true).unwrap();
+        assert_eq!(result["errors"].as_array().unwrap().len(), 1, "{result}");
+    };
+    let library = profile.0.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let installed = library.join("small.zim");
+    std::fs::copy(fixture(), &installed).unwrap();
+    service.import_paths(vec![installed.to_string_lossy().into_owned()], false).unwrap();
+
+    // Already in the library, from a folder copy: the subfolder goes too.
+    let folder = attempt();
+    std::fs::create_dir_all(folder.join("maps/europe")).unwrap();
+    let copy = folder.join("maps/europe/small.zim");
+    std::fs::copy(fixture(), &copy).unwrap();
+    std::fs::write(folder.join("other.zim"), b"a neighbour").unwrap();
+    import(&copy);
+    assert!(!folder.join("maps").exists());
+    assert!(folder.join("other.zim").is_file());
+
+    // A checksum failure, a file that is no archive, and a split archive that
+    // does not open.
+    let damaged = attempt();
+    std::fs::create_dir_all(&damaged).unwrap();
+    fixture_with_new_uuid(&damaged.join("damaged.zim"));
+    let mut bytes = std::fs::read(damaged.join("damaged.zim")).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(damaged.join("damaged.zim"), bytes).unwrap();
+    import(&damaged.join("damaged.zim"));
+    assert!(!damaged.exists());
+    let split = attempt();
+    std::fs::create_dir_all(&split).unwrap();
+    for name in ["atlas.zimaa", "atlas.zimab", "notes.zimab"] { std::fs::write(split.join(name), b"no archive").unwrap(); }
+    import(&split.join("atlas.zimaa"));
+    let left = std::fs::read_dir(&split).unwrap().map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+    assert_eq!(left, ["notes.zimab"]);
+
+    // The user's own file is refused just the same, and stays.
+    let own = profile.0.join("own.zim");
+    std::fs::copy(fixture(), &own).unwrap();
+    import(&own);
+    assert!(own.is_file() && installed.is_file());
 }
 
 #[test]

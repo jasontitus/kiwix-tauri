@@ -1254,7 +1254,7 @@ impl Service {
                     let returned = text(&result,"directory")?;
                     if Path::new(returned) != root { return Err("Native directory picker returned an unexpected owned directory".into()); }
                     value(returned)
-                } else { value(crate::library_files::mobile_primary_archives(paths)?) }
+                } else { value(self.mobile_primaries(paths)?) }
             }
             "mobile_read_text" => {
                 let result = self.mobile_documents("readTextDocument",json!({"maxBytes":MAX_EXPORT,"labels":self.mobile_labels("Import document")?})).await?;
@@ -1897,7 +1897,7 @@ impl Service {
             // A running whole-archive verification (an incoming copy, a manual
             // import) would hold this writer for its whole checksum: it fails
             // as cancelled instead. The cancelled attempt's own staged copy is
-            // removed (`discard_cancelled_staged_copy`), and an incoming
+            // removed (`discard_staged_copy`), and an incoming
             // request stays pending, so a retry copies again.
             let import_cutover = super::ImportCutover::begin(self.as_ref());
             let _mode = self.privacy_gate.write().await;

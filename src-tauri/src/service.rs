@@ -1942,10 +1942,18 @@ impl Service {
     fn cancel_imports(&self) {
         self.import_cancel.lock().unwrap_or_else(|error| error.into_inner()).token.cancel();
     }
+    /// The archives in a selection of copied files. A refused selection (an
+    /// incomplete split archive, say) does not leave its copies behind.
+    #[cfg(mobile)]
+    fn mobile_primaries(&self, paths: Vec<String>) -> Result<Vec<String>, String> {
+        crate::library_files::mobile_primary_archives(paths.clone()).inspect_err(|_| {
+            for path in &paths { self.discard_staged_copy(path, true); }
+        })
+    }
     pub fn import_paths(&self, paths: Vec<String>, managed: bool) -> Result<Value, String> {
         self.writable()?;
         #[cfg(mobile)]
-        let paths = crate::library_files::mobile_primary_archives(paths)?;
+        let paths = self.mobile_primaries(paths)?;
         let cancel = self.import_cancellation()?;
         let mut books = Vec::new();
         let mut errors = Vec::new();
@@ -1987,11 +1995,10 @@ impl Service {
                         }
                         self.note_startup_warning(error.clone());
                     }
-                    // Its staged copy is not kept for a retry, which copies again.
+                    // Its staged copy is not kept: nothing in the app shows it,
+                    // and a retry copies again.
                     #[cfg(any(mobile, test))]
-                    if error == crate::imports::IMPORT_CANCELLED {
-                        self.discard_cancelled_staged_copy(&path);
-                    }
+                    self.discard_staged_copy(&path, error != crate::imports::IMPORT_CANCELLED);
                     errors.push(json!({"path":path,"error":error}));
                 }
             }
@@ -2856,40 +2863,72 @@ impl Service {
             Ok(json!({"books":books.iter().map(Book::shell_value).collect::<Vec<_>>(),"errors":[]}))
         }).await
     }
-    /// Remove the staged copy of one archive whose verification was cancelled,
-    /// and then its attempt folder if that is now empty. Only a copy inside
-    /// this app's own `archives/mobile-imports-v1/<uuid>/` is touched, never
-    /// one a library entry points at, and only the exact files of that
-    /// archive (`remove_duplicate_intake_copy` proves the cohort and its
-    /// identity). Anything that cannot be proved stays. Off the async runtime.
+    /// Remove the staged copy of one archive that was not admitted, and then
+    /// the folders of its attempt that are now empty. Only a copy inside this
+    /// app's own `archives/mobile-imports-v1/<uuid>/` is touched, never one a
+    /// library entry points at, and only the exact files of that archive
+    /// (`remove_duplicate_intake_copy` proves the cohort and its identity).
+    /// A copy that does not open as an archive cannot be proved: it stays after
+    /// a cancellation, and with `unproven` goes by its name in that attempt.
+    /// Off the async runtime.
     #[cfg(any(mobile, test))]
-    fn discard_cancelled_staged_copy(&self, path: &str) {
+    fn discard_staged_copy(&self, path: &str, unproven: bool) {
+        /// The name all parts of one split archive have in common.
+        fn cohort(path: &Path) -> String {
+            let name = path.to_string_lossy().to_lowercase();
+            match name.rsplit_once(".zim") {
+                Some((stem, part)) if part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_lowercase()) => format!("{stem}.zim*"),
+                _ => name,
+            }
+        }
         let Ok(path) = std::fs::canonicalize(path) else { return };
-        let Some(attempt) = path.parent() else { return };
+        let Ok(staging) = std::fs::canonicalize(self.store.data_dir().join("archives").join("mobile-imports-v1")) else { return };
+        // A folder copy keeps its subfolders inside the attempt.
+        let Some(attempt) = path.ancestors().skip(1).find(|folder| folder.parent() == Some(staging.as_path())) else { return };
         let owned_attempt = attempt.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
             Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name)
         });
-        let staging = std::fs::canonicalize(self.store.data_dir().join("archives").join("mobile-imports-v1"));
-        if !owned_attempt || staging.ok().as_deref() != attempt.parent() {
+        if !owned_attempt || !path.is_file() {
             return;
         }
         let Ok(state) = self.store.read() else { return };
-        if state.books.iter().any(|book| Path::new(&book.path) == path) {
-            return;
+        let shared = cohort(&path);
+        // An archive kept for an edition rollback owns its files as well.
+        let owners = state.books.iter().map(|book| &book.path)
+            .chain(state.edition_transactions.iter().flat_map(|transaction| [&transaction.original, &transaction.replacement]
+                .into_iter().chain(&transaction.rollback_book).map(|book| &book.path)))
+            .chain(state.edition_intents.iter().flat_map(|intent| [&intent.target.path, &intent.destination]));
+        for owner in owners {
+            let owner = Path::new(owner);
+            if cohort(owner) == shared || std::fs::canonicalize(owner).is_ok_and(|owner| cohort(&owner) == shared) {
+                return;
+            }
         }
         drop(state);
         let Some(text) = path.to_str() else { return };
-        let uuid = match Archive::open(&path).and_then(|archive| archive.metadata()) {
-            Ok(metadata) => metadata.id,
-            Err(_) => return,
+        let removed = match Archive::open(&path).and_then(|archive| archive.metadata()) {
+            Ok(metadata) => crate::library_files::remove_duplicate_intake_copy(text, &metadata.id),
+            Err(_) if !unproven => return,
+            Err(_) => (|| {
+                let whole = shared.ends_with(".zim*") && text.to_ascii_lowercase().ends_with("aa");
+                for entry in std::fs::read_dir(path.parent().ok_or("No folder")?).map_err(|error| error.to_string())? {
+                    let part = entry.map_err(|error| error.to_string())?.path();
+                    if part == path || whole && cohort(&part) == shared {
+                        std::fs::remove_file(part).map_err(|error| error.to_string())?;
+                    }
+                }
+                Ok(())
+            })(),
         };
-        if let Err(error) = crate::library_files::remove_duplicate_intake_copy(text, &uuid) {
-            eprintln!("Kiwix import: removing a cancelled staged copy failed: {error}");
+        if let Err(error) = removed {
+            eprintln!("Kiwix import: removing a staged copy that was not admitted failed: {error}");
             return;
         }
         // `remove_dir` removes only an empty directory: other copies of the
         // same attempt (an admitted one, say) keep it in place.
-        let _ = std::fs::remove_dir(attempt);
+        for folder in path.ancestors().skip(1).take_while(|folder| *folder != staging) {
+            if std::fs::remove_dir(folder).is_err() { break; }
+        }
     }
     /// Intake copies whose existing entry for the same archive cannot be
     /// opened any more (a removed card, a revoked provider grant, a file gone
