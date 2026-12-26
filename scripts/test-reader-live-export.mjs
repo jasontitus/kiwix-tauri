@@ -94,7 +94,9 @@ function reader() {
     fetch: async (url, options) => {
       assert.equal(new URL(url).origin, "http://archive.localhost");
       assert.equal(options.credentials, "omit");
-      assert.equal(options.redirect, "error");
+      // Redirect entries are followed, but only inside the archive.
+      assert.equal(options.mode, "same-origin");
+      assert.equal(options.redirect, "follow");
       fetched.push(url);
       return new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/png" } });
     },

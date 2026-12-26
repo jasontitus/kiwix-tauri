@@ -3613,7 +3613,9 @@
       if (url.origin !== location.origin || !["http:", "https:", "blob:"].includes(url.protocol))
         throw new Error("The live page contains a resource outside this archive.");
       if (!resources.has(url.href)) resources.set(url.href, (async () => {
-        const response = await fetch(url.href, { credentials: "omit", redirect: "error" });
+        // An archive entry can be a redirect; same-origin mode still refuses
+        // one that would leave the archive.
+        const response = await fetch(url.href, { credentials: "omit", mode: "same-origin", redirect: "follow" });
         if (!response.ok) throw new Error("A live-page resource could not be read.");
         const reader = response.body?.getReader();
         if (!reader) throw new Error("A live-page resource could not be read.");
