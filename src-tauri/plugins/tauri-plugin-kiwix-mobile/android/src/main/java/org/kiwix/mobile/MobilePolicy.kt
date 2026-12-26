@@ -183,7 +183,8 @@ internal class MobileNetworkPolicy(context: Context, private val changed: (JSObj
         }
         val routed = properties.routes.any { routeInfo ->
             val gateway = routeInfo.gateway
-            Build.VERSION.SDK_INT >= 29 && routeInfo.type == android.net.RouteInfo.RTN_UNICAST &&
+            // The type of a route is hidden before API 33, like IpPrefix below.
+            Build.VERSION.SDK_INT >= 33 && routeInfo.type == android.net.RouteInfo.RTN_UNICAST &&
                 routeInfo.destination.prefixLength > 0 &&
                 routeInfo.getInterface() == properties.interfaceName &&
                 (gateway == null || gateway.isAnyLocalAddress) &&
