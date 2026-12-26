@@ -2337,7 +2337,7 @@ impl Service {
         }
         if let Some(manager)=self.localswarm.get() {if let Err(error)=manager.stop().await {errors.push(error);}}
         let maps=self.maps.lock().map_err(|_| "Map manager unavailable")?.clone();
-        if let Some(manager)=maps {if let Err(error)=manager.cancel().await {errors.push(error);}}
+        if let Some(manager)=maps {if let Err(error)=manager.pause().await {errors.push(error);}}
         #[cfg(target_os="android")]
         {
             if let Err(error)=self.mobile_call("discoveryState",json!({"enabled":false})).await {errors.push(error);}
