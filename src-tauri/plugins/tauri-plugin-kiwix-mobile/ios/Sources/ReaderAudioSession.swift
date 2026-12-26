@@ -121,6 +121,9 @@ final class ReaderAudioSession {
     case .began:
       mediaActive = false
       speechOwnsActivation = false
+      // The system has deactivated the session, so resuming speech must
+      // activate it again.
+      if speechActive { speechPaused = true }
       emit(["event": "interruption-began"])
     case .ended:
       let rawOptions = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0

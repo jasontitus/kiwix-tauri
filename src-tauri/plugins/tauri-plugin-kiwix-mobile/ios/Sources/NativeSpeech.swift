@@ -102,7 +102,8 @@ final class NativeSpeech: NSObject, AVSpeechSynthesizerDelegate {
     ) { [weak self] notification in
       guard let type = notification.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
             type == AVAudioSession.InterruptionType.began.rawValue else { return }
-      self?.cancelAll(error: "SPEECH_AUDIO_INTERRUPTED")
+      // A call or an alarm keeps the place; the listener resumes afterwards.
+      self?.pauseCurrent()
     }
     // Route and media-service changes are the only events that can change the
     // installed voice catalogue for a live session; returning from Settings
