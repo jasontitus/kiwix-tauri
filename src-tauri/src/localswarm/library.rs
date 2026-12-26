@@ -333,8 +333,8 @@ fn validate_reply(peer: &LibraryPeerDescriptor, reply: &wire::Reply) -> Result<(
     { return Err("Invalid library response metadata".into()); }
     Ok(())
 }
-async fn request(peer: &LibraryPeerDescriptor, book: Option<&str>, headers: HeaderMap, cancel: CancellationToken) -> Result<(transport::Transport, wire::Reply), String> {
-    let mut stream = transport::connect(peer, &cancel).await?;
+async fn request(peer: &LibraryPeerDescriptor, purpose: transport::Purpose<'_>, book: Option<&str>, headers: HeaderMap, cancel: CancellationToken) -> Result<(transport::Transport, wire::Reply), String> {
+    let mut stream = transport::connect(peer, purpose, &cancel).await?;
     let header = |key: &str| -> Result<Option<String>, String> { headers.get(key).map(|v| v.to_str().map(str::to_string).map_err(|_| "Invalid library request header".into())).transpose() };
     let request = wire::Request { version: wire::VERSION, session_id: peer.session_id.clone(), peer_id: peer.peer_id.clone(), book_id: book.map(str::to_string), range: header("range")?, if_range: header("if-range")? };
     request.validate()?; wire::send(&mut stream.send, &request, wire::CONTROL_LIMIT, &cancel).await?;
@@ -350,7 +350,7 @@ async fn request(peer: &LibraryPeerDescriptor, book: Option<&str>, headers: Head
     Ok((stream, reply))
 }
 pub(crate) async fn browse(peer: &LibraryPeerDescriptor, cancel: CancellationToken) -> Result<LibraryInventory, String> {
-    let (mut stream, reply) = request(peer, None, HeaderMap::new(), cancel.clone()).await?;
+    let (mut stream, reply) = request(peer, transport::Purpose::Browsing, None, HeaderMap::new(), cancel.clone()).await?;
     if reply.status != 200 { return Err("Nearby library is unavailable".into()); }
     let inventory = reply.inventory.ok_or("Library inventory is missing")?;
     if inventory.version != wire::VERSION || inventory.session_id != peer.session_id || inventory.peer_id != peer.peer_id
@@ -366,6 +366,7 @@ pub(crate) async fn browse(peer: &LibraryPeerDescriptor, cancel: CancellationTok
 }
 pub(crate) struct LibraryResponse {
     stream: transport::Transport, status: StatusCode, headers: HeaderMap, left: u64,
+    giving_way: transport::Yield, authority: LibraryRouteAuthority,
     cancel: CancellationToken, ended: bool,
     poisoned: bool,
 }
@@ -379,7 +380,14 @@ impl LibraryResponse {
         if self.ended { return Ok(None); }
         self.poisoned = true;
         let mut pending = PendingRead { cancel: self.cancel.clone(), armed: true };
-        let result = self.read_chunk().await;
+        let giving_way = self.giving_way.clone();
+        let result = tokio::select! {
+            biased;
+            // The caller retries like after any interruption and queues again.
+            _ = giving_way.cancelled() => Err("The download made room for browsing this device".into()),
+            result = self.read_chunk() => result,
+        };
+        if result.is_ok() { self.authority.received(); }
         if result.is_ok() { self.poisoned = false; pending.armed = false; }
         result
     }
@@ -418,7 +426,11 @@ impl LibraryResponse {
 impl Drop for LibraryResponse { fn drop(&mut self) { self.cancel.cancel(); } }
 pub(crate) async fn open(peer: &LibraryPeerDescriptor, book: &str, headers: HeaderMap, parent: CancellationToken) -> Result<LibraryResponse, String> {
     let cancel = parent.child_token();
-    let (mut stream, reply) = request(peer, Some(book), headers, cancel.clone()).await?;
+    let giving_way = transport::Yield::default();
+    // Only the segments of a download name both ends of their range.
+    let segment = headers.get("range").and_then(|range| range.to_str().ok()).is_some_and(|range| !range.ends_with('-'));
+    let purpose = if segment { transport::Purpose::Range(&giving_way) } else { transport::Purpose::WholeFile };
+    let (mut stream, reply) = request(peer, purpose, Some(book), headers, cancel.clone()).await?;
     if reply.inventory.is_some() || (matches!(reply.status, 206 | 416) && reply.etag.is_none()) { return Err("Invalid library range response".into()); }
     let status = StatusCode::from_u16(reply.status).map_err(|e| e.to_string())?;
     let mut headers = HeaderMap::new();
@@ -430,7 +442,7 @@ pub(crate) async fn open(peer: &LibraryPeerDescriptor, book: &str, headers: Head
     if status == StatusCode::RANGE_NOT_SATISFIABLE { headers.insert("content-range", HeaderValue::from_str(&format!("bytes */{}", reply.total)).map_err(|e| e.to_string())?); }
     let ended = status.as_u16() >= 400;
     if ended { stream.complete(&cancel).await?; }
-    Ok(LibraryResponse { stream, status, headers, left: reply.length, cancel, ended, poisoned: false })
+    Ok(LibraryResponse { stream, status, headers, left: reply.length, giving_way, authority: peer.authority.clone(), cancel, ended, poisoned: false })
 }
 
 #[cfg(test)]

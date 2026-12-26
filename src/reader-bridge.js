@@ -2656,6 +2656,14 @@
     dark: { background: "#171a1e", text: "#e8ebef", page: "#1f242a", raised: "#272d34", line: "#3c444e" },
   };
   const themeNames = Object.keys(themeSurfaces);
+  // Readable where an archive's own background is as light, or as dark, as the
+  // theme's text.
+  const themeContrastText = (name) => themeSurfaces[name === "dark" ? "light" : "dark"].text;
+  // Spelled as `getComputedStyle` reports them.
+  const themeComputed = (value) =>
+    `rgb(${[1, 3, 5].map((index) => parseInt(value.slice(index, index + 2), 16)).join(", ")})`;
+  const themeInks = Object.fromEntries(themeNames.map((name) => [name,
+    { text: themeComputed(themeSurfaces[name].text), contrast: themeComputed(themeContrastText(name)) }]));
   const themeExcluded = new Set([
     "IMG", "SVG", "VIDEO", "AUDIO", "IFRAME", "OBJECT", "EMBED", "CANVAS",
     "MAP", "SCRIPT", "STYLE", "LINK", "META", "INPUT", "SELECT", "TEXTAREA",
@@ -2699,6 +2707,8 @@
     orderDirty: false,
     queued: new WeakSet(),
     backdrop: new WeakMap(),
+    // Text colour per element: as read, and as shown once its mark is written.
+    inks: new WeakMap(),
     batch: [],
     readings: [],
   };
@@ -2706,7 +2716,7 @@
     const blocks = themeNames
       .map((name) => {
         const surface = themeSurfaces[name];
-        return `:root[data-kiwix-theme="${name}"]{--kiwix-theme-bg:${surface.background};--kiwix-theme-text:${surface.text};--kiwix-theme-page:${surface.page};--kiwix-theme-raised:${surface.raised};--kiwix-theme-line:${surface.line};}`;
+        return `:root[data-kiwix-theme="${name}"]{--kiwix-theme-bg:${surface.background};--kiwix-theme-text:${surface.text};--kiwix-theme-page:${surface.page};--kiwix-theme-raised:${surface.raised};--kiwix-theme-line:${surface.line};--kiwix-theme-contrast:${themeContrastText(name)};}`;
       })
       .join("");
     return (
@@ -2717,6 +2727,7 @@
       ':root[data-kiwix-theme] [data-kiwix-surface="page"]{background-color:var(--kiwix-theme-page)!important;}' +
       ':root[data-kiwix-theme] [data-kiwix-surface="raised"]{background-color:var(--kiwix-theme-raised)!important;}' +
       ":root[data-kiwix-theme] [data-kiwix-ink]{color:var(--kiwix-theme-text)!important;}" +
+      ":root[data-kiwix-theme] [data-kiwix-contrast]{color:var(--kiwix-theme-contrast)!important;}" +
       ":root[data-kiwix-theme] [data-kiwix-edge]{border-color:var(--kiwix-theme-line)!important;}"
     );
   }
@@ -2791,6 +2802,16 @@
       chroma: Math.max(red, green, blue) - Math.min(red, green, blue),
     };
   }
+  function themeContrast(left, right) {
+    const [low, high] = [left, right].map((color) => {
+      const [red, green, blue] = color.slice(0, 3).map((value) => {
+        const part = value / 255;
+        return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05;
+    }).sort((a, b) => a - b);
+    return high / low;
+  }
   function inheritedThemeBackdrop(element) {
     for (let node = element.parentElement; node; node = node.parentElement) {
       const known = themeState.backdrop.get(node);
@@ -2814,6 +2835,7 @@
   function clearThemeElementMarks(element) {
     delete element.dataset.kiwixSurface;
     delete element.dataset.kiwixInk;
+    delete element.dataset.kiwixContrast;
     delete element.dataset.kiwixEdge;
   }
   // `getComputedStyle` forces style resolution, so reading and then writing one
@@ -2831,6 +2853,7 @@
         color: "",
         surface: "",
         ink: false,
+        contrast: false,
         borderTopColor: "",
         borderRightColor: "",
         borderBottomColor: "",
@@ -2852,7 +2875,9 @@
   function classifyThemeReading(reading) {
     const element = reading.element;
     const dark = themeState.theme === "dark";
-    let backdrop = inheritedThemeBackdrop(element);
+    // "contrast" is a preserved backdrop whose text got the contrast colour.
+    const inherited = inheritedThemeBackdrop(element);
+    let backdrop = inherited;
     let surface = "";
     const background = themeRgb(reading.backgroundColor);
     if (background && background[3] >= 0.99) {
@@ -2878,11 +2903,29 @@
       } else {
         backdrop = "preserved";
       }
-    } else if (reading.backgroundImage !== "none") {
+    } else if (reading.backgroundImage !== "none" && inherited !== "contrast") {
       backdrop = "preserved";
     }
     const ink = themeRgb(reading.color);
     let inkMark = false;
+    let contrastMark = false;
+    // Text without a colour of its own inherits the theme's, or the contrast
+    // colour of a box around it, whichever background the archive gave it here.
+    // The marks of a batch are written after all of it was read, so a parent in
+    // the same batch still showed the archive's colour when this was read.
+    const { text: themeText, contrast: contrastText } = themeInks[themeState.theme];
+    const parent = themeState.inks.get(element.parentElement);
+    let shown = parent && (reading.color === parent.read || reading.color === parent.shown)
+      ? parent.shown : reading.color;
+    if (background && background[3] >= 0.99 &&
+        (shown === themeText || (inherited === "contrast" && shown === contrastText))) {
+      const contrast = themeContrast(background, themeRgb(themeText));
+      if (backdrop === "preserved" && contrast < 4.5 &&
+          themeContrast(background, themeRgb(contrastText)) > contrast) {
+        contrastMark = true;
+        backdrop = "contrast";
+      } else if (inherited === "contrast") inkMark = true;
+    }
     if (ink && backdrop === "themed") {
       const tone = themeTone(ink);
       // Text over a preserved (coloured or image) backdrop keeps its colour.
@@ -2894,11 +2937,16 @@
     }
     reading.surface = surface;
     reading.ink = inkMark;
+    reading.contrast = contrastMark;
     themeState.backdrop.set(element, backdrop);
+    if (contrastMark) shown = contrastText;
+    else if (inkMark) shown = themeText;
+    themeState.inks.set(element, { read: reading.color, shown });
   }
   function writeThemeMarks(reading) {
     if (reading.surface) reading.element.dataset.kiwixSurface = reading.surface;
     if (reading.ink) reading.element.dataset.kiwixInk = "";
+    if (reading.contrast) reading.element.dataset.kiwixContrast = "";
   }
   // A default border colour is `currentColor`, so the archive-authored border
   // must be sampled after the ink mark has been applied, exactly as the
@@ -3132,8 +3180,9 @@
     themeState.batch.length = 0;
     themeState.queued = new WeakSet();
     themeState.backdrop = new WeakMap();
+    themeState.inks = new WeakMap();
     for (const element of document.querySelectorAll(
-      "[data-kiwix-surface],[data-kiwix-ink],[data-kiwix-edge]",
+      "[data-kiwix-surface],[data-kiwix-ink],[data-kiwix-contrast],[data-kiwix-edge]",
     ))
       clearThemeElementMarks(element);
   }
@@ -3335,7 +3384,6 @@
     let length = 0;
     let nodes = 0;
     let skippedTitle = false;
-    let stopped = false;
     let emittedContent = false;
     let pageTitle = (document.title || "").split(/\s[-–—]\s/)[0].trim();
     function append(value, node, offset) {
@@ -3366,11 +3414,17 @@
     const skipRoles = new Set([
       "navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar", "toolbar",
     ]);
-    const stopHeadings = new Set([
-      "contents", "see also", "references", "external links", "further reading", "notes",
-      "bibliography", "citations", "sources", "footnotes", "gallery", "navigation",
+    // End matter is left out up to the next heading of the same or a higher
+    // level: a book can have notes after every chapter.
+    const endMatterHeadings = new Set([
+      "see also", "references", "external links", "further reading", "notes",
+      "bibliography", "citations", "sources", "footnotes",
       "works cited", "literature",
     ]);
+    // These head a list of links, not a section: only the two are left out.
+    const listHeadings = new Set(["contents", "gallery", "navigation"]);
+    let endMatterLevel = 0;
+    let skipLinkList = false;
     let checkedTitleParent = null;
     let skippedTitleParent = false;
     function classTokens(node) {
@@ -3399,21 +3453,43 @@
         if (!pageTitle) pageTitle = nodeText(node).replace(/\s+/g, " ").trim();
         return true;
       }
-      if (/^H[2-6]$/.test(node.tagName)) {
+      return false;
+    }
+    function skipSection(node) {
+      if (/^H[1-6]$/.test(node.tagName)) {
+        const level = Number(node.tagName[1]);
         const heading = headingText(node);
-        if (stopHeadings.has(heading)) { stopped = true; return true; }
+        if (!heading) return endMatterLevel > 0;
+        skipLinkList = false;
+        if (endMatterLevel && level > endMatterLevel) return true;
+        // A level-1 heading names a work, so it never starts end matter itself.
+        if (endMatterHeadings.has(heading) && (level > 1 || endMatterLevel)) {
+          endMatterLevel = level;
+          return true;
+        }
+        endMatterLevel = 0;
+        if (level > 1 && listHeadings.has(heading)) {
+          skipLinkList = true;
+          return true;
+        }
+        return false;
+      }
+      if (endMatterLevel) return !node.querySelector("h1,h2,h3,h4,h5,h6");
+      if (skipLinkList && ["UL", "OL", "DL", "TABLE"].includes(node.tagName)) {
+        skipLinkList = false;
+        return Boolean(node.querySelector("a[href]")) && !node.querySelector("h1,h2,h3,h4,h5,h6");
       }
       return false;
     }
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (++nodes > 100000) throw new RangeError("SPEECH_TEXT_LIMIT");
-        if (stopped) return NodeFilter.FILTER_REJECT;
         if (node.nodeType === Node.ELEMENT_NODE) {
           if (node.hidden || node.getAttribute("aria-hidden") === "true" || skipElement(node))
             return NodeFilter.FILTER_REJECT;
           const style = getComputedStyle(node);
           if (style.display === "none" || style.contentVisibility === "hidden") return NodeFilter.FILTER_REJECT;
+          if (skipSection(node)) return NodeFilter.FILTER_REJECT;
           const block = style.display.startsWith("inline") || style.display === "contents"
             ? blocks.get(node.parentElement) || root : node;
           blocks.set(node, block);
@@ -3422,7 +3498,8 @@
           else if (node.tagName === "BR") append("\n");
           return NodeFilter.FILTER_SKIP;
         }
-        if (hiddenText.has(node.parentElement)) return NodeFilter.FILTER_REJECT;
+        if (endMatterLevel || hiddenText.has(node.parentElement)) return NodeFilter.FILTER_REJECT;
+        if ((node.nodeValue || "").trim()) skipLinkList = false;
         if (
           !emittedContent &&
           pageTitle &&

@@ -1707,6 +1707,25 @@ fn library_identity_parts(identity: &str) -> Option<(String, String, String)> {
     (segments.next().is_none() && !parts.0.is_empty() && !parts.1.is_empty() && !parts.2.is_empty()).then_some(parts)
 }
 
+fn shared_archive_id(book: &crate::shared_library::SharedBook) -> Option<Uuid> {
+    Uuid::parse_str(book.archive_id.as_deref()?).ok()
+}
+
+/// The file names a shared archive may be stored under: the sender's, and one
+/// that also tells it from other archives with the same name.
+fn shared_names(book: &crate::shared_library::SharedBook) -> Vec<String> {
+    let mut names = vec![book.file_name.clone()];
+    if let Some(id) = shared_archive_id(book) {
+        // `shared_file_name` has admitted the name: it ends with ".zim".
+        let stem = &book.file_name[..book.file_name.len() - 4];
+        let tag = &id.simple().to_string()[..8];
+        let mut end = stem.len().min(240 - 4 - 1 - tag.len());
+        while !stem.is_char_boundary(end) { end -= 1; }
+        names.push(format!("{}_{tag}.zim", &stem[..end]));
+    }
+    names
+}
+
 fn shared_grant(inner: &Inner, id: &str, source: &str) -> Result<Option<crate::shared_library::ScopedDownloadGrant>, String> {
     let grant = inner.shared_grants.lock().map_err(|_| "Shared library grant lock is poisoned")?
         .get(id).cloned();

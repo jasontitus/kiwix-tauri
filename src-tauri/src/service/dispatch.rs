@@ -2184,11 +2184,14 @@ impl Service {
                         // cancels its descriptor, which revokes every running
                         // download from it, leaves the sender's Wi-Fi and (on
                         // the reverse path) ends the sender's whole share. A
-                        // browse that fails on the live route falls back to a
-                        // fresh connection, so Retry still recovers.
+                        // browse that fails falls back to a fresh connection,
+                        // so Retry still recovers, but never while a download
+                        // shows that the route itself works.
                         if let Ok(descriptor) = self.nearby_resolve(&peer_id) {
-                            if let Ok(inventory) = client.browse_selected(descriptor).await {
-                                return Ok(inventory);
+                            let authority = descriptor.authority.clone();
+                            match client.browse_selected(descriptor).await {
+                                Err(_) if !authority.carries_download() => {}
+                                settled => return settled,
                             }
                         }
                         self.clone().nearby_command("nearby_connect", args.clone()).await?;
