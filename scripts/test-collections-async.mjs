@@ -285,6 +285,28 @@ for (const event of ["cancel", "empty selection"]) {
   });
 }
 
+test("a visit opens at the live position of the article being read, else at the stored one", async () => {
+  const source = await readFile(new URL("../src/App.tsx", import.meta.url), "utf8");
+  const code = source.match(/const openVisit = useCallback\(([\s\S]*?), \[open\]\);/)[1];
+  const visit = { id: "visit", bookId: "book", path: "A/Article", title: "Title", scroll: 0 };
+  const scrolls = async ({ tab = {}, activeSurface = "reader", history = async () => ({ history: [{ ...visit, scroll: 900 }] }), current = true }) => {
+    const opened = [];
+    const session = { current: { activeSurface, activeTab: "tab", tabs: [{ id: "tab", bookId: "book", path: "A/Article", scroll: 0, ...tab }] } };
+    const run = vm.runInNewContext(`(${ts.transpileModule(`(${code})`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText.trim().replace(/;$/, "")})`, {
+      capturePrivacyContext: () => ({}), isPrivacyPolicyContextCurrent: () => current,
+      readerScrollFlush: { current: () => { session.current.tabs[0].scroll = 500; } }, latestSession: session,
+      api: history, open: (location) => opened.push(location.scroll),
+    });
+    await run(visit);
+    return opened;
+  };
+  assert.deepEqual(await scrolls({}), [500]);
+  assert.deepEqual(await scrolls({ tab: { path: "A/Other" } }), [900]);
+  assert.deepEqual(await scrolls({ activeSurface: "history" }), [900]);
+  assert.deepEqual(await scrolls({ activeSurface: "history", history: async () => { throw new Error("busy"); } }), [0]);
+  assert.deepEqual(await scrolls({ activeSurface: "history", current: false }), [], "a privacy change drops the request");
+});
+
 test("unreadable browser file rejects through import and releases its busy state", { timeout: 1000 }, async () => {
   const { input, readTextFile } = picker();
   let imported = 0;

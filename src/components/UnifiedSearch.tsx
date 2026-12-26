@@ -38,6 +38,7 @@ export interface UnifiedSearchProps {
   history: HistoryEntry[];
   onSelectTab: (id: string) => void;
   onOpen: (location: TabLocation) => void;
+  onOpenVisit: (visit: HistoryEntry) => void;
   onFullSearch?: (query: string) => void;
   onClose: () => void;
 }
@@ -48,6 +49,7 @@ export default function UnifiedSearch({
   history,
   onSelectTab,
   onOpen,
+  onOpenVisit,
   onFullSearch,
   onClose,
 }: UnifiedSearchProps) {
@@ -435,14 +437,10 @@ export default function UnifiedSearch({
                     className="unified-result"
                     key={item.id}
                     disabled={!bookById.get(item.bookId)?.available}
-                    onClick={() =>
-                      open({
-                        bookId: item.bookId,
-                        path: item.path,
-                        title: item.title,
-                        scroll: item.scroll,
-                      })
-                    }
+                    onClick={() => {
+                      onOpenVisit(item);
+                      onClose();
+                    }}
                   >
                     <strong>{item.title}</strong>
                     <span>

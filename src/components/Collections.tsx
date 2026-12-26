@@ -26,6 +26,7 @@ interface Props {
   privacyGeneration: number;
   onConnect: () => void;
   onOpen: (location: TabLocation) => void;
+  onOpenVisit: (visit: HistoryEntry) => void;
   onRefresh: () => void;
   onError: (error: unknown) => void;
 }
@@ -40,6 +41,7 @@ export default function Collections({
   privacyGeneration,
   onConnect,
   onOpen,
+  onOpenVisit,
   onRefresh,
   onError,
 }: Props) {
@@ -529,14 +531,7 @@ export default function Collections({
                   <button
                     className="text-button"
                     disabled={!book?.available}
-                    onClick={() =>
-                      onOpen({
-                        bookId: item.bookId,
-                        path: item.path,
-                        title: item.title,
-                        scroll: item.scroll,
-                      })
-                    }
+                    onClick={() => onOpenVisit(item)}
                   >
                     <strong>{item.title}</strong>
                   </button>
