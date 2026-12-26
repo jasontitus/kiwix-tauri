@@ -508,6 +508,11 @@ async fn recent_searches_are_scoped_by_book() {
         restored.store.read().unwrap().recent_searches,
         [format!("{one}\u{1f}beta")],
     );
+    // The search inside an archive that is not in the library is dropped, but
+    // it is no reason to call the profile damaged and keep a copy of it.
+    assert!(restored.store.load_warnings().is_empty(), "{:?}", restored.store.load_warnings());
+    assert!(!std::fs::read_dir(&profile.0).unwrap().any(|entry|
+        entry.unwrap().file_name().to_string_lossy().contains("skipped")));
     restored.shutdown().await.unwrap();
 }
 
@@ -6519,9 +6524,14 @@ async fn an_empty_monitored_mount_point_keeps_its_books_but_a_single_deletion_is
     service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
     assert!(kept(&service));
     std::fs::remove_file(&first).unwrap();
+    service.store.update(|state| {
+        state.recent_searches = state.books.iter().map(|book| format!("{}\u{1f}query", book.metadata.id)).collect();
+        Ok(())
+    }).unwrap();
     service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
     let state = service.store.read().unwrap();
     assert_eq!(state.books.len(), 1);
+    assert_eq!(state.recent_searches, [format!("{}\u{1f}query", state.books[0].metadata.id)]);
     assert_eq!(Path::new(&state.books[0].path), second.canonicalize().unwrap());
     drop(state);
     std::fs::remove_file(&second).unwrap();

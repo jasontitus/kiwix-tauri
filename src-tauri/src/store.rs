@@ -1078,14 +1078,15 @@ pub(crate) fn state_from_value(value: serde_json::Value) -> Result<(State, Vec<S
                         if !query.is_empty()
                             && query.len() <= 65536
                             && !query.contains('\0')
-                            && (!query.contains('\u{1f}')
-                                || query.split_once('\u{1f}').is_some_and(|(id, text)| {
-                                    !text.is_empty()
-                                        && !text.contains('\u{1f}')
-                                        && book_ids.contains(id)
-                                })) =>
+                            && query.split_once('\u{1f}').is_none_or(|(id, text)| {
+                                !id.is_empty() && !text.is_empty() && !text.contains('\u{1f}')
+                            }) =>
                     {
-                        state.recent_searches.push(query.to_string());
+                        // A search inside an archive that has left the library
+                        // is stale, not damaged.
+                        if query.split_once('\u{1f}').is_none_or(|(id, _)| book_ids.contains(id)) {
+                            state.recent_searches.push(query.to_string());
+                        }
                     }
                     _ => note_skipped_record(&mut warnings, "recent search"),
                 }

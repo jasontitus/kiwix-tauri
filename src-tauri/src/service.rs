@@ -2605,6 +2605,8 @@ impl Service {
             state.books.retain(|existing| existing.metadata.id != id);
             state.reader_storage.remove(&installation_id);
             state.settings.pinned_book_ids.retain(|value| value != &id);
+            let prefix = format!("{id}\u{1f}");
+            state.recent_searches.retain(|entry| !entry.starts_with(&prefix));
             removed = true;
             Ok(())
         })?;
