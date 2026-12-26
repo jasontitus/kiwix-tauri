@@ -6948,6 +6948,34 @@ fn a_staged_copy_the_library_refuses_is_not_left_on_the_device() {
     std::fs::copy(fixture(), &own).unwrap();
     import(&own);
     assert!(own.is_file() && installed.is_file());
+
+    // So does a file that a link in an attempt leads to, and a copy that the
+    // library uses, also when it is damaged by now and checked again.
+    #[cfg(unix)]
+    {
+        let linked = attempt();
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&own, linked.join("own.zim")).unwrap();
+        import(&linked.join("own.zim"));
+        assert!(own.is_file());
+    }
+    let used = attempt();
+    std::fs::create_dir_all(&used).unwrap();
+    let used = used.join("used.zim");
+    fixture_with_new_uuid(&used);
+    service.import_paths(vec![used.to_string_lossy().into_owned()], true).unwrap();
+    assert_eq!(service.store.read().unwrap().books.len(), 2);
+    for damaged in [1, 100] {
+        let mut bytes = std::fs::read(&used).unwrap();
+        let end = bytes.len() - damaged;
+        bytes[end] ^= 1;
+        std::fs::write(&used, bytes).unwrap();
+        import(&used);
+        assert!(used.is_file());
+    }
+    std::fs::write(&used, b"no archive").unwrap();
+    import(&used);
+    assert!(used.is_file());
 }
 
 #[test]
