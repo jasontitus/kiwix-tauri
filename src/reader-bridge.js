@@ -3335,7 +3335,6 @@
     let length = 0;
     let nodes = 0;
     let skippedTitle = false;
-    let stopped = false;
     let emittedContent = false;
     let pageTitle = (document.title || "").split(/\s[-–—]\s/)[0].trim();
     function append(value, node, offset) {
@@ -3366,11 +3365,17 @@
     const skipRoles = new Set([
       "navigation", "banner", "contentinfo", "complementary", "search", "menu", "menubar", "toolbar",
     ]);
-    const stopHeadings = new Set([
-      "contents", "see also", "references", "external links", "further reading", "notes",
-      "bibliography", "citations", "sources", "footnotes", "gallery", "navigation",
+    // End matter is left out up to the next heading of the same or a higher
+    // level: a book can have notes after every chapter.
+    const endMatterHeadings = new Set([
+      "see also", "references", "external links", "further reading", "notes",
+      "bibliography", "citations", "sources", "footnotes",
       "works cited", "literature",
     ]);
+    // These head a list of links, not a section: only the two are left out.
+    const listHeadings = new Set(["contents", "gallery", "navigation"]);
+    let endMatterLevel = 0;
+    let skipLinkList = false;
     let checkedTitleParent = null;
     let skippedTitleParent = false;
     function classTokens(node) {
@@ -3399,21 +3404,43 @@
         if (!pageTitle) pageTitle = nodeText(node).replace(/\s+/g, " ").trim();
         return true;
       }
-      if (/^H[2-6]$/.test(node.tagName)) {
+      return false;
+    }
+    function skipSection(node) {
+      if (/^H[1-6]$/.test(node.tagName)) {
+        const level = Number(node.tagName[1]);
         const heading = headingText(node);
-        if (stopHeadings.has(heading)) { stopped = true; return true; }
+        if (!heading) return endMatterLevel > 0;
+        skipLinkList = false;
+        if (endMatterLevel && level > endMatterLevel) return true;
+        // A level-1 heading names a work, so it never starts end matter itself.
+        if (endMatterHeadings.has(heading) && (level > 1 || endMatterLevel)) {
+          endMatterLevel = level;
+          return true;
+        }
+        endMatterLevel = 0;
+        if (level > 1 && listHeadings.has(heading)) {
+          skipLinkList = true;
+          return true;
+        }
+        return false;
+      }
+      if (endMatterLevel) return !node.querySelector("h1,h2,h3,h4,h5,h6");
+      if (skipLinkList && ["UL", "OL", "DL", "TABLE"].includes(node.tagName)) {
+        skipLinkList = false;
+        return Boolean(node.querySelector("a[href]"));
       }
       return false;
     }
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
         if (++nodes > 100000) throw new RangeError("SPEECH_TEXT_LIMIT");
-        if (stopped) return NodeFilter.FILTER_REJECT;
         if (node.nodeType === Node.ELEMENT_NODE) {
           if (node.hidden || node.getAttribute("aria-hidden") === "true" || skipElement(node))
             return NodeFilter.FILTER_REJECT;
           const style = getComputedStyle(node);
           if (style.display === "none" || style.contentVisibility === "hidden") return NodeFilter.FILTER_REJECT;
+          if (skipSection(node)) return NodeFilter.FILTER_REJECT;
           const block = style.display.startsWith("inline") || style.display === "contents"
             ? blocks.get(node.parentElement) || root : node;
           blocks.set(node, block);
@@ -3422,7 +3449,8 @@
           else if (node.tagName === "BR") append("\n");
           return NodeFilter.FILTER_SKIP;
         }
-        if (hiddenText.has(node.parentElement)) return NodeFilter.FILTER_REJECT;
+        if (endMatterLevel || hiddenText.has(node.parentElement)) return NodeFilter.FILTER_REJECT;
+        if ((node.nodeValue || "").trim()) skipLinkList = false;
         if (
           !emittedContent &&
           pageTitle &&

@@ -110,7 +110,11 @@ function element(tagName, { parent = null, children = [], style = {}, attributes
       return root;
     },
     querySelectorAll() { return []; },
-    querySelector() { return null; },
+    querySelector(selector) {
+      const wanted = selector.split(",");
+      return descendants(this).find((node) => node.nodeType === 1 && wanted.some((name) =>
+        name === "a[href]" ? node.tagName === "A" && node.hasAttribute("href") : node.localName === name)) ?? null;
+    },
     getBoundingClientRect() {
       const css = this.style.cssText || "";
       const left = Number.parseFloat(/left:([-\d.]+)px/.exec(css)?.[1] ?? this.style.left) || 0;
@@ -572,6 +576,47 @@ test("article extraction skips site chrome, duplicate title and trailing referen
   assert.equal(spoken.includes("Main page"), false);
   assert.equal(spoken.includes("Born 14 March"), false);
   assert.equal(spoken.includes("A reference"), false);
+});
+
+function build(tag, attributes, ...children) {
+  const node = element(tag, { attributes });
+  node.append(...children.map((child) => typeof child === "string" ? text(child, node) : child));
+  return node;
+}
+
+function spokenText(...nodes) {
+  const frame = reader();
+  frame.start(...nodes);
+  frame.command({ command: "speech-text", requestId });
+  return frame.speechText().text;
+}
+
+test("a contents heading leaves out its list and nothing after it", () => {
+  const link = (name) => build("a", { href: "#" + name }, name);
+  const chapters = [build("h2", {}, "Chapter one"), build("p", {}, "It began."),
+    build("h2", {}, "Chapter two"), build("p", {}, "It went on.")];
+  const list = build("ul", {}, build("li", {}, link("one")), build("li", {}, link("two")));
+  assert.equal(spokenText(build("p", {}, "Preface."), build("h2", {}, "CONTENTS"), list, ...chapters),
+    "Preface.\nChapter one\nIt began.\nChapter two\nIt went on.");
+  // MediaWiki wraps the heading, and books often set the list as a table.
+  assert.equal(spokenText(build("div", {}, build("h2", {}, "Contents")),
+    build("table", {}, build("tr", {}, build("td", {}, link("one")))), build("p", {}, "Text.")), "Text.");
+  // A list that links nowhere is text, for example what a box contains.
+  assert.equal(spokenText(build("h3", {}, "Contents"), build("ul", {}, build("li", {}, "One lamp")),
+    build("p", {}, "Text.")), "One lamp\nText.");
+  // Only the list directly below the heading belongs to it.
+  assert.equal(spokenText(build("h3", {}, "Gallery"), build("p", {}, "Pictures."),
+    build("ul", {}, build("li", {}, link("one")))), "Pictures.\none");
+});
+
+test("notes in the middle of a book are left out without ending it", () => {
+  assert.equal(spokenText(
+    build("h2", {}, "Chapter one"), build("p", {}, "It began."),
+    build("h3", {}, "Notes"), build("p", {}, "First note."), build("h4", {}, "Later notes"), build("p", {}, "Second note."),
+    build("div", {}, build("h2", {}, "Chapter two"), build("p", {}, "It went on.")),
+    build("h2", {}, "Bibliography"), build("p", {}, "A book."), build("h3", {}, "Older books"), build("p", {}, "An old book."),
+    build("h2", {}, "Sources"), build("p", {}, "A source."),
+  ), "Chapter one\nIt began.\nChapter two\nIt went on.");
 });
 
 test("a sentence spanning inline nodes paints one continuous range", () => {
