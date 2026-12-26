@@ -235,6 +235,18 @@ test("an inline SVG with quotes in its address stays a working background", asyn
   assert.ok(css.includes(`background-image:url("${svg.replaceAll('"', "%22")}"), url("data:image/png;base64,AQID")`), css);
 });
 
+test("a fragment address cannot end its quotes early", async () => {
+  const frame = reader();
+  const paragraph = frame.body.appendChild(new Element("p", { textContent: "Clip" }));
+  // The address is "#a\\", so the browser writes the backslash as two.
+  paragraph.styles["clip-path"] = String.raw`url("#a\\")`;
+  paragraph.styles["mask-image"] = String.raw`url("#$&\"b")`;
+  const result = await frame.capture();
+  assert.equal(result.error, undefined);
+  assert.match(result.snapshot.html, /clip-path:url\("#[\w-]+-a%5C"\);/);
+  assert.match(result.snapshot.html, /mask-image:url\("#[\w-]+-\$&%22b"\);/);
+});
+
 test("live export cancels a resource stream before it exceeds the capture budget", async () => {
   const frame = reader();
   frame.body.appendChild(new Element("img", { currentSrc: "http://archive.localhost/huge.png" }));

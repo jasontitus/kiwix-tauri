@@ -3653,12 +3653,9 @@
       for (const match of matches) {
         const path = (match[1] ?? match[2] ?? match[3]).trim().replace(/\\(?:([0-9a-f]{1,6})\s?|(.))/gis,
           (_, code, character) => code ? String.fromCodePoint(Math.min(parseInt(code, 16), 0x10ffff)) : character);
-        const fragment = localFragment(path, owner, base);
-        if (fragment) {
-          value = value.replace(match[0], `url("${fragment}")`);
-          continue;
-        }
-        const address = (await resource(path, owner, base)).replace(/["\\\n]/g, encodeURIComponent);
+        // The decoded address must not end the quotes it is written back in.
+        const address = (localFragment(path, owner, base) || await resource(path, owner, base))
+          .replace(/["\\\n]/g, encodeURIComponent);
         value = value.replace(match[0], () => `url("${address}")`);
       }
       return value;
