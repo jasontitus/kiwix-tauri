@@ -466,6 +466,35 @@ async fn remove_recent_resource_preserves_distinct_routes_and_rejects_stale_auth
     restored.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn adding_a_folder_skips_and_reports_a_subfolder_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = Profile::new();
+    let service = Service::new(profile.0.join("profile"), false, false).unwrap();
+    let drive = profile.0.join("drive");
+    let locked = drive.join("a/lost+found");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::create_dir_all(drive.join("z")).unwrap();
+    for name in ["one.zim", "a/two.zim", "z/three.zim"] { std::fs::copy(fixture(), drive.join(name)).unwrap(); }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root may list it anyway; then there is nothing to skip.
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let result = service.clone().dispatch("scan_folder", json!({"path":drive.to_string_lossy(),"recursive":true})).await.unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let errors = result["errors"].as_array().unwrap();
+    assert_eq!(service.store.read().unwrap().books.len(), 1);
+    // The fixture is one archive three times: two copies are refused as such.
+    assert_eq!(errors.iter().filter(|error| error["path"].as_str().unwrap().ends_with(".zim")).count(), 2, "{result}");
+    if !readable {
+        let error = errors.iter().find(|error| error["path"] == json!(locked.to_string_lossy())).unwrap();
+        assert!(error["error"].as_str().unwrap().contains("ermission denied"), "{error}");
+    }
+    assert!(service.clone().dispatch("scan_folder", json!({"path":drive.join("missing").to_string_lossy()}))
+        .await.unwrap_err().starts_with("Scanning "));
+    service.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn recent_searches_are_scoped_by_book() {
     let profile = Profile::new();

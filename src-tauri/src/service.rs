@@ -4765,16 +4765,34 @@ fn collect_watched_entries(
     Some(present)
 }
 
-fn scan(root: &Path, recursive: bool, paths: &mut Vec<String>) -> Result<(), String> {
-    for entry in std::fs::read_dir(root).map_err(|e| format!("Scanning {}: {e}", root.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let ty = entry.file_type().map_err(|e| e.to_string())?;
+/// Collect the archives below `root`. Only a root that cannot be listed is an
+/// error: folders inside it that cannot be read (`lost+found`, `System Volume
+/// Information`) are reported in `errors`, in the form of `import_paths`.
+fn scan(root: &Path, recursive: bool, paths: &mut Vec<String>, errors: &mut Vec<Value>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // The rest of this listing is lost; it may repeat the error forever.
+            Err(error) => {
+                errors.push(json!({"path":root.to_string_lossy(),"error":error.to_string()}));
+                break;
+            }
+        };
+        let path = entry.path();
+        let ty = match entry.file_type() {
+            Ok(ty) => ty,
+            Err(error) => {
+                errors.push(json!({"path":path.to_string_lossy(),"error":error.to_string()}));
+                continue;
+            }
+        };
         if ty.is_symlink() {
             continue;
         }
-        let path = entry.path();
         if ty.is_dir() && recursive {
-            scan(&path, true, paths)?;
+            if let Err(error) = scan(&path, true, paths, errors) {
+                errors.push(json!({"path":path.to_string_lossy(),"error":error.to_string()}));
+            }
         } else if ty.is_file() {
             let name = path
                 .file_name()

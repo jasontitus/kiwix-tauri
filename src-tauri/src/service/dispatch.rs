@@ -469,9 +469,12 @@ impl Service {
                     .unwrap_or(true);
                 let service = self.clone();
                 blocking(move || {
-                    let mut paths = Vec::new();
-                    scan(&root, recursive, &mut paths)?;
-                    service.import_paths(paths, cfg!(mobile))
+                    let (mut paths, mut unreadable) = (Vec::new(), Vec::new());
+                    scan(&root, recursive, &mut paths, &mut unreadable)
+                        .map_err(|error| format!("Scanning {}: {error}", root.display()))?;
+                    let mut result = service.import_paths(paths, cfg!(mobile))?;
+                    if let Some(errors) = result["errors"].as_array_mut() { errors.append(&mut unreadable); }
+                    Ok(result)
                 })
                 .await
             }
