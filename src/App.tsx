@@ -66,7 +66,7 @@ import {
 import type { Book, DownloadAdmission, DownloadJob, DownloadNotificationAction, DownloadTarget, HistoryEntry, ImportResult, MapJob, Snapshot, Tab, TabLocation } from "./types";
 import { downloadStatusDecision, readyDownloadBooks } from "./download-state";
 import { insertTab, removeReopened } from "./tab-stack";
-import { translateBookmarkDrafts, translateLocation, translateTabs } from "./reference-transitions";
+import { translateBookmarkDrafts, translateLocation, translateSearch, translateTabs } from "./reference-transitions";
 import { privateSyncRequest } from "./private-sync-api";
 import { diagnostics, reportError } from "./diagnostics";
 import { reportBootPhase, reportFrontendReady } from "./startup-ready";
@@ -1095,7 +1095,10 @@ export default function App() {
           ...previous,
           tabs: Object.fromEntries(Object.entries(previous.tabs).map(([id, workspace]) => [
             id,
-            { ...workspace, bookmarkDrafts: translateBookmarkDrafts(workspace.bookmarkDrafts, transitions, previousRevision) },
+            {
+              ...translateSearch(workspace, transitions, previousRevision),
+              bookmarkDrafts: translateBookmarkDrafts(workspace.bookmarkDrafts, transitions, previousRevision),
+            },
           ])),
         }));
         if (pendingReaderOpen.current)

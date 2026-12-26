@@ -100,3 +100,18 @@ export function translateBookmarkDrafts<T>(
     return [translated === bookId ? key : JSON.stringify([translated, documentPath]), draft];
   }));
 }
+
+/** A tab's search scope and listed hits follow its archive to the installed edition. */
+export function translateSearch<T extends {
+  searchBooks: string[];
+  searchResults: { hits: { bookId: string }[] } | null;
+}>(workspace: T, transitions: readonly ReferenceTransition[], afterRevision: number): T {
+  const index = transitionIndex(transitions, afterRevision);
+  if (!index.size) return workspace;
+  const searchBooks = [...new Set(workspace.searchBooks.map((id) => translateBookId(index, id) ?? id))];
+  const searchResults = workspace.searchResults && {
+    ...workspace.searchResults,
+    hits: workspace.searchResults.hits.map((hit) => translateLocationWithIndex(index, hit)),
+  };
+  return { ...workspace, searchBooks, searchResults };
+}

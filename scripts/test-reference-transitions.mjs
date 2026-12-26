@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { translateBookmarkDrafts, translateLocation, translateTabs } from "../src/reference-transitions.ts";
+import { translateBookmarkDrafts, translateLocation, translateSearch, translateTabs } from "../src/reference-transitions.ts";
 
 const transition = (revision, fromBookId, toBookId) => ({
   revision, fromBookId, toBookId, transactionId: `tx-${revision}`,
@@ -70,4 +70,14 @@ test("unsaved bookmark draft keys follow cutover and rollback without changing d
   assert.equal(rollback[originalKey],draft);
   assert.equal(rollback[replacementKey],undefined);
   assert.equal(rollback[otherKey],unrelated);
+});
+
+test("a tab keeps searching its archive, and keeps its results, after an edition change", () => {
+  const transitions = [transition(1,"old","new")];
+  const hit = (bookId) => ({bookId,path:"A/Found",title:"Found",snippet:"",score:1});
+  const workspace = {query:"found",searchBooks:["old","other"],searchResults:{hits:[hit("old"),hit("other")],total:2}};
+  const moved = translateSearch(workspace,transitions,0);
+  assert.deepEqual(moved,{query:"found",searchBooks:["new","other"],searchResults:{hits:[hit("new"),hit("other")],total:2}});
+  assert.equal(translateSearch(moved,transitions,1),moved,"a transition is applied once");
+  assert.deepEqual(translateSearch({searchBooks:["old","new"],searchResults:null},transitions,0),{searchBooks:["new"],searchResults:null});
 });
