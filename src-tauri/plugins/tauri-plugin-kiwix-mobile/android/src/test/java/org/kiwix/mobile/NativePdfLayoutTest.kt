@@ -18,8 +18,12 @@ class NativePdfLayoutTest {
                     val tile = nativePdfTileHeight(viewport, pageHeight, pageOffset, height, top)
                     assertTrue(tile > 0)
                     val actualScroll = minOf(top, (height - viewport).coerceAtLeast(0))
-                    val drawOffset = nativePdfViewportOffset(top, actualScroll)
-                    repeat(tile) { rows.add(actualScroll + drawOffset + it) }
+                    // View.draw paints the visible rows at their place in the
+                    // document; the clip keeps those that land in the tile.
+                    val drawn = (actualScroll until actualScroll + viewport)
+                        .filter { it + nativePdfTileTranslation(top) in 0 until tile }
+                    assertEquals(tile, drawn.size)
+                    rows.addAll(drawn)
                     pageOffset += tile
                     if (pageOffset == pageHeight) { page += 1; pageOffset = 0 }
                 }

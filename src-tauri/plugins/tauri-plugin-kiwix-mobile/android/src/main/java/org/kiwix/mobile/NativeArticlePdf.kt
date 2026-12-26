@@ -343,7 +343,7 @@ class NativeArticlePdf private constructor(activity: Activity, private var invok
                 canvas.scale(scale, scale)
                 canvas.translate(0f, tileOffset.toFloat())
                 canvas.clipRect(0, 0, width, tileHeight)
-                canvas.translate(0f, -nativePdfViewportOffset(top, web.scrollY).toFloat())
+                canvas.translate(0f, nativePdfTileTranslation(top).toFloat())
                 web.draw(canvas)
                 trace("tile-drawn")
             } finally { canvas.restore() }

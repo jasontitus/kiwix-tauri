@@ -5,6 +5,7 @@ internal fun nativePdfPageHeight(width: Int): Int = ((width * 76989L + 52328 - 1
 internal fun nativePdfTileHeight(viewport: Int, pageHeight: Int, pageOffset: Int, documentHeight: Int, top: Int): Int =
     minOf(viewport, pageHeight - pageOffset, documentHeight - top)
 
-/** Android clamps the last scroll to documentHeight - viewportHeight. Draw only
- * the remaining part of that final viewport rather than duplicating its top. */
-internal fun nativePdfViewportOffset(top: Int, actualScroll: Int): Int = (top - actualScroll).coerceAtLeast(0)
+/** Moves document row [top] to the start of its tile. View.draw does not undo
+ * the scroll position: it paints a visible row at its place in the document, so
+ * this also holds when Android stops the last scroll short of [top]. */
+internal fun nativePdfTileTranslation(top: Int): Int = -top
