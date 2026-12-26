@@ -632,6 +632,45 @@ async fn collection_deletions_require_original_current_privacy_authority() {
 }
 
 #[tokio::test]
+async fn tracked_bookmarks_are_saved_once_per_article_from_any_section() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let save = |bookmark: Value| service.clone().dispatch("save_bookmark", json!({"bookmark":bookmark}));
+    let snapshot = || service.clone().dispatch("snapshot", json!({}));
+    // Before bookmarks are synchronized, a section keeps its own bookmark.
+    let whole = save(json!({"bookId":"book","path":"A/one","title":"One","note":"First note","tags":["keep"]})).await.unwrap();
+    let section = save(json!({"bookId":"book","path":"A/two#Section","title":"Two"})).await.unwrap();
+    let other = save(json!({"bookId":"book","path":"A/two#Other","title":"Two"})).await.unwrap();
+    assert_ne!(section["id"], other["id"]);
+    assert_eq!(snapshot().await.unwrap()["bookmarksByArticle"], false);
+    service.clone().dispatch("remove_bookmark", json!({"id":other["id"],"privacyGeneration":service.launch_generation()})).await.unwrap();
+
+    service.store.update(|state| {
+        state.reading_sync.enabled = true;
+        state.reading_sync.categories.bookmarks = true;
+        Ok(())
+    }).unwrap();
+    assert_eq!(snapshot().await.unwrap()["bookmarksByArticle"], true);
+    // A caller that does not know the bookmark must not empty its note or tags.
+    let saved = save(json!({"bookId":"book","path":"A/one#Section","title":"One","note":"","tags":[]})).await.unwrap();
+    assert_eq!((&saved["id"], &saved["path"]), (&whole["id"], &json!("A/one")));
+    assert_eq!((&saved["note"], &saved["tags"]), (&json!("First note"), &json!(["keep"])));
+    for number in 0..40 {
+        let note = format!("Note {number}");
+        let saved = save(json!({"bookId":"book","path":"A/one#Section","title":"One","note":note,"tags":["keep"]})).await.unwrap();
+        assert_eq!((&saved["id"], &saved["note"]), (&whole["id"], &json!(note)));
+    }
+    // Knowing it, the person can still empty both.
+    save(json!({"id":whole["id"],"bookId":"book","path":"A/one","title":"One","note":"","tags":[]})).await.unwrap();
+    let state = service.store.read().unwrap();
+    assert_eq!(state.bookmarks.len(), 2);
+    let one = state.bookmarks.iter().find(|b| json!(b.id) == whole["id"]).unwrap();
+    assert_eq!((one.note.as_str(), one.tags.len()), ("", 0));
+    assert!(crate::reading_data::conflicts(&state).is_empty());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn bookmark_note_edits_preserve_highlights_and_invalid_replacement_is_atomic() {
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();
@@ -6515,45 +6554,6 @@ async fn a_settled_file_does_not_note_the_monitored_folders_device() {
     service.shutdown().await.unwrap();
 }
 
-#[cfg(desktop)]
-#[tokio::test]
-async fn a_cancelled_monitored_import_is_retried_not_remembered_as_damaged() {
-    let profile = Profile::new();
-    let service = Service::new(profile.0.clone(), false, false).unwrap();
-    std::fs::create_dir_all(&profile.0).unwrap();
-    let cancelled = profile.0.join("cancelled.zim");
-    let damaged = profile.0.join("damaged.zim");
-    std::fs::copy(fixture(), &cancelled).unwrap();
-    std::fs::copy(fixture(), &damaged).unwrap();
-    service.record_watch_result(&json!({"books":[],"errors":[
-        {"path":cancelled.to_string_lossy(),"error":crate::imports::IMPORT_CANCELLED},
-        {"path":damaged.to_string_lossy(),"error":crate::archive::CORRUPT_ARCHIVE},
-    ]})).unwrap();
-    {
-        let failures = service.watch_failures.lock().unwrap();
-        assert!(!failures.should_skip(&cancelled));
-        assert!(failures.should_skip(&damaged));
-    }
-    service.shutdown().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_cancelled_intake_stays_pending_and_does_not_orphan_its_copy() {
-    let profile = Profile::new();
-    let service = Service::new(profile.0.clone(), false, false).unwrap();
-    // As `mobile_staging` lays it out: one fresh folder per native copy.
-    let staged = |name: &str| {
-        let attempt = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
-        std::fs::create_dir_all(&attempt).unwrap();
-        let copy = attempt.join(name);
-        std::fs::copy(fixture(), &copy).unwrap();
-        (attempt, copy)
-    };
-    let (attempt, copy) = staged("small.zim");
-    // The app went to the background during verification.
-    let cutover = ImportCutover::begin(service.as_ref());
-    let (paths, owned) = native_intake(&[&copy]);
-    let result = service
 /// Two monitored folders on this filesystem, each seen with its archives, and
 /// the first book of the first folder with reader storage and a pin.
 #[cfg(all(desktop, unix))]
@@ -6696,6 +6696,45 @@ fn path_of_book(service: &Service, book: &Book) -> Option<String> {
     service.store.book(&book.metadata.id).unwrap().map(|book| book.path)
 }
 
+#[cfg(desktop)]
+#[tokio::test]
+async fn a_cancelled_monitored_import_is_retried_not_remembered_as_damaged() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    std::fs::create_dir_all(&profile.0).unwrap();
+    let cancelled = profile.0.join("cancelled.zim");
+    let damaged = profile.0.join("damaged.zim");
+    std::fs::copy(fixture(), &cancelled).unwrap();
+    std::fs::copy(fixture(), &damaged).unwrap();
+    service.record_watch_result(&json!({"books":[],"errors":[
+        {"path":cancelled.to_string_lossy(),"error":crate::imports::IMPORT_CANCELLED},
+        {"path":damaged.to_string_lossy(),"error":crate::archive::CORRUPT_ARCHIVE},
+    ]})).unwrap();
+    {
+        let failures = service.watch_failures.lock().unwrap();
+        assert!(!failures.should_skip(&cancelled));
+        assert!(failures.should_skip(&damaged));
+    }
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_intake_stays_pending_and_does_not_orphan_its_copy() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    // As `mobile_staging` lays it out: one fresh folder per native copy.
+    let staged = |name: &str| {
+        let attempt = profile.0.join("archives/mobile-imports-v1").join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&attempt).unwrap();
+        let copy = attempt.join(name);
+        std::fs::copy(fixture(), &copy).unwrap();
+        (attempt, copy)
+    };
+    let (attempt, copy) = staged("small.zim");
+    // The app went to the background during verification.
+    let cutover = ImportCutover::begin(service.as_ref());
+    let (paths, owned) = native_intake(&[&copy]);
+    let result = service
         .admit_intake_batch(paths, owned, Some("native-incoming:suspended".into()), "main")
         .await
         .unwrap();

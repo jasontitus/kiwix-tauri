@@ -231,7 +231,7 @@ impl Service {
                 let mut startup_warnings = self.startup_warnings.lock().map_err(|_| "Startup warning state unavailable")?.clone();
                 startup_warnings.extend(self.store.current_load_notice()?);
                 Ok(
-                    json!({"books":books,"bookmarks":state.bookmarks,"history":state.history,"recentSearches":state.recent_searches,"tabs":state.tabs,"activeTab":state.active_tab,"activeSurface":active_surface,"sessionRestored":session_restored,"settings":state.settings,"sharing":sharing,"launchLocations":launch,"launchSearch":launch_search,"notifications":notifications,"privacyGeneration":generation,"privacyPolicyGeneration":self.privacy_policy_generation.load(Ordering::SeqCst),"referenceRevision":state.reference_revision,"referenceTransitions":state.reference_transitions,"startupWarnings":startup_warnings}),
+                    json!({"books":books,"bookmarks":state.bookmarks,"bookmarksByArticle":state.reading_sync.tracked_categories.bookmarks,"history":state.history,"recentSearches":state.recent_searches,"tabs":state.tabs,"activeTab":state.active_tab,"activeSurface":active_surface,"sessionRestored":session_restored,"settings":state.settings,"sharing":sharing,"launchLocations":launch,"launchSearch":launch_search,"notifications":notifications,"privacyGeneration":generation,"privacyPolicyGeneration":self.privacy_policy_generation.load(Ordering::SeqCst),"referenceRevision":state.reference_revision,"referenceTransitions":state.reference_transitions,"startupWarnings":startup_warnings}),
                 )
             }
             #[cfg(any(desktop, test))]
@@ -1155,6 +1155,17 @@ impl Service {
                             id.as_ref() == Some(&b.id) || (b.book_id == book_id && b.path == path)
                         })
                         .cloned();
+                    // Tracked bookmarks have one identity per article, whichever
+                    // section was open: capture folds a second one into the
+                    // first and leaves competing alternatives. Edit that one.
+                    let same_article = existing.is_none() && s.reading_sync.tracked_categories.bookmarks;
+                    if same_article {
+                        let article = crate::reading_data::canonical_article_identity(&book_id, &path);
+                        existing = s.bookmarks.iter()
+                            .find(|b| crate::reading_data::canonical_article_identity(&b.book_id, &b.path) == article)
+                            .cloned();
+                    }
+                    let same_article = same_article && existing.is_some();
                     if existing.is_none()
                         && highlight_change
                             .as_ref()
@@ -1187,7 +1198,7 @@ impl Service {
                             .map(|b| b.id.clone())
                             .unwrap_or_else(|| Uuid::new_v4().to_string()),
                         book_id: existing.as_ref().map(|bookmark| bookmark.book_id.clone()).unwrap_or(book_id),
-                        path: if annotation_edit {
+                        path: if annotation_edit || same_article {
                             existing
                                 .as_ref()
                                 .map(|bookmark| bookmark.path.clone())
@@ -1201,13 +1212,16 @@ impl Service {
                             _ => input
                                 .get("note")
                                 .and_then(Value::as_str)
+                                // The caller did not know the bookmark, so an
+                                // empty field is not a request to erase it.
+                                .filter(|note| !same_article || !note.is_empty())
                                 .map(str::to_owned)
                                 .or_else(|| existing.as_ref().map(|b| b.note.clone()))
                                 .unwrap_or_default(),
                         },
                         tags: match (annotation_edit, existing.as_ref()) {
                             (true, Some(bookmark)) => bookmark.tags.clone(),
-                            _ if input.get("tags").is_some() => strings(input, "tags")?,
+                            _ if input.get("tags").is_some_and(|tags| !same_article || tags.as_array().is_none_or(|tags| !tags.is_empty())) => strings(input, "tags")?,
                             _ => existing
                                 .as_ref()
                                 .map(|b| b.tags.clone())

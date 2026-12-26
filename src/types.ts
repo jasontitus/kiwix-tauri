@@ -241,6 +241,8 @@ export interface SharingStatus {
 export interface Snapshot {
   books: Book[];
   bookmarks: Bookmark[];
+  /** Bookmark sync has been used: one bookmark per article, not per section. */
+  bookmarksByArticle: boolean;
   history: HistoryEntry[];
   recentSearches: string[];
   tabs: Tab[];

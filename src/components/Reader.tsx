@@ -136,6 +136,8 @@ export type ReaderProps = {
   tab: Tab;
   books: Book[];
   bookmarks: Bookmark[];
+  /** Synchronized bookmarks are kept once per article, not once per section. */
+  bookmarksByArticle: boolean;
   settings: Settings;
   recentSearches: string[];
   privacyGeneration: number;
@@ -301,6 +303,22 @@ export function createReaderWorkspace(): ReaderWorkspace {
 }
 function bookmarkKey(tab: Pick<Tab, "bookId" | "path">): string {
   return JSON.stringify([tab.bookId, passageDocumentKey(tab.path)]);
+}
+/** The bookmark that a save from this location edits. Synchronized bookmarks
+ * have one identity per article, whichever section is open; otherwise each
+ * section keeps its own. The native save follows the same rule. */
+function savedBookmarkFor(
+  bookmarks: Bookmark[],
+  tab: Pick<Tab, "bookId" | "path">,
+  byArticle: boolean,
+): Bookmark | undefined {
+  const find = (section: (path: string) => string) => {
+    const key = bookmarkKey({ bookId: tab.bookId, path: section(tab.path) });
+    return bookmarks.find((item) =>
+      bookmarkKey({ bookId: item.bookId, path: section(item.path) }) === key);
+  };
+  return find((path) => path) ??
+    (byArticle ? find((path) => path.split("#", 1)[0]) : undefined);
 }
 type PassageAnchor = Pick<
   Highlight,
@@ -1421,8 +1439,8 @@ export default function Reader(props: ReaderProps) {
     [tab.bookId, tab.path],
   );
   const savedBookmark = useMemo(
-    () => bookmarks.find((item) => bookmarkKey(item) === draftKey),
-    [bookmarks, draftKey],
+    () => savedBookmarkFor(bookmarks, tab, props.bookmarksByArticle),
+    [bookmarks, draftKey, props.bookmarksByArticle],
   );
   const passages = useMemo(
     () => (passageDocument ? applicablePassages(bookmarks, passageDocument) : []),
@@ -2336,6 +2354,7 @@ export default function Reader(props: ReaderProps) {
       const registration = registerReaderStorage(node.contentWindow!, {
         origin: session.location.origin,
         bookId: session.location.bookId,
+        installationId: session.installationId,
         privacyGeneration: session.privacyGeneration,
         retirementUrl: session.location.retirementUrl,
         retirementProof: session.location.retirementProof,
@@ -2354,7 +2373,6 @@ export default function Reader(props: ReaderProps) {
         return;
       }
       const previousRegistration = storageRegistration.current;
-        installationId: session.installationId,
       storageRegistration.current = registration;
       frameNavigation.current = { node, frameId: session.frameId, session };
       previousRegistration?.();
@@ -4744,13 +4762,13 @@ export default function Reader(props: ReaderProps) {
     if (!current.bookId || latest.current.settings.readOnly) return;
     const key = bookmarkKey(current);
     const draft = latest.current.workspace.bookmarkDrafts[key];
-    const existing = latest.current.bookmarks.find(
-      (item) => bookmarkKey(item) === key,
+    const existing = savedBookmarkFor(
+      latest.current.bookmarks, current, latest.current.bookmarksByArticle,
     );
     const saved = await storeBookmark({
       ...(existing ? { id: existing.id } : {}),
       bookId: current.bookId,
-      path: current.path,
+      path: existing?.path ?? current.path,
       title:
         (draft?.title ?? existing?.title ?? current.title).trim() ||
         current.title,
@@ -4792,8 +4810,8 @@ export default function Reader(props: ReaderProps) {
     )
       return;
     const existing =
-      latest.current.bookmarks.find(
-        (item) => bookmarkKey(item) === bookmarkKey(current),
+      savedBookmarkFor(
+        latest.current.bookmarks, current, latest.current.bookmarksByArticle,
       ) ?? applicablePassages(latest.current.bookmarks, document)[0]?.bookmark;
     const highlight: Highlight = {
       id: crypto.randomUUID(),
@@ -4875,8 +4893,8 @@ export default function Reader(props: ReaderProps) {
   const removeBookmark = async () => {
     const current = tabRef.current;
     const key = bookmarkKey(current);
-    const saved = () => latest.current.bookmarks.find(
-      (item) => bookmarkKey(item) === key,
+    const saved = () => savedBookmarkFor(
+      latest.current.bookmarks, current, latest.current.bookmarksByArticle,
     );
     let existing = saved();
     if (!existing || latest.current.settings.readOnly || bookmarkWrite.current)

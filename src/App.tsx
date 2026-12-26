@@ -4012,6 +4012,7 @@ export default function App() {
                         }}
                         books={snapshot.books}
                         bookmarks={snapshot.bookmarks}
+                        bookmarksByArticle={snapshot.bookmarksByArticle}
                         settings={snapshot.settings}
                         recentSearches={snapshot.recentSearches}
                         privacyGeneration={snapshot.privacyGeneration}

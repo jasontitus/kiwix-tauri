@@ -3026,6 +3026,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/service/dispatch.rs | batch |  |
 | src-tauri/src/service/dispatch.rs | binding |  |
 | src-tauri/src/service/dispatch.rs | bookmark |  |
+| src-tauri/src/service/dispatch.rs | bookmarksByArticle |  |
 | src-tauri/src/service/dispatch.rs | cleanupSource |  |
 | src-tauri/src/service/dispatch.rs | corrections |  |
 | src-tauri/src/service/dispatch.rs | deleteFile |  |

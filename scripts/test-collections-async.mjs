@@ -170,7 +170,7 @@ for (const [name, item, answer, asks, removes] of [
     const asked = [], calls = [], busy = [];
     const context = vm.createContext({
       t: (key) => key, formatNumber: String,
-      tabRef: { current: {} }, bookmarkKey: () => "key", alive: { current: true }, bookmarkWrite: { current: false },
+      tabRef: { current: {} }, bookmarkKey: () => "key", savedBookmarkFor: (bookmarks) => bookmarks[0], alive: { current: true }, bookmarkWrite: { current: false },
       latest: { current: { bookmarks: [saved], settings: { readOnly: false }, workspace: { bookmarkDrafts: item.draft ? { key: item.draft } : {} }, onRefresh() {} } },
       capturePrivacyContext: () => ({ generation: 7 }), isPrivacyContextCurrent: () => true,
       confirmAction: async (message) => {
