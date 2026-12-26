@@ -167,7 +167,7 @@ Look up any text in the offline library from outside the app.
      - An external lookup **is not added to recent searches**: any web page can launch a `kiwix://` link. Only the user's own searches are recorded.
 2. **URL scheme: `kiwix://search?q=<text>`,** matching Android.
    - **Windows argument form:** the registered command is `"<exe>" --open-url "%1"`. The app accepts `--open-url` only when argv is exactly `[exe, --open-url, url]`, so a crafted URL cannot smuggle extra flags.
-   - **macOS:** `Info.plist` declares `kiwix` beside `zim`; `RunEvent::Opened` parses the URL and queues the search for the main shell when no window is ready. A URL arriving before the Service exists remains a follow-up.
+   - **macOS:** `Info.plist` declares `kiwix` beside `zim`; `RunEvent::Opened` parses the URL and queues the search for the main shell when no window is ready. A URL that starts the app arrives before the Service exists; it is kept and opened when setup has created the windows (not yet run on a Mac).
    - **Linux:** the main desktop entry declares `MimeType=<file type>;x-scheme-handler/kiwix;` and uses `Exec=… %U`; `parse_options` converts a bare `file://` URL to a path and a bare `kiwix://` URL to a search.
    - **Parsing:**
      - only `kiwix://search` with a single `q` parameter is accepted;

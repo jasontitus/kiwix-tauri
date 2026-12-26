@@ -891,6 +891,87 @@ fn ask_after_failed_quit(
     });
 }
 
+/// Files and links macOS handed over before the library was ready. The one that
+/// starts the app always arrives that early.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct EarlyUrls(std::sync::Mutex<Vec<url::Url>>);
+
+#[cfg(any(target_os = "macos", test))]
+impl EarlyUrls {
+    /// Everything to open now, oldest first: nothing until the library is ready.
+    fn admit(&self, urls: Vec<url::Url>, ready: bool) -> Vec<url::Url> {
+        let mut waiting = self.0.lock().unwrap_or_else(|error| error.into_inner());
+        waiting.extend(urls);
+        if ready { std::mem::take(&mut *waiting) } else { Vec::new() }
+    }
+}
+
+/// Opened URLs as archive paths, zim:// links and searches.
+#[cfg(any(target_os = "macos", test))]
+fn opened_items(urls: Vec<url::Url>) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut links = Vec::new();
+    let mut searches = Vec::new();
+    for url in urls {
+        match url.scheme() {
+            "file" => {
+                if let Ok(path) = url.to_file_path() {
+                    paths.push(path.to_string_lossy().into_owned());
+                }
+            }
+            "zim" => links.push(url.to_string()),
+            "kiwix" => {
+                if let Ok(query) = launch_search::parse_url(url.as_str()) {
+                    searches.push(query);
+                }
+            }
+            _ => {}
+        }
+    }
+    (paths, links, searches)
+}
+
+#[cfg(target_os = "macos")]
+fn open_urls(app: &tauri::AppHandle, service: Arc<Service>, urls: Vec<url::Url>) {
+    let (paths, links, searches) = opened_items(urls);
+    if !paths.is_empty() {
+        let service = service.clone();
+        let app = app.clone();
+        let generation = service.launch_generation();
+        tauri::async_runtime::spawn(async move {
+            // Open With grants the file but not its folder, which the
+            // sandbox build needs to read the archive.
+            request_folder_access(&app, &paths).await;
+            // Same report as a second launch (spawn_secondary_paths).
+            let outcome = open_paths(service.clone(), paths, None, true, Some(generation)).await;
+            report_launch_outcome(&app, &service, "Import archives", outcome);
+        });
+    }
+    if !links.is_empty() {
+        let service = service.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(error) = open_zim_links(service, links).await {
+                eprintln!("Opening zim:// link: {error}");
+            }
+        });
+    }
+    if !searches.is_empty() {
+        tauri::async_runtime::spawn(async move {
+            for query in searches {
+                // A cold-start URL can arrive before the main window
+                // exists. Queue it for the default shell instead of
+                // dropping it.
+                if let Err(error) = open_search(service.clone(), query.clone(), true, None).await {
+                    if let Err(queue_error) = open_search(service.clone(), query, false, None).await {
+                        eprintln!("Opening kiwix:// link: {error}; queueing it also failed: {queue_error}");
+                    }
+                }
+            }
+        });
+    }
+}
+
 #[cfg(target_os = "macos")]
 async fn open_zim_links(service: Arc<Service>, links: Vec<String>) -> Result<(), String> {
     if links.is_empty() {
@@ -1354,6 +1435,10 @@ fn run_application(options: Options) -> Result<(), String> {
     let pending_launches = Arc::new(std::sync::Mutex::new(Vec::<(Options, PathBuf)>::new()));
     #[cfg(not(unix))]
     let early_launches = pending_launches.clone();
+    #[cfg(target_os = "macos")]
+    let early_urls = Arc::new(EarlyUrls::default());
+    #[cfg(target_os = "macos")]
+    let launch_urls = early_urls.clone();
     let mut context = tauri::generate_context!();
     // Every window is created in setup so it can carry the navigation policy.
     // Archive content must never navigate the webview to a network origin.
@@ -1623,6 +1708,8 @@ fn run_application(options: Options) -> Result<(), String> {
             for (options, cwd) in pending {
                 spawn_secondary_paths(app.handle(), service.clone(), options, cwd);
             }
+            #[cfg(target_os = "macos")]
+            open_urls(app.handle(), service.clone(), launch_urls.admit(Vec::new(), true));
             // Accept only after the service and windows exist, so a forwarded
             // launch can be applied immediately; connections made during setup
             // wait in the listener backlog.
@@ -1704,64 +1791,10 @@ fn run_application(options: Options) -> Result<(), String> {
         }
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Opened { urls } => {
-            let mut paths = Vec::new();
-            let mut links = Vec::new();
-            let mut searches = Vec::new();
-            for url in urls {
-                match url.scheme() {
-                    "file" => {
-                        if let Ok(path) = url.to_file_path() {
-                            paths.push(path.to_string_lossy().into_owned());
-                        }
-                    }
-                    "zim" => links.push(url.to_string()),
-                    "kiwix" => {
-                        if let Ok(query) = launch_search::parse_url(url.as_str()) {
-                            searches.push(query);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(state) = app.try_state::<Arc<Service>>() {
-                let service = state.inner().clone();
-                if !paths.is_empty() {
-                    let service = service.clone();
-                    #[cfg(target_os = "macos")]
-                    let app = app.clone();
-                    let generation = service.launch_generation();
-                    tauri::async_runtime::spawn(async move {
-                        // Open With grants the file but not its folder, which the
-                        // sandbox build needs to read the archive.
-                        #[cfg(target_os = "macos")]
-                        request_folder_access(&app, &paths).await;
-                        // Same report as a second launch (spawn_secondary_paths).
-                        let outcome = open_paths(service.clone(), paths, None, true, Some(generation)).await;
-                        report_launch_outcome(&app, &service, "Import archives", outcome);
-                    });
-                }
-                if !links.is_empty() {
-                    let service = service.clone();
-                    tauri::async_runtime::spawn(async move {
-                        if let Err(error) = open_zim_links(service, links).await {
-                            eprintln!("Opening zim:// link: {error}");
-                        }
-                    });
-                }
-                if !searches.is_empty() {
-                    tauri::async_runtime::spawn(async move {
-                        for query in searches {
-                            // A cold-start URL can arrive before the main window
-                            // exists. Queue it for the default shell instead of
-                            // dropping it.
-                            if let Err(error) = open_search(service.clone(), query.clone(), true, None).await {
-                                if let Err(queue_error) = open_search(service.clone(), query, false, None).await {
-                                    eprintln!("Opening kiwix:// link: {error}; queueing it also failed: {queue_error}");
-                                }
-                            }
-                        }
-                    });
-                }
+            // macOS delivers what launched the app before setup has run.
+            let service = app.try_state::<Arc<Service>>().map(|state| state.inner().clone());
+            if let (urls, Some(service)) = (early_urls.admit(urls, service.is_some()), service) {
+                open_urls(app, service, urls);
             }
         }
         _ => {}
@@ -1799,6 +1832,25 @@ pub fn run() {
 #[cfg(all(test, desktop))]
 mod launch_tests {
     use super::*;
+
+    /// macOS hands over the file or link that starts the app before the library
+    /// is ready. It must be opened then, once, and before anything later.
+    #[test]
+    fn what_started_the_app_waits_for_the_library() {
+        let urls = |values: &[&str]| values.iter().map(|value| url::Url::parse(value).unwrap()).collect::<Vec<_>>();
+        let early = EarlyUrls::default();
+        assert!(early.admit(urls(&["file:///archives/a%20b.zim", "zim://id/C/Page"]), false).is_empty());
+        assert!(early.admit(urls(&["kiwix://search?q=moss"]), false).is_empty());
+        let (paths, links, searches) = opened_items(early.admit(Vec::new(), true));
+        #[cfg(unix)]
+        assert_eq!(paths, ["/archives/a b.zim"]);
+        #[cfg(not(unix))]
+        let _ = paths;
+        assert_eq!(links, ["zim://id/C/Page"]);
+        assert_eq!(searches, ["moss"]);
+        assert!(early.admit(Vec::new(), true).is_empty());
+        assert_eq!(early.admit(urls(&["zim://id/C/Later"]), true).len(), 1);
+    }
     use uuid::Uuid;
 
     #[test]
