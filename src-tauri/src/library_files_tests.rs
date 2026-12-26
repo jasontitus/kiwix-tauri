@@ -1480,6 +1480,45 @@ fn an_unpublished_copy_is_abandoned_with_its_owned_staging_and_journal() {
     assert!(Archive::open(Path::new(&book.path)).unwrap().check_integrity().unwrap());
 }
 
+/// FAT, exFAT and NTFS mounts report mount-derived bits, such as 0755, for a
+/// folder that was created as 0700. Only write access of others is a danger.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_finishes_through_a_staging_folder_that_others_may_only_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let (profile, source) = (Temp::new(), Temp::new());
+    let Some(target) = second_volume(&source) else {
+        eprintln!("skipped: no second volume is available");
+        return;
+    };
+    let (store, journals, mut journal, book) = interrupted_copy(&profile, &source, &target);
+    let staging = target.0.join(format!(".kiwix-move-{}", journal.id));
+    for mode in [0o775, 0o757, 0o777] {
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(finish_move(&store, &journals, &mut journal, &mut Vec::new()).is_err(), "{mode:o}");
+        assert!(Path::new(&book.path).is_file());
+    }
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    finish_move(&store, &journals, &mut journal, &mut Vec::new()).unwrap();
+    assert_eq!(directory_names(&target.0), ["download.zimaa", "download.zimab"]);
+    assert!(directory_names(&source.0).is_empty());
+    assert_eq!(store.read().unwrap().books[0].path, target.0.join("download.zimaa").to_string_lossy());
+
+    // An abandoned copy is cleaned up through the same folder.
+    let (profile, source, target) = (Temp::new(), Temp::new(), Temp::new());
+    let (store, journals, journal, _) = interrupted_copy(&profile, &source, &target);
+    let staging = target.0.join(format!(".kiwix-move-{}", journal.id));
+    std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(abandon_unpublished_copy(&store, &journals, &journal), Ok(true));
+    assert!(directory_names(&target.0).is_empty());
+
+    // Folders inside the profile keep the strict rule.
+    let inside = profile.dir();
+    private_child(&inside, "private", true).unwrap();
+    std::fs::set_permissions(profile.0.join("private"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(private_child(&inside, "private", false).is_err());
+}
+
 #[test]
 fn a_journal_is_never_abandoned_once_anything_of_the_move_exists() {
     // A published destination part: its copy identity was journaled.

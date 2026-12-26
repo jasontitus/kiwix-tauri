@@ -845,6 +845,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/library_files.rs | Journal is not bound to a managed library archive |  |
 | src-tauri/src/library_files.rs | Kiwix could not verify this archive, so no files were deleted. Remove it from your library instead |  |
 | src-tauri/src/library_files.rs | Kiwix could not verify this archive. Remove it from your library |  |
+| src-tauri/src/library_files.rs | Kiwix needs a folder beside the archive that belongs to your account and that other users cannot write to. Mount this drive so that only your account can write to it |  |
 | src-tauri/src/library_files.rs | Kiwix will not clean up files outside its own export folder |  |
 | src-tauri/src/library_files.rs | Library path no longer belongs to this migration; nothing was deleted |  |
 | src-tauri/src/library_files.rs | Managed archive removed during migration |  |

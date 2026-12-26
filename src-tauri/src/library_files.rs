@@ -263,15 +263,27 @@ fn create_private_directory(parent: &Directory, name: &str) -> std::io::Result<(
 }
 
 fn private_child(parent: &Directory, name: &str, create: bool) -> Result<Directory, String> {
+    owned_child(parent, name, create, 0o077)
+}
+/// A staging folder beside archives needs exclusive mutation, not secrecy: the
+/// archives next to it are as readable. FAT, exFAT and NTFS mounts report
+/// mount-derived bits such as 0755 for a folder created as 0700.
+fn staging_child(parent: &Directory, name: &str, create: bool) -> Result<Directory, String> {
+    owned_child(parent, name, create, 0o022)
+}
+fn owned_child(parent: &Directory, name: &str, create: bool, denied: u32) -> Result<Directory, String> {
     filename(name)?;
+    let mut created = false;
     if create {
         match create_private_directory(parent, name) {
-            Ok(()) => parent.sync()?,
+            Ok(()) => { created = true; parent.sync()? }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(err(e)),
         }
     }
     let dir = parent.dir.open_dir_nofollow(name).map_err(err)?;
+    #[cfg(not(unix))]
+    let _ = (created, denied);
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt as _;
@@ -281,10 +293,14 @@ fn private_child(parent: &Directory, name: &str, create: bool) -> Result<Directo
             .into_std_file()
             .metadata()
             .map_err(err)?;
-        if metadata.uid() != crate::fs_ext::effective_uid() || metadata.mode() & 0o077 != 0 {
-            return Err(
-                "Owned library operation directory must be private to this user (0700)".into(),
-            );
+        if metadata.uid() != crate::fs_ext::effective_uid() || metadata.mode() & denied != 0 {
+            // Do not leave the folder just made for this operation behind.
+            if created { let _ = parent.dir.remove_dir(name); }
+            return Err(if denied == 0o077 {
+                "Owned library operation directory must be private to this user (0700)".into()
+            } else {
+                "Kiwix needs a folder beside the archive that belongs to your account and that other users cannot write to. Mount this drive so that only your account can write to it".into()
+            });
         }
     }
     let identity = Identity::of(&dir.dir_metadata().map_err(err)?);
@@ -297,7 +313,7 @@ fn private_child(parent: &Directory, name: &str, create: bool) -> Result<Directo
 /// Re-open an owned private child that was released, adopting it only if it is
 /// still the directory whose identity was verified before the release.
 fn reopen_child(parent: &Directory, name: &str, identity: &Identity) -> Result<Directory, String> {
-    let child = private_child(parent, name, false)?;
+    let child = staging_child(parent, name, false)?;
     if &child.identity != identity {
         return Err(format!(
             "Owned operation directory was replaced; nothing was taken from {}",
@@ -977,7 +993,10 @@ fn delete_book_impl(
     create_private_directory(&source, &name).map_err(|err| format!(
         "Could not create archive deletion staging at {}: {err}", crate::storage::display_path(&source.path.join(&name))))?;
     source.sync()?;
-    let staging = private_child(&source, &name, false)?;
+    let staging = staging_child(&source, &name, false).inspect_err(|_| {
+        // Nothing was moved yet: do not leave the empty folder behind.
+        let _ = source.dir.remove_dir(&name);
+    })?;
     let staging_identity = staging.identity.clone();
     #[cfg_attr(not(windows), allow(unused_mut, reason = "only Windows releases the staging capability early"))]
     let mut staging_slot = Some(staging);
@@ -1448,8 +1467,8 @@ fn source_intact(journal: &Journal) -> bool {
 /// is unplugged, failed or was moved away, so nothing is cleared unless every
 /// source part is present with its recorded stamp.
 ///
-/// Ownership: the staging directory must be this user's private (0700) child
-/// carrying the identity the journal recorded when it was created. A finished
+/// Ownership: the staging directory must be this user's child, closed to
+/// writes by others and carrying the identity the journal recorded when it was created. A finished
 /// staged copy is removed only while it is still the recorded file (device,
 /// inode and size). An unfinished copy has no recorded identity of its own; as
 /// on a retry, it is owned only by sitting in that journal-bound directory.
@@ -1478,7 +1497,7 @@ fn clear_unpublished_copy(journal: &Journal) -> Result<bool, String> {
     if destination.absent(&staging_name)? {
         return Ok(true);
     }
-    let staging = private_child(&destination, &staging_name, false)?;
+    let staging = staging_child(&destination, &staging_name, false)?;
     match &journal.staging_identity {
         Some(identity) if identity == &staging.identity => {
             for part in &journal.parts {
@@ -1694,7 +1713,7 @@ fn finish_move_with_rename(
             cleanup_migration_sources(store, journals, journal, &source, &destination, proven)?;
             return journals.remove(&journal.id);
         }
-        let staging = private_child(
+        let staging = staging_child(
             &destination,
             &staging_name,
             journal.staging_identity.is_none(),
@@ -1901,7 +1920,7 @@ fn cleanup_migration_sources_with_rename(
             "Source cleanup staging directory disappeared; remaining files were preserved".into(),
         );
     }
-    let staging = private_child(
+    let staging = staging_child(
         source,
         &staging_name,
         journal.cleanup_staging_identity.is_none(),
