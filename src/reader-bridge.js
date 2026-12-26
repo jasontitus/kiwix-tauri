@@ -2656,6 +2656,12 @@
     dark: { background: "#171a1e", text: "#e8ebef", page: "#1f242a", raised: "#272d34", line: "#3c444e" },
   };
   const themeNames = Object.keys(themeSurfaces);
+  // Readable where an archive's own background is as light, or as dark, as the
+  // theme's text.
+  const themeContrastText = (name) => themeSurfaces[name === "dark" ? "light" : "dark"].text;
+  const themeHex = (value) => [1, 3, 5].map((index) => parseInt(value.slice(index, index + 2), 16));
+  const themeInks = Object.fromEntries(themeNames.map((name) => [name,
+    { text: themeHex(themeSurfaces[name].text), contrast: themeHex(themeContrastText(name)) }]));
   const themeExcluded = new Set([
     "IMG", "SVG", "VIDEO", "AUDIO", "IFRAME", "OBJECT", "EMBED", "CANVAS",
     "MAP", "SCRIPT", "STYLE", "LINK", "META", "INPUT", "SELECT", "TEXTAREA",
@@ -2706,7 +2712,7 @@
     const blocks = themeNames
       .map((name) => {
         const surface = themeSurfaces[name];
-        return `:root[data-kiwix-theme="${name}"]{--kiwix-theme-bg:${surface.background};--kiwix-theme-text:${surface.text};--kiwix-theme-page:${surface.page};--kiwix-theme-raised:${surface.raised};--kiwix-theme-line:${surface.line};}`;
+        return `:root[data-kiwix-theme="${name}"]{--kiwix-theme-bg:${surface.background};--kiwix-theme-text:${surface.text};--kiwix-theme-page:${surface.page};--kiwix-theme-raised:${surface.raised};--kiwix-theme-line:${surface.line};--kiwix-theme-contrast:${themeContrastText(name)};}`;
       })
       .join("");
     return (
@@ -2717,6 +2723,7 @@
       ':root[data-kiwix-theme] [data-kiwix-surface="page"]{background-color:var(--kiwix-theme-page)!important;}' +
       ':root[data-kiwix-theme] [data-kiwix-surface="raised"]{background-color:var(--kiwix-theme-raised)!important;}' +
       ":root[data-kiwix-theme] [data-kiwix-ink]{color:var(--kiwix-theme-text)!important;}" +
+      ":root[data-kiwix-theme] [data-kiwix-contrast]{color:var(--kiwix-theme-contrast)!important;}" +
       ":root[data-kiwix-theme] [data-kiwix-edge]{border-color:var(--kiwix-theme-line)!important;}"
     );
   }
@@ -2791,6 +2798,16 @@
       chroma: Math.max(red, green, blue) - Math.min(red, green, blue),
     };
   }
+  function themeContrast(left, right) {
+    const [low, high] = [left, right].map((color) => {
+      const [red, green, blue] = color.slice(0, 3).map((value) => {
+        const part = value / 255;
+        return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * red + 0.7152 * green + 0.0722 * blue + 0.05;
+    }).sort((a, b) => a - b);
+    return high / low;
+  }
   function inheritedThemeBackdrop(element) {
     for (let node = element.parentElement; node; node = node.parentElement) {
       const known = themeState.backdrop.get(node);
@@ -2814,6 +2831,7 @@
   function clearThemeElementMarks(element) {
     delete element.dataset.kiwixSurface;
     delete element.dataset.kiwixInk;
+    delete element.dataset.kiwixContrast;
     delete element.dataset.kiwixEdge;
   }
   // `getComputedStyle` forces style resolution, so reading and then writing one
@@ -2831,6 +2849,7 @@
         color: "",
         surface: "",
         ink: false,
+        contrast: false,
         borderTopColor: "",
         borderRightColor: "",
         borderBottomColor: "",
@@ -2852,7 +2871,9 @@
   function classifyThemeReading(reading) {
     const element = reading.element;
     const dark = themeState.theme === "dark";
-    let backdrop = inheritedThemeBackdrop(element);
+    // "contrast" is a preserved backdrop whose text got the contrast colour.
+    const inherited = inheritedThemeBackdrop(element);
+    let backdrop = inherited;
     let surface = "";
     const background = themeRgb(reading.backgroundColor);
     if (background && background[3] >= 0.99) {
@@ -2878,11 +2899,25 @@
       } else {
         backdrop = "preserved";
       }
-    } else if (reading.backgroundImage !== "none") {
+    } else if (reading.backgroundImage !== "none" && inherited !== "contrast") {
       backdrop = "preserved";
     }
     const ink = themeRgb(reading.color);
     let inkMark = false;
+    let contrastMark = false;
+    // Text without a colour of its own inherits the theme's, or the contrast
+    // colour of a box around it, whichever background the archive gave it here.
+    const { text: themeText, contrast: contrastText } = themeInks[themeState.theme];
+    const isColor = (color) => color.every((part, index) => part === ink?.[index]);
+    if (background && background[3] >= 0.99 &&
+        (isColor(themeText) || (inherited === "contrast" && isColor(contrastText)))) {
+      const contrast = themeContrast(background, themeText);
+      if (backdrop === "preserved" && contrast < 4.5 &&
+          themeContrast(background, contrastText) > contrast) {
+        contrastMark = true;
+        backdrop = "contrast";
+      } else if (inherited === "contrast") inkMark = true;
+    }
     if (ink && backdrop === "themed") {
       const tone = themeTone(ink);
       // Text over a preserved (coloured or image) backdrop keeps its colour.
@@ -2894,11 +2929,13 @@
     }
     reading.surface = surface;
     reading.ink = inkMark;
+    reading.contrast = contrastMark;
     themeState.backdrop.set(element, backdrop);
   }
   function writeThemeMarks(reading) {
     if (reading.surface) reading.element.dataset.kiwixSurface = reading.surface;
     if (reading.ink) reading.element.dataset.kiwixInk = "";
+    if (reading.contrast) reading.element.dataset.kiwixContrast = "";
   }
   // A default border colour is `currentColor`, so the archive-authored border
   // must be sampled after the ink mark has been applied, exactly as the
@@ -3133,7 +3170,7 @@
     themeState.queued = new WeakSet();
     themeState.backdrop = new WeakMap();
     for (const element of document.querySelectorAll(
-      "[data-kiwix-surface],[data-kiwix-ink],[data-kiwix-edge]",
+      "[data-kiwix-surface],[data-kiwix-ink],[data-kiwix-contrast],[data-kiwix-edge]",
     ))
       clearThemeElementMarks(element);
   }
