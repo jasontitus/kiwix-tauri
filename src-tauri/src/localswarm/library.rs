@@ -96,7 +96,7 @@ impl Sources {
     fn new(store: Arc<Store>, books: BTreeMap<String, Book>, session_id: String, peer_id: String, name: String,
         budget: Arc<RateBudget>, cancel: CancellationToken) -> Self {
         let inventory_books = books.values().map(|book| LibraryBook { id: book.metadata.id.clone(),
-            title: book.metadata.title.clone(), file_name: crate::sharing::download_name(&book.metadata.name, &book.metadata.id),
+            title: super::protocol::shared_title(&book.metadata.title, 4096), file_name: crate::sharing::download_name(&book.metadata.name, &book.metadata.id),
             size: book.metadata.size, archive_id: Some(book.metadata.id.clone()) }).collect();
         Self { store, books, session_id, peer_id, name, uploaded: AtomicU64::new(0), peers: AtomicUsize::new(0),
             budget, cancel, inventory_books }

@@ -242,6 +242,20 @@ impl MapDecision {
             state.reader_storage.remove(&old.installation_id);
             state.settings.sharing_book_ids.retain(|id| id != old_id);
             state.settings.remap_pinned_book(old_id, new_id);
+            if old_id != new_id {
+                if let Some(zoom) = state.settings.book_zoom.remove(old_id) {
+                    state.settings.book_zoom.insert(new_id.clone(), zoom);
+                }
+                state.remap_recent_searches(old_id, new_id);
+                // Open windows move their live tabs by this record. Without it
+                // they drop every tab of an archive that is gone.
+                let revision = state.reference_revision.checked_add(1).ok_or("Reference revision exhausted")?;
+                state.reference_revision = revision;
+                state.reference_transitions.push(crate::edition_updates::ReferenceTransition {
+                    revision, transaction_id: receipt.into(), from_book_id: old_id.clone(), to_book_id: new_id.clone(),
+                    from_installation_id: old.installation_id.clone(), to_installation_id: book.installation_id.clone(),
+                });
+            }
         } else {
             state.books.push(book.clone());
         }

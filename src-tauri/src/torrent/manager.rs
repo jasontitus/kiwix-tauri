@@ -287,6 +287,7 @@ impl TorrentManager {
             inner: Arc::new(Inner {
                 folder,
                 store,
+                web_seed_throttle: web_seed::Throttle::new(state.download_limit),
                 state: Mutex::new(state),
                 runtimes: Mutex::new(HashMap::new()),
                 retirement_failures: Mutex::new(HashMap::new()),
@@ -360,6 +361,9 @@ impl TorrentManager {
         if !directory.is_dir() {
             return Err("Choose an existing download directory".into());
         }
+        // The finished files can only be put in a private folder. Say so now,
+        // not after everything has been downloaded.
+        open_publication_directory(&directory)?;
         let suffix = Uuid::new_v4().to_string();
         let staging = directory.join(format!(".kiwix-torrent-{suffix}"));
         #[cfg_attr(not(unix), allow(unused_mut, reason = "the builder is only configured with a Unix mode"))]
@@ -956,6 +960,7 @@ impl TorrentManager {
             s.upload_limit = upload;
             Ok(())
         })?;
+        self.inner.web_seed_throttle.set(download);
         if let Some(engine) = self.engine_cell()?.get() {
             engine.ratelimits.set_download_bps(config.download_bps);
             engine.ratelimits.set_upload_bps(config.upload_bps);
@@ -2018,7 +2023,7 @@ impl TorrentManager {
                                 .then(|| ((total - downloaded) as f64 / speed).ceil() as u64);
                         }
                     }
-                }).await;
+                }, &self.inner.web_seed_throttle).await;
                 if let Ok(mut state) = self.inner.state.lock() {
                     if let Some(record) = state.jobs.iter_mut().find(|record| record.job.id == id) {
                         record.job.speed = 0.0;

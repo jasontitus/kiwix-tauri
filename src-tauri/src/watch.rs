@@ -12,7 +12,10 @@
 //! an event, and when the watcher thread has already stopped.
 #![forbid(unsafe_code)]
 use crate::store::Store;
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{
+    event::{AccessKind, AccessMode},
+    Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
+};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -504,6 +507,12 @@ impl Worker {
     }
 
     fn observe_event(&mut self, event: &Event, now: Instant) {
+        // inotify also reports opening and reading, which change nothing. The
+        // listing of a settled directory opens it, so an answer to that would
+        // list it again, and so on. A writer that is done does count.
+        if matches!(&event.kind, EventKind::Access(kind) if *kind != AccessKind::Close(AccessMode::Write)) {
+            return;
+        }
         for path in &event.paths {
             let Some(directory) = self
                 .watched
@@ -822,6 +831,45 @@ mod tests {
         failures.record(&first);
         assert!(!failures.should_skip(&first));
         let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn listing_a_watched_folder_is_not_activity_in_it() {
+        let root = std::env::temp_dir().join(format!("kiwix-watch-listing-{}", uuid::Uuid::new_v4()));
+        let monitored = root.join("archives");
+        std::fs::create_dir_all(&monitored).unwrap();
+        let monitored = monitored.canonicalize().unwrap();
+        std::fs::write(monitored.join("a.zim"), b"archive").unwrap();
+        let store = Arc::new(Store::new(root.join("profile")).unwrap());
+        store.update(|state| {
+            state.settings.monitor_directories = vec![monitored.to_string_lossy().into_owned()];
+            Ok(())
+        }).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let mut worker = Worker::new(store, tx, Default::default(), Default::default());
+        worker.configure();
+        assert_eq!(worker.watched, std::slice::from_ref(&monitored));
+        let mut active = |action: &dyn Fn()| {
+            worker.state = SettleState::default();
+            action();
+            // inotify delivers from its own thread; an event arrives well within this.
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while worker.state.directories.is_empty() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+                worker.drain_events();
+            }
+            !worker.state.directories.is_empty()
+        };
+        // Swallow what configuring and the setup above left behind.
+        active(&|| {});
+        assert!(!active(&|| {
+            assert_eq!(std::fs::read_dir(&monitored).unwrap().count(), 1);
+            std::fs::read(monitored.join("a.zim")).unwrap();
+        }));
+        assert!(active(&|| std::fs::write(monitored.join("b.zim"), b"another").unwrap()));
+        drop(worker);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

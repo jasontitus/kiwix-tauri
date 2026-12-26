@@ -326,6 +326,8 @@ export default function UpdatesSettings({ currentVersion, onError }: Props) {
             </div>
           ) : (
             status.lastChecked &&
+            !status.lastError &&
+            !status.lastAvailableVersion &&
             !checking && (
               <p className="muted">{t("You have the latest version.")}</p>
             )

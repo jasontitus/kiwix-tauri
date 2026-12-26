@@ -1987,8 +1987,11 @@ impl SourceSet {
         }
         retained.unchanged()?;
         if retained.identity()? != identity { return Err("Archive changed while preparing LocalSwarm offer".into()); }
+        // The name is only shown. An archive without a title is offered by file name.
+        let name = Some(protocol::shared_title(&book.metadata.title, 1024)).filter(|name| !name.is_empty())
+            .unwrap_or_else(|| crate::sharing::download_name(&book.metadata.name, &book.metadata.id));
         let mut manifest = Manifest { zim: None, protocol_version: 1, swarm_id: String::new(),
-            name: book.metadata.title.clone(), total_bytes: total, chunk_size_bytes: chunk_size,
+            name, total_bytes: total, chunk_size_bytes: chunk_size,
             chunk_hash_algo: "sha256".into(), files: entries, chunk_hashes: hashes };
         manifest.swarm_id = manifest.content_address();
         supported(&manifest)?;

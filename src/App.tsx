@@ -63,10 +63,10 @@ import {
   retireReaderStorageGeneration,
   retireReaderStorageInstallations,
 } from "./reader-storage";
-import type { Book, DownloadAdmission, DownloadJob, DownloadNotificationAction, DownloadTarget, ImportResult, MapJob, Snapshot, Tab, TabLocation } from "./types";
+import type { Book, DownloadAdmission, DownloadJob, DownloadNotificationAction, DownloadTarget, HistoryEntry, ImportResult, MapJob, Snapshot, Tab, TabLocation } from "./types";
 import { downloadStatusDecision, readyDownloadBooks } from "./download-state";
 import { insertTab, removeReopened } from "./tab-stack";
-import { translateBookmarkDrafts, translateLocation, translateTabs } from "./reference-transitions";
+import { translateBookmarkDrafts, translateLocation, translateSearch, translateTabs } from "./reference-transitions";
 import { privateSyncRequest } from "./private-sync-api";
 import { diagnostics, reportError } from "./diagnostics";
 import { reportBootPhase, reportFrontendReady } from "./startup-ready";
@@ -1095,7 +1095,10 @@ export default function App() {
           ...previous,
           tabs: Object.fromEntries(Object.entries(previous.tabs).map(([id, workspace]) => [
             id,
-            { ...workspace, bookmarkDrafts: translateBookmarkDrafts(workspace.bookmarkDrafts, transitions, previousRevision) },
+            {
+              ...translateSearch(workspace, transitions, previousRevision),
+              bookmarkDrafts: translateBookmarkDrafts(workspace.bookmarkDrafts, transitions, previousRevision),
+            },
           ])),
         }));
         if (pendingReaderOpen.current)
@@ -1606,6 +1609,26 @@ export default function App() {
     },
     [appendTab],
   );
+  // Scrolling updates a stored visit without a library broadcast, so a history
+  // list can hold an old position. The new tab records a visit of its own: an
+  // old position would replace the correct one.
+  const openVisit = useCallback(async (visit: HistoryEntry) => {
+    const privacy = capturePrivacyContext();
+    if (!privacy) return;
+    const same = (location: { bookId: string | null; path: string }) =>
+      location.bookId === visit.bookId && location.path === visit.path;
+    readerScrollFlush.current?.();
+    const session = latestSession.current;
+    const reading = session.activeSurface === "reader"
+      ? session.tabs.find((tab) => tab.id === session.activeTab && same(tab)) : undefined;
+    let scroll = reading?.scroll;
+    if (scroll === undefined) {
+      const history = await api<Snapshot>("snapshot").then((data) => data.history, () => []);
+      if (!isPrivacyPolicyContextCurrent(privacy)) return;
+      scroll = (history.find((entry) => entry.id === visit.id) ?? history.find(same) ?? visit).scroll;
+    }
+    open({ bookId: visit.bookId, path: visit.path, title: visit.title, scroll });
+  }, [open]);
   const openExternalSelection = useCallback((book: Book, privacy: PrivacyContext) => {
     if (!isPrivacyPolicyContextCurrent(privacy)) return;
     mobileExternalSelection.current = { book, privacy };
@@ -3971,6 +3994,7 @@ export default function App() {
                     bookmarks={snapshot.bookmarks}
                     history={snapshot.history}
                     onOpen={open}
+                    onOpenVisit={openVisit}
                     onRefresh={refresh}
                     onError={onError}
                   />
@@ -4166,6 +4190,7 @@ export default function App() {
               history={snapshot.history}
               onSelectTab={selectTab}
               onOpen={open}
+              onOpenVisit={openVisit}
               onFullSearch={(query) => {
                 requestLibrarySearch(query);
                 setGlobalSearch(false);

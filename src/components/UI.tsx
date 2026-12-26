@@ -7,6 +7,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -429,6 +430,16 @@ export function PagedResults<T>({ items, criteria, label, className, children }:
   </>;
 }
 
+/** Whether a pointer event on a `<dialog>` hit its backdrop. The dialog's own
+ * padding has the same target, so the position decides. A dialog closes only
+ * when the press hit the backdrop too: a text selection may end outside. */
+export function isOnBackdrop(event: ReactMouseEvent<HTMLDialogElement>): boolean {
+  if (event.target !== event.currentTarget) return false;
+  const bounds = event.currentTarget.getBoundingClientRect();
+  return event.clientX < bounds.left || event.clientX > bounds.right ||
+    event.clientY < bounds.top || event.clientY > bounds.bottom;
+}
+
 export function Modal({
   title,
   children,
@@ -457,6 +468,7 @@ export function Modal({
   presentation?: "panel" | "confirmation";
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pressed = useRef(false);
   const id = useId();
   useLayoutEffect(() => {
     const dialog = ref.current;
@@ -486,8 +498,9 @@ export function Modal({
         e.preventDefault();
         onClose();
       }}
+      onPointerDown={(e) => { pressed.current = isOnBackdrop(e); }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (pressed.current && isOnBackdrop(e)) onClose();
       }}
     >
       <header className="modal-heading">

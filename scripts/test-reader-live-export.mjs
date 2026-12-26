@@ -48,6 +48,7 @@ class Element {
   toggleAttribute(name, enabled) { if (enabled) this.setAttribute(name, ""); else this.removeAttribute(name); }
   appendChild(child) { this.childNodes.push(child); child.parentElement = this; return child; }
   cloneNode() { const clone = new Element(this.tagName); clone.attrs = new Map(this.attrs); return clone; }
+  getClientRects() { return [{ width: 300, height: 150 }]; }
   querySelector(tag) {
     for (const child of this.childNodes) {
       if (child.localName === tag) return child;
@@ -95,7 +96,9 @@ function reader() {
     fetch: async (url, options) => {
       assert.equal(new URL(url).origin, "http://archive.localhost");
       assert.equal(options.credentials, "omit");
-      assert.equal(options.redirect, "error");
+      // Redirect entries are followed, but only inside the archive.
+      assert.equal(options.mode, "same-origin");
+      assert.equal(options.redirect, "follow");
       fetched.push(url);
       return new Response(new Uint8Array([1, 2, 3]), { headers: { "content-type": "image/png" } });
     },
@@ -175,6 +178,26 @@ test("live export captures current form/details/canvas state and self-contained 
   assert.doesNotMatch(html, /<script|onclick|malicious\(\)|http:\/\/archive/);
 });
 
+test("frames that show nothing do not stop the export", async () => {
+  const frame = reader();
+  const hidden = embedded(frame);
+  hidden.element.styles.display = "none";
+  hidden.element.getClientRects = () => [];
+  const empty = embedded(frame);
+  empty.document.defaultView.innerHeight = 0;
+  empty.element.getClientRects = () => [{ width: 320, height: 0 }];
+  const foreign = frame.body.appendChild(new Element("iframe", { getClientRects: () => [] }));
+  foreign.styles.display = "none";
+  frame.body.appendChild(new Element("p", { textContent: "Article" }));
+  const result = await frame.capture();
+  assert.equal(result.error, undefined);
+  assert.match(result.snapshot.html, /Article/);
+
+  const huge = reader();
+  embedded(huge).document.defaultView.innerWidth = 20000;
+  assert.match((await huge.capture()).error, /too large/);
+});
+
 test("live export refuses inaccessible external resources and frame documents without original-content fallback", async () => {
   for (const tag of ["iframe", "object", "img"]) {
     const frame = reader();
@@ -198,6 +221,31 @@ test("live export rejects obsolete request identity and drops results after navi
   };
   await frame.capture();
   assert.equal(frame.messages.length, 0);
+});
+
+test("an inline SVG with quotes in its address stays a working background", async () => {
+  const frame = reader();
+  const svg = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0(1)$&"/></svg>`;
+  const paragraph = frame.body.appendChild(new Element("p", { textContent: "Icon" }));
+  // As a browser serializes the computed value.
+  paragraph.styles["background-image"] = `url("${svg.replaceAll('"', '\\"')}"), url("/a\\20 b.png")`;
+  const result = await frame.capture();
+  assert.equal(result.error, undefined);
+  assert.deepEqual(frame.fetched, ["http://archive.localhost/a%20b.png"]);
+  const css = result.snapshot.html.replaceAll("\\3c ", "<");
+  assert.ok(css.includes(`background-image:url("${svg.replaceAll('"', "%22")}"), url("data:image/png;base64,AQID")`), css);
+});
+
+test("a fragment address cannot end its quotes early", async () => {
+  const frame = reader();
+  const paragraph = frame.body.appendChild(new Element("p", { textContent: "Clip" }));
+  // The address is "#a\\", so the browser writes the backslash as two.
+  paragraph.styles["clip-path"] = String.raw`url("#a\\")`;
+  paragraph.styles["mask-image"] = String.raw`url("#$&\"b")`;
+  const result = await frame.capture();
+  assert.equal(result.error, undefined);
+  assert.match(result.snapshot.html, /clip-path:url\("#[\w-]+-a%5C"\);/);
+  assert.match(result.snapshot.html, /mask-image:url\("#[\w-]+-\$&%22b"\);/);
 });
 
 test("live export cancels a resource stream before it exceeds the capture budget", async () => {

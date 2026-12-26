@@ -39,7 +39,7 @@ test("archive dialogs and editors recover without losing the current interaction
       bookmarks: [{ id: "bookmark", bookId: "installed", path: "Example", title: "Saved example", note: "",
         tags: ["one", "two"], highlights: [{ id: "highlight", documentPath: "Example", exact: "Chlorophyll absorbs light", prefix: "", suffix: "",
           start: 0, end: 25, comment: "photosynthesis" }], createdAt: "2026-01-01" }],
-      history: [], recentSearches: [], tabs: [], launchLocations: [], referenceTransitions: [],
+      history: [{ id: "visit", bookId: "installed", path: "Long", title: "Long article", visitedAt: "2026-01-02", scroll: 0 }], recentSearches: [], tabs: [], launchLocations: [], referenceTransitions: [],
       privacyGeneration: 1, privacyPolicyGeneration: 1, referenceRevision: 0,
       notifications: { available: false }, sharing: { running: false, books: [], bookIds: [] },
       settings: {
@@ -55,6 +55,8 @@ test("archive dialogs and editors recover without losing the current interaction
     }] };
     const original = window.fetch.bind(window);
     window.calls = [];
+    // The store's position moves on without a broadcast to the shell.
+    window.scrollVisit = (scroll) => { snapshot.history[0].scroll = scroll; };
     window.fetch = async (url, options) => {
       const target = new URL(url, location.href);
       if (target.origin !== location.origin) throw new Error("Unexpected external request");
@@ -137,6 +139,24 @@ test("archive dialogs and editors recover without losing the current interaction
   await page.keyboard.press("Backspace");
   assert.equal(await page.$eval(tags, (node) => node.value), "one");
   await page.type(tags, ", three, one");
+  // Only a press and a release on the backdrop close the editor: neither a
+  // selection that ends outside nor a click on the dialog's own padding does.
+  const [field, edge] = await page.evaluate((selector) => [selector, "dialog[open]"].map((target) => {
+    const { left, top, width, height } = document.querySelector(target).getBoundingClientRect();
+    return { left, top, width, height };
+  }), tags);
+  const outside = [edge.left - 40, edge.top + edge.height / 2];
+  await page.mouse.move(field.left + field.width / 2, field.top + field.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(...outside, { steps: 4 });
+  await page.mouse.up();
+  await page.mouse.click(edge.left + 6, edge.top + edge.height / 2);
+  assert.equal(await page.$eval(tags, (node) => node.value), "one, three, one");
+  await page.mouse.click(...outside);
+  await page.waitForFunction(() => !document.querySelector("dialog[open]"));
+  await button(".reading-card", "Edit note and tags");
+  await page.click(tags, { count: 3 });
+  await page.type(tags, "one, three, one");
   await button("dialog[open]", "Save changes");
   assert.deepEqual((await calls("save_bookmark"))[0]?.args.bookmark.tags, ["one", "three"]);
 
@@ -174,5 +194,28 @@ test("archive dialogs and editors recover without losing the current interaction
   await button("dialog[open]", "Get map");
   await visibleText("dialog[open] [role=alert]", "Fixture preparation rejected");
   assert.equal((await calls("map_start")).length, 0);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector("dialog[open]"));
+
+  // An article opens from the history where it was left, not where the list
+  // last saw it.
+  const lastSavedScrolls = (scrolls) => page.waitForFunction((expected) =>
+    JSON.stringify(window.calls.filter((call) => call.command === "save_session").at(-1)?.args.tabs.map((tab) => tab.scroll)) === expected,
+  {}, JSON.stringify(scrolls));
+  await pane("Library", "Library");
+  await page.click('main button[aria-label="Library actions"]');
+  await button("dialog[open]", "Recently read");
+  await visibleText(".history-item", "Long article");
+  await page.evaluate(() => window.scrollVisit(640));
+  await button(".history-item", "Long article");
+  await lastSavedScrolls([640]);
+  await pane("Library", "Library");
+  await page.evaluate(() => window.scrollVisit(1280));
+  await page.click("button.global-search");
+  await page.type(".unified-search input[type=search]", "Long");
+  await page.waitForSelector(".unified-search .unified-result");
+  await page.evaluate(() => [...document.querySelectorAll(".unified-search section")]
+    .find((section) => section.querySelector("h3").textContent.includes("Recently read")).querySelector(".unified-result").click());
+  await lastSavedScrolls([640, 1280]);
   assert.deepEqual(pageErrors, []);
 });

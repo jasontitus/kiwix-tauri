@@ -469,9 +469,12 @@ impl Service {
                     .unwrap_or(true);
                 let service = self.clone();
                 blocking(move || {
-                    let mut paths = Vec::new();
-                    scan(&root, recursive, &mut paths)?;
-                    service.import_paths(paths, cfg!(mobile))
+                    let (mut paths, mut unreadable) = (Vec::new(), Vec::new());
+                    scan(&root, recursive, &mut paths, &mut unreadable)
+                        .map_err(|error| format!("Scanning {}: {error}", root.display()))?;
+                    let mut result = service.import_paths(paths, cfg!(mobile))?;
+                    if let Some(errors) = result["errors"].as_array_mut() { errors.append(&mut unreadable); }
+                    Ok(result)
                 })
                 .await
             }
@@ -1100,6 +1103,7 @@ impl Service {
                     });
                     Ok(())
                 })?;
+                self.notify_library_changed();
                 Ok(Value::Null)
             }
             "clear_history" => {
@@ -1111,6 +1115,7 @@ impl Service {
                     s.recent_searches.clear();
                     Ok(())
                 })?;
+                self.notify_library_changed();
                 Ok(Value::Null)
             }
             "export_history" => {
@@ -1238,6 +1243,7 @@ impl Service {
                     s.bookmarks.push(bookmark.clone());
                     Ok(bookmark)
                 })?;
+                self.notify_library_changed();
                 value(bookmark)
             }
             "remove_bookmark" => {
@@ -1249,6 +1255,7 @@ impl Service {
                     s.bookmarks.retain(|b| b.id != id);
                     Ok(())
                 })?;
+                self.notify_library_changed();
                 Ok(Value::Null)
             }
             "export_bookmarks" => {
@@ -1267,7 +1274,9 @@ impl Service {
                 }
                 let _window = self.active_window_guard(&label)?;
                 let input = text(&args, "text")?;
-                value(self.store.update(|s| store::import_bookmarks(input, s))?)
+                let imported = self.store.update(|s| store::import_bookmarks(input, s))?;
+                self.notify_library_changed();
+                value(imported)
             }
             "migrate_library" => {
                 if args.get("privacyGeneration").is_some() {

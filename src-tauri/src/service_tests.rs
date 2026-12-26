@@ -466,6 +466,35 @@ async fn remove_recent_resource_preserves_distinct_routes_and_rejects_stale_auth
     restored.shutdown().await.unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn adding_a_folder_skips_and_reports_a_subfolder_that_cannot_be_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = Profile::new();
+    let service = Service::new(profile.0.join("profile"), false, false).unwrap();
+    let drive = profile.0.join("drive");
+    let locked = drive.join("a/lost+found");
+    std::fs::create_dir_all(&locked).unwrap();
+    std::fs::create_dir_all(drive.join("z")).unwrap();
+    for name in ["one.zim", "a/two.zim", "z/three.zim"] { std::fs::copy(fixture(), drive.join(name)).unwrap(); }
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root may list it anyway; then there is nothing to skip.
+    let readable = std::fs::read_dir(&locked).is_ok();
+    let result = service.clone().dispatch("scan_folder", json!({"path":drive.to_string_lossy(),"recursive":true})).await.unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let errors = result["errors"].as_array().unwrap();
+    assert_eq!(service.store.read().unwrap().books.len(), 1);
+    // The fixture is one archive three times: two copies are refused as such.
+    assert_eq!(errors.iter().filter(|error| error["path"].as_str().unwrap().ends_with(".zim")).count(), 2, "{result}");
+    if !readable {
+        let error = errors.iter().find(|error| error["path"] == json!(locked.to_string_lossy())).unwrap();
+        assert!(error["error"].as_str().unwrap().contains("ermission denied"), "{error}");
+    }
+    assert!(service.clone().dispatch("scan_folder", json!({"path":drive.join("missing").to_string_lossy()}))
+        .await.unwrap_err().starts_with("Scanning "));
+    service.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn recent_searches_are_scoped_by_book() {
     let profile = Profile::new();
@@ -508,6 +537,11 @@ async fn recent_searches_are_scoped_by_book() {
         restored.store.read().unwrap().recent_searches,
         [format!("{one}\u{1f}beta")],
     );
+    // The search inside an archive that is not in the library is dropped, but
+    // it is no reason to call the profile damaged and keep a copy of it.
+    assert!(restored.store.load_warnings().is_empty(), "{:?}", restored.store.load_warnings());
+    assert!(!std::fs::read_dir(&profile.0).unwrap().any(|entry|
+        entry.unwrap().file_name().to_string_lossy().contains("skipped")));
     restored.shutdown().await.unwrap();
 }
 
@@ -628,6 +662,41 @@ async fn collection_deletions_require_original_current_privacy_authority() {
     assert_eq!(serde_json::to_value(service.store.read().unwrap().history).unwrap(), original_history);
     service.clone().dispatch("clear_history", json!({"privacyGeneration":generation})).await.unwrap();
     assert!(service.store.read().unwrap().history.is_empty());
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn reading_list_and_history_changes_are_announced_to_the_other_windows() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let announced = || service.library_changes.load(std::sync::atomic::Ordering::Relaxed);
+    let generation = service.launch_generation();
+    let visit = |title: &str| json!({
+        "privacyGeneration":generation, "bookId":"book", "path":format!("A/{title}"), "title":title, "scroll":0, "create":true,
+    });
+    let saved = service.clone().dispatch("save_bookmark", json!({"bookmark":{
+        "bookId":"book", "path":"A/one", "title":"One", "note":"Note", "tags":["tag"],
+    }})).await.unwrap();
+    assert_eq!(announced(), 1);
+    // A window that knows only an older note keeps the newer one by leaving it out.
+    let tagged = service.clone().dispatch("save_bookmark", json!({"bookmark":{
+        "id":saved["id"], "bookId":"book", "path":"A/one", "tags":["other"],
+    }})).await.unwrap();
+    assert_eq!((&tagged["title"], &tagged["note"], &tagged["tags"]), (&json!("One"), &json!("Note"), &json!(["other"])));
+    assert_eq!(announced(), 2);
+    let export = service.clone().dispatch("export_bookmarks", json!({})).await.unwrap();
+    service.clone().dispatch("remove_bookmark", json!({"id":saved["id"],"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 3);
+    service.clone().dispatch("import_bookmarks", json!({"text":export,"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 4);
+    service.clone().dispatch("record_visit", visit("one")).await.unwrap();
+    service.clone().dispatch("record_visit", visit("two")).await.unwrap();
+    assert_eq!(announced(), 6);
+    let id = service.store.read().unwrap().history[0].id.clone();
+    service.clone().dispatch("remove_history_entry", json!({"id":id,"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 7);
+    service.clone().dispatch("clear_history", json!({"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 8);
     service.shutdown().await.unwrap();
 }
 
@@ -4140,6 +4209,7 @@ async fn explicit_map_replacement_verifies_before_switch_and_retires_old_reader_
         std::fs::write(&new_path, &bytes).unwrap();
         let new = load_book(new_path.to_str().unwrap(), true, true).unwrap();
         service.store.update(|state| {
+            state.settings.book_zoom.insert(old.metadata.id.clone(), 1.5);
             state.bookmarks.push(serde_json::from_value(json!({
                 "bookId":old.metadata.id,"path":"index.html","title":"Map bookmark"
             })).unwrap());
@@ -4177,6 +4247,7 @@ async fn explicit_map_replacement_verifies_before_switch_and_retires_old_reader_
         assert_eq!(state.books[0].metadata.id, new.metadata.id);
         assert_ne!(state.books[0].installation_id, old.installation_id);
         assert_eq!(state.books[0].added_at, old.added_at);
+        assert_eq!(state.settings.book_zoom, HashMap::from([(new.metadata.id.clone(), 1.5)]));
         assert_eq!(state.bookmarks[0].book_id, new.metadata.id);
         assert_eq!(state.history[0].book_id, new.metadata.id);
         assert_eq!(state.tabs[0].book_id.as_deref(), Some(new.metadata.id.as_str()));
@@ -4185,6 +4256,15 @@ async fn explicit_map_replacement_verifies_before_switch_and_retires_old_reader_
         assert!(!state.reader_storage.contains_key(&old.installation_id));
         assert!(!state.settings.sharing_book_ids.contains(&old.metadata.id));
         assert!(state.consumed_acquisitions.contains(&receipt));
+        // A window that still shows the old map finds where its tabs went, and
+        // a session it saves before that is moved as well.
+        assert_eq!(state.reference_transitions.len(), usize::from(new_version));
+        let mut live = [tab("live", &old.metadata.id)];
+        state.translate_reference_tabs(&mut live, 0).unwrap();
+        assert_eq!(live[0].book_id.as_deref(), Some(new.metadata.id.as_str()));
+        state.validate().unwrap();
+        let snapshot = service.clone().dispatch("snapshot", json!({})).await.unwrap();
+        assert_eq!(snapshot["referenceRevision"], json!(u64::from(new_version)));
         assert!(service.readers.lock().await.is_empty());
         assert_eq!(service.clone().dispatch("reader_storage_write", old_write).await.unwrap()["status"], "rejected");
         let fresh = service.clone().dispatch("open_article",
@@ -4277,7 +4357,11 @@ async fn restored_completed_maps_reconcile_in_library_but_replacement_requires_a
         let restored = Service::new(profile.0.clone(), false, false).unwrap();
         // Library startup, not a Maps pane or an ephemeral frontend watcher,
         // discovers the retained receipt and queues real libzim verification.
+        // Held until that snapshot is done: it would register a verification
+        // that finishes while it still runs, and Ready would never be seen.
+        let (_, verify) = restored.import_manager().unwrap().block_before_read();
         restored.clone().dispatch("snapshot", json!({})).await.unwrap();
+        verify.send(()).unwrap();
         wait_for_import(&restored, &receipt, ImportState::Ready).await;
         let snapshot = restored.clone().dispatch("snapshot", json!({})).await.unwrap();
         if replacement {
@@ -6484,9 +6568,14 @@ async fn an_empty_monitored_mount_point_keeps_its_books_but_a_single_deletion_is
     service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
     assert!(kept(&service));
     std::fs::remove_file(&first).unwrap();
+    service.store.update(|state| {
+        state.recent_searches = state.books.iter().map(|book| format!("{}\u{1f}query", book.metadata.id)).collect();
+        Ok(())
+    }).unwrap();
     service.reconcile_watched_directory(monitored.clone(), false).await.unwrap();
     let state = service.store.read().unwrap();
     assert_eq!(state.books.len(), 1);
+    assert_eq!(state.recent_searches, [format!("{}\u{1f}query", state.books[0].metadata.id)]);
     assert_eq!(Path::new(&state.books[0].path), second.canonicalize().unwrap());
     drop(state);
     std::fs::remove_file(&second).unwrap();

@@ -3635,7 +3635,9 @@
       if (url.origin !== location.origin || !["http:", "https:", "blob:"].includes(url.protocol))
         throw new Error("The live page contains a resource outside this archive.");
       if (!resources.has(url.href)) resources.set(url.href, (async () => {
-        const response = await fetch(url.href, { credentials: "omit", redirect: "error" });
+        // An archive entry can be a redirect; same-origin mode still refuses
+        // one that would leave the archive.
+        const response = await fetch(url.href, { credentials: "omit", mode: "same-origin", redirect: "follow" });
         if (!response.ok) throw new Error("A live-page resource could not be read.");
         const reader = response.body?.getReader();
         if (!reader) throw new Error("A live-page resource could not be read.");
@@ -3668,15 +3670,15 @@
         ? `#${capturedDocuments.get(owner).prefix}-${fragment.slice(1)}` : null;
     }
     async function cssResources(value, owner = document, base = owner.baseURI) {
-      const matches = Array.from(value.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi));
+      // A quote inside the address is written as \" in computed styles.
+      const matches = Array.from(value.matchAll(/url\(\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^)]*))\s*\)/gis));
       for (const match of matches) {
-        const path = (match[1] ?? match[2] ?? match[3]).trim();
-        const fragment = localFragment(path, owner, base);
-        if (fragment) {
-          value = value.replace(match[0], `url("${fragment}")`);
-          continue;
-        }
-        value = value.replace(match[0], `url("${await resource(path, owner, base)}")`);
+        const path = (match[1] ?? match[2] ?? match[3]).trim().replace(/\\(?:([0-9a-f]{1,6})\s?|(.))/gis,
+          (_, code, character) => code ? String.fromCodePoint(Math.min(parseInt(code, 16), 0x10ffff)) : character);
+        // The decoded address must not end the quotes it is written back in.
+        const address = (localFragment(path, owner, base) || await resource(path, owner, base))
+          .replace(/["\\\n]/g, encodeURIComponent);
+        value = value.replace(match[0], () => `url("${address}")`);
       }
       return value;
     }
@@ -3826,6 +3828,9 @@
       }
       let result;
       if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(tag)) {
+        // Helper frames that show nothing contribute nothing, like AUDIO below.
+        if (liveStyle(node, owner).display === "none" ||
+            !Array.from(node.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0)) return null;
         const child = node.contentDocument;
         const view = child?.defaultView;
         if (!child?.documentElement || !view || depth >= 32 ||

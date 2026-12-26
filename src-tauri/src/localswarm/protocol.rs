@@ -354,6 +354,15 @@ impl Message {
     }
 }
 
+/// An archive title in the form receivers accept: no control characters (a
+/// title can hold a line break) and at most `limit` bytes.
+pub(super) fn shared_title(title: &str, limit: usize) -> String {
+    let title = title.replace(char::is_control, " ");
+    let mut end = title.len().min(limit);
+    while !title.is_char_boundary(end) { end -= 1; }
+    title[..end].trim().to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

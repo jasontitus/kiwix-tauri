@@ -45,7 +45,7 @@ use std::{
     net::SocketAddr,
     num::NonZeroU32,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -698,6 +698,7 @@ struct Inner {
     folder: PathBuf,
     store: Arc<Store>,
     state: Mutex<State>,
+    web_seed_throttle: web_seed::Throttle,
     runtimes: Mutex<HashMap<String, Runtime>>,
     retirement_failures: Mutex<HashMap<String, String>>,
     gate: AsyncMutex<()>,

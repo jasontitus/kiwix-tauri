@@ -349,6 +349,9 @@ pub struct Service {
     import_cancel: Mutex<ImportCancel>,
     #[cfg(test)]
     import_hook: Mutex<Option<ImportHook>>,
+    /// Broadcasts so far: tests run without the application that carries them.
+    #[cfg(test)]
+    library_changes: std::sync::atomic::AtomicUsize,
     spelling: Arc<SpellingManager>,
     /// When the spelling cache was last garbage-collected.
     spelling_swept_at: Mutex<Option<std::time::Instant>>,
@@ -1022,6 +1025,8 @@ impl Service {
             }),
             #[cfg(test)]
             import_hook: Mutex::new(None),
+            #[cfg(test)]
+            library_changes: std::sync::atomic::AtomicUsize::new(0),
             spelling,
             spelling_swept_at: Mutex::new(None),
             pdf_scratch_swept: AtomicBool::new(false),
@@ -2600,6 +2605,8 @@ impl Service {
             state.books.retain(|existing| existing.metadata.id != id);
             state.reader_storage.remove(&installation_id);
             state.settings.pinned_book_ids.retain(|value| value != &id);
+            let prefix = format!("{id}\u{1f}");
+            state.recent_searches.retain(|entry| !entry.starts_with(&prefix));
             removed = true;
             Ok(())
         })?;
@@ -3058,6 +3065,8 @@ impl Service {
         }
     }
     pub fn notify_library_changed(&self) {
+        #[cfg(test)]
+        self.library_changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(app) = self.app.lock() {
             if let Some(app) = app.as_ref() {
                 use tauri::Emitter;
@@ -4756,16 +4765,34 @@ fn collect_watched_entries(
     Some(present)
 }
 
-fn scan(root: &Path, recursive: bool, paths: &mut Vec<String>) -> Result<(), String> {
-    for entry in std::fs::read_dir(root).map_err(|e| format!("Scanning {}: {e}", root.display()))? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let ty = entry.file_type().map_err(|e| e.to_string())?;
+/// Collect the archives below `root`. Only a root that cannot be listed is an
+/// error: folders inside it that cannot be read (`lost+found`, `System Volume
+/// Information`) are reported in `errors`, in the form of `import_paths`.
+fn scan(root: &Path, recursive: bool, paths: &mut Vec<String>, errors: &mut Vec<Value>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(root)? {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // The rest of this listing is lost; it may repeat the error forever.
+            Err(error) => {
+                errors.push(json!({"path":root.to_string_lossy(),"error":error.to_string()}));
+                break;
+            }
+        };
+        let path = entry.path();
+        let ty = match entry.file_type() {
+            Ok(ty) => ty,
+            Err(error) => {
+                errors.push(json!({"path":path.to_string_lossy(),"error":error.to_string()}));
+                continue;
+            }
+        };
         if ty.is_symlink() {
             continue;
         }
-        let path = entry.path();
         if ty.is_dir() && recursive {
-            scan(&path, true, paths)?;
+            if let Err(error) = scan(&path, true, paths, errors) {
+                errors.push(json!({"path":path.to_string_lossy(),"error":error.to_string()}));
+            }
         } else if ty.is_file() {
             let name = path
                 .file_name()

@@ -861,6 +861,7 @@ impl State {
             if let Some(zoom) = self.settings.book_zoom.remove(&old.metadata.id) {
                 self.settings.book_zoom.insert(new.metadata.id.clone(), zoom);
             }
+            self.remap_recent_searches(&old.metadata.id, &new.metadata.id);
         }
         self.reader_storage.remove(&old.installation_id);
         self.settings.sharing_book_ids.retain(|id| id != &old.metadata.id && id != &new.metadata.id);
@@ -872,6 +873,15 @@ impl State {
             to_installation_id: new.installation_id.clone(),
         });
         Ok(revision)
+    }
+
+    /// Searches made inside one archive are saved with its ID in front.
+    pub(crate) fn remap_recent_searches(&mut self, old: &str, new: &str) {
+        let prefix = format!("{old}\u{1f}");
+        for search in std::mem::take(&mut self.recent_searches) {
+            let search = search.strip_prefix(&prefix).map(|text| format!("{new}\u{1f}{text}")).unwrap_or(search);
+            if !self.recent_searches.contains(&search) { self.recent_searches.push(search); }
+        }
     }
 
     /// Translate a delayed shell save/previous-session restore from its observed
@@ -934,7 +944,8 @@ pub(crate) fn validate_state(state: &State) -> Result<(), String> {
         if transition.revision != previous.checked_add(1).ok_or("Invalid reference revision")?
             || transition.from_book_id.is_empty() || transition.to_book_id.is_empty()
             || transition.from_installation_id == transition.to_installation_id
-            || !transaction_ids.contains(&transition.transaction_id)
+            // A replaced map has no edition transaction, only its import receipt.
+            || !(transaction_ids.contains(&transition.transaction_id) || transition.transaction_id.starts_with("map:"))
         { return Err("Saved edition reference-transition history is invalid".into()); }
         previous = transition.revision;
     }
@@ -1140,6 +1151,7 @@ mod tests {
     fn replacement_and_rollback_preserve_newer_reading_state_without_transferring_authority() {
         let (mut state, intent, verified) = setup(false);
         let original_principal = intent.target.installation_id.clone();
+        state.recent_searches = ["old\u{1f}one", "one", "old\u{1f}two"].map(str::to_owned).to_vec();
         let original_highlights = state.bookmarks[0].highlights.clone();
         let transaction = state.replace_edition(&intent, &verified, "download").unwrap();
         state.validate().unwrap();
@@ -1149,6 +1161,7 @@ mod tests {
         assert_eq!(state.bookmarks[0].book_id, "new");
         assert_eq!(state.bookmarks[0].highlights, original_highlights);
         assert_eq!(state.settings.book_zoom.get("new"), Some(&1.5));
+        assert_eq!(state.recent_searches, ["new\u{1f}one", "one", "new\u{1f}two"]);
         assert!(state.settings.sharing_book_ids.is_empty());
         assert_eq!(state.settings.pinned_book_ids, ["new"]);
         assert!(state.reader_storage.is_empty());
@@ -1168,6 +1181,7 @@ mod tests {
         assert!(state.history.iter().all(|entry| entry.book_id == "old"));
         assert_eq!(state.settings.book_zoom.get("old"), Some(&2.0));
         assert_eq!(state.settings.pinned_book_ids, ["old"]);
+        assert_eq!(state.recent_searches, ["old\u{1f}one", "one", "old\u{1f}two"]);
         assert_eq!(state.reference_revision, 2);
         assert_eq!(state.reference_transitions.iter().map(|entry| entry.revision).collect::<Vec<_>>(), [1, 2]);
         assert!(state.rollback_edition(&transaction).is_err());
