@@ -475,6 +475,78 @@ async fn a_retained_nearby_download_from_an_earlier_share_session_is_replaced_on
     fs::remove_dir_all(root).unwrap();
 }
 
+/// Flavours and editions share one Name, so a sender offers them under one
+/// file name. Each must still be downloadable beside the others.
+#[tokio::test]
+#[cfg(not(mobile))]
+async fn nearby_archives_with_the_same_name_are_kept_side_by_side() {
+    let root = test_directory();
+    let store = test_store(&root);
+    let manager = DownloadManager::new(root.join("state"), store.clone(), crate::update_admission::AdmissionGate::default()).unwrap();
+    let _permits = manager.inner.slots.clone().acquire_many_owned(3).await.unwrap();
+    let base = fs::canonicalize(&root).unwrap();
+    let id = |digit: u8| Uuid::from_bytes([digit; 16]).to_string();
+    let grant = |digit: u8| {
+        let id = id(digit);
+        crate::shared_library::test_archive_grant(store.clone(), 128, &id, Some(&id)).0
+    };
+
+    // An older edition received earlier, and three more offered at once.
+    let mut older = zim_bytes(b'o', 128);
+    older[8..24].copy_from_slice(&[0x11; 16]);
+    fs::write(base.join("fixture.zim"), &older).unwrap();
+    let second = manager.start_shared_library(grant(0x22), base.clone(), None, false).await.unwrap();
+    assert_eq!(second.file_name, "fixture_22222222.zim");
+    let third = manager.start_shared_library(grant(0x33), base.clone(), None, false).await.unwrap();
+    assert_eq!(third.file_name, "fixture_33333333.zim");
+    assert_eq!(fs::read(base.join("fixture.zim")).unwrap(), older);
+    // The same archive is not downloaded twice, and an unknown file is not guessed about.
+    for contents in [older.clone(), b"unrelated".to_vec()] {
+        fs::write(base.join("fixture.zim"), contents).unwrap();
+        let error = manager.start_shared_library(grant(0x11), base.clone(), None, false).await.unwrap_err();
+        assert!(error.contains("already exists"), "{error}");
+    }
+
+    // Pausing and choosing it again continues the same row under its own name.
+    manager.pause(&second.id).await.unwrap();
+    let again = manager.start_shared_library(grant(0x22), base.clone(), None, false).await.unwrap();
+    assert_eq!((again.id.as_str(), again.file_name.as_str()), (second.id.as_str(), "fixture_22222222.zim"));
+
+    // With the first name free again, a waiting download owns it like a file does.
+    fs::remove_file(base.join("fixture.zim")).unwrap();
+    let first = manager.start_shared_library(grant(0x44), base.clone(), None, false).await.unwrap();
+    assert_eq!(first.file_name, "fixture.zim");
+    let fifth = manager.start_shared_library(grant(0x55), base.clone(), None, false).await.unwrap();
+    assert_eq!(fifth.file_name, "fixture_55555555.zim");
+
+    // The sender restarted: its earlier download is found under either name.
+    manager.pause(&fifth.id).await.unwrap();
+    manager.inner.state().unwrap().jobs.get_mut(&fifth.id).unwrap().job.url =
+        crate::shared_library::download_identity(&"c".repeat(32), &"a".repeat(32), &id(0x55));
+    let error = manager.start_shared_library(grant(0x55), base.clone(), None, false).await.unwrap_err();
+    assert!(error.starts_with(SHARED_EARLIER_SESSION) && error.contains("fixture_55555555.zim"), "{error}");
+    let replaced = manager.start_shared_library(grant(0x55), base.clone(), None, true).await.unwrap();
+    assert_eq!(replaced.file_name, "fixture_55555555.zim");
+    assert_eq!(manager.inner.snapshot(&fifth.id).unwrap().job.status, "cancelled");
+    drop(manager);
+    drop(store);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn the_name_beside_another_shared_archive_stays_valid() {
+    let book = |file_name: String| crate::shared_library::SharedBook {
+        id: "book".into(), title: String::new(), file_name, size: 1, download_identity: String::new(),
+        archive_id: Some(Uuid::from_bytes([0xab; 16]).to_string()),
+    };
+    for name in ["a.zim".to_string(), format!("{}.zim", "a".repeat(236)), format!("{}.ZIM", "\u{e9}".repeat(118)), ".zim".into()] {
+        let names = shared_names(&book(name.clone()));
+        assert_eq!(names[0], name);
+        assert!(names[1].ends_with("_abababab.zim"), "{}", names[1]);
+        shared_file_name(&names[1]).unwrap();
+    }
+}
+
 #[tokio::test]
 #[cfg(not(mobile))]
 async fn shared_reauthorization_resumes_one_owned_row_and_rejects_changed_inventory() {

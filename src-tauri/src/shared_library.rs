@@ -347,6 +347,10 @@ impl ScopedDownloadGrant {
 /// Lifecycle tests retain the same real grant owner without creating a network listener.
 #[cfg(all(test, not(mobile)))]
 pub(crate) fn test_download_grant(store: Arc<Store>, size: u64) -> (ScopedDownloadGrant, impl Fn() -> bool) {
+    test_archive_grant(store, size, "book", None)
+}
+#[cfg(all(test, not(mobile)))]
+pub(crate) fn test_archive_grant(store: Arc<Store>, size: u64, id: &str, archive_id: Option<&str>) -> (ScopedDownloadGrant, impl Fn() -> bool + use<>) {
     let session = "b".repeat(32);
     let peer = "a".repeat(32);
     let grant = ScopedDownloadGrant {
@@ -358,8 +362,8 @@ pub(crate) fn test_download_grant(store: Arc<Store>, size: u64) -> (ScopedDownlo
             }, discovery: None, revision: Some(transfer_policy::local_revision().unwrap()),
             cancel: CancellationToken::new(), revoked: CancellationToken::new(),
         }),
-        book: Some(SharedBook { id: "book".into(), title: "Lifecycle archive".into(), file_name: "fixture.zim".into(),
-            size, archive_id: None, download_identity: download_identity(&session, &peer, "book") }),
+        book: Some(SharedBook { id: id.into(), title: "Lifecycle archive".into(), file_name: "fixture.zim".into(),
+            size, archive_id: archive_id.map(str::to_owned), download_identity: download_identity(&session, &peer, id) }),
     };
     grant.require().unwrap();
     let weak = Arc::downgrade(&grant.inner);

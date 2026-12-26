@@ -621,7 +621,7 @@ impl DownloadManager {
         space_acknowledgement: Option<String>, replace_earlier: bool,
     ) -> Result<DownloadSnapshot, String> {
         grant.check().await?;
-        let book = grant.book()?.clone();
+        let mut book = grant.book()?.clone();
         let identity = grant.identity()?;
         let existing = {
             let state = self.inner.state()?;
@@ -629,7 +629,7 @@ impl DownloadManager {
                 .find(|stored| !stored.history_dismissed && !stored.files_deleted && stored.job.url == identity
                     && matches!(stored.job.status.as_str(), "paused" | "failed"));
             if let Some(stored) = stored {
-                if stored.job.file_name != book.file_name || stored.expected_size != Some(book.size) {
+                if !shared_names(&book).contains(&stored.job.file_name) || stored.expected_size != Some(book.size) {
                     return Err("The shared archive changed; cancel the previous download before downloading it again".into());
                 }
                 let id = stored.job.id.clone();
@@ -648,11 +648,12 @@ impl DownloadManager {
         // destination and its Retry cannot work. Only that exact case -- same
         // peer and book, different session, same destination -- is offered for
         // replacement; anything else keeps the generic ownership refusal.
-        let destination = fs::canonicalize(&destination_dir).ok()
-            .map(|directory| directory.join(&book.file_name))
-            .and_then(|path| path.to_str().map(str::to_owned));
-        let earlier: Vec<String> = match (library_identity_parts(&identity), destination.as_deref()) {
-            (Some((session, peer, book_id)), Some(destination)) => self.inner.state()?.jobs.values()
+        let destinations: Vec<(String, String)> = fs::canonicalize(&destination_dir).ok().into_iter()
+            .flat_map(|directory| shared_names(&book).into_iter()
+                .filter_map(move |name| Some((directory.join(&name).to_str()?.to_owned(), name))))
+            .collect();
+        let earlier_at = |destination: &str| -> Result<Vec<String>, String> { Ok(match library_identity_parts(&identity) {
+            Some((session, peer, book_id)) => self.inner.state()?.jobs.values()
                 .filter(|stored| {
                     !stored.history_dismissed
                         && matches!(stored.job.status.as_str(), "paused" | "failed")
@@ -663,8 +664,24 @@ impl DownloadManager {
                 })
                 .map(|stored| stored.job.id.clone())
                 .collect(),
-            _ => Vec::new(),
-        };
+            None => Vec::new(),
+        }) };
+        let mut earlier = Vec::new();
+        let mut destination = None;
+        for (path, name) in &destinations {
+            earlier = earlier_at(path)?;
+            if !earlier.is_empty() {
+                destination = Some(path.as_str());
+                book.file_name.clone_from(name);
+                break;
+            }
+        }
+        // Senders name a file after the archive's Name, which its flavours and
+        // editions have in common. If a different archive has that file, this
+        // one gets a name of its own beside it.
+        if let (true, [(path, _), (_, other)]) = (earlier.is_empty(), destinations.as_slice()) {
+            if self.is_other_shared_archive(path, &book)? { book.file_name.clone_from(other); }
+        }
         if !earlier.is_empty() {
             if !replace_earlier {
                 return Err(format!("{SHARED_EARLIER_SESSION}: {}", book.file_name));
@@ -673,7 +690,7 @@ impl DownloadManager {
             // the earlier partial download, so a refusal never leaves neither.
             grant.check().await?;
             crate::storage::check_file_size(&destination_dir, book.size)?;
-            if destination.as_deref().is_some_and(|destination| fs::symlink_metadata(destination).is_ok()) {
+            if destination.is_some_and(|destination| fs::symlink_metadata(destination).is_ok()) {
                 return Err("Destination already exists; existing files are never overwritten".into());
             }
             for id in &earlier {
@@ -681,6 +698,24 @@ impl DownloadManager {
             }
         }
         self.start_transport(identity, destination_dir, Some(book.file_name), Some(book.size), space_acknowledgement, AcquisitionSource::SharedLibrary(grant)).await
+    }
+
+    /// Whether a destination is known to hold, or to be reserved for, another
+    /// archive than `book`. Unknown content stays a refusal: it may be the
+    /// same archive, which must not be downloaded twice.
+    fn is_other_shared_archive(&self, destination: &str, book: &crate::shared_library::SharedBook) -> Result<bool, String> {
+        let owner = self.inner.state()?.jobs.values()
+            .find(|stored| !stored.history_dismissed && stored.job.destination == destination
+                && !matches!(stored.job.status.as_str(), "complete" | "cancelled"))
+            .map(|stored| library_identity_parts(&stored.job.url));
+        if let Some(owner) = owner {
+            return Ok(owner.is_some_and(|(_, _, id)| id != book.id));
+        }
+        let Some(expected) = shared_archive_id(book) else { return Ok(false); };
+        if !fs::metadata(destination).is_ok_and(|metadata| metadata.is_file()) { return Ok(false); }
+        let mut header = [0; 24];
+        Ok(File::open(destination).and_then(|mut file| file.read_exact(&mut header)).is_ok()
+            && header.starts_with(b"ZIM\x04") && header[8..] != *expected.as_bytes())
     }
 
     // Mobile resume admission distinguishes scoped library grants from Internet.
