@@ -38,7 +38,13 @@ use tokio::{
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use uuid::Uuid;
 
-const BRIDGE: &str = include_str!("../../src/reader-bridge.js");
+/// Runs before any archive script: first in the bridge, and in every frame of
+/// the shell's web views, which also covers about:blank and srcdoc documents.
+pub(crate) const WEBRTC_GUARD: &str = include_str!("../../src/webrtc-guard.js");
+const BRIDGE: &str = concat!(
+    include_str!("../../src/webrtc-guard.js"),
+    include_str!("../../src/reader-bridge.js")
+);
 const STORAGE_BRIDGE: &str = include_str!("../../src/storage-bridge.js");
 
 pub fn encode_path(path: &str) -> String {
@@ -1931,8 +1937,8 @@ fn archive_response(
     // child documents to server-instrumented archive HTML. srcdoc/about:blank
     // inherit CSP but are not replay documents and receive no persistence shim.
     let policy = match nonce {
-        Some(nonce) => format!("default-src 'self' data: blob:; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'none'; frame-ancestors 'self' {parent}; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'self'; manifest-src 'none'"),
-        None => format!("default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; frame-src {}; frame-ancestors 'self' {parent}; worker-src 'self' blob:; object-src 'none'; form-action 'self'; base-uri 'self'", state.origin),
+        Some(nonce) => format!("default-src 'self' data: blob:; script-src 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'none'; frame-ancestors 'self' {parent}; worker-src 'none'; object-src 'none'; form-action 'none'; base-uri 'self'; manifest-src 'none'; webrtc 'block'"),
+        None => format!("default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; frame-src {}; frame-ancestors 'self' {parent}; worker-src 'self' blob:; object-src 'none'; form-action 'self'; base-uri 'self'; webrtc 'block'", state.origin),
     };
     // Archives supply MIME metadata. Refuse malformed header bytes rather than
     // terminating the request, and keep sniffing disabled on the fallback.

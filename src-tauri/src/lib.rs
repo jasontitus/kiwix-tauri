@@ -1524,6 +1524,7 @@ fn run_application(options: Options) -> Result<(), String> {
             for configuration in &app.config().app.windows {
                 let nav_service = service.clone();
                 let builder = tauri::WebviewWindowBuilder::from_config(app.handle(), configuration)?
+                    .initialization_script_for_all_frames(server::WEBRTC_GUARD)
                     .on_navigation(move |url| {
                         navigation_allowed(url, |origin| nav_service.has_reader_origin(origin))
                     });

@@ -239,6 +239,7 @@ pub fn create(
     let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App("index.html".into()))
         .title("Kiwix")
         .incognito(true)
+        .initialization_script_for_all_frames(crate::server::WEBRTC_GUARD)
         .on_navigation(move |url| {
             let service = nav_app
                 .try_state::<std::sync::Arc<crate::service::Service>>();

@@ -1014,7 +1014,7 @@ fn ranged_downloads_read_the_admitted_descriptors() {
 fn archive_csp_forbids_framing_without_changing_existing_directives() {
     assert_eq!(
         ARCHIVE_CSP,
-        "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'none'; object-src 'none'; form-action 'self'; base-uri 'self'; frame-ancestors 'none'"
+        "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'none'; object-src 'none'; form-action 'self'; base-uri 'self'; webrtc 'block'; frame-ancestors 'none'"
     );
     assert!(ARCHIVE_CSP.ends_with("; frame-ancestors 'none'"));
     assert!(ARCHIVE_CSP.contains("frame-src 'none'"));

@@ -110,7 +110,7 @@ const PIN_MIN_DIGITS: usize = 6;
 const PIN_MAX_DIGITS: usize = 12;
 /// Archive responses are never legitimately framed. Cookies ignore ports, so a
 /// page on another loopback/LAN port of this host must not frame reader content.
-const ARCHIVE_CSP: &str = "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'none'; object-src 'none'; form-action 'self'; base-uri 'self'; frame-ancestors 'none'";
+const ARCHIVE_CSP: &str = "default-src 'self' blob: data:; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; connect-src 'self'; frame-src 'none'; object-src 'none'; form-action 'self'; base-uri 'self'; webrtc 'block'; frame-ancestors 'none'";
 
 /// Starting a session is the owner's explicit consent. Selected scope serves
 /// only its admitted installations; library scope follows the live library.

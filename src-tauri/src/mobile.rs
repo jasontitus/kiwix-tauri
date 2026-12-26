@@ -305,6 +305,7 @@ fn build_android_main_window(app: &tauri::App, token: &str) -> Result<(), String
         .ok_or("Canonical Android main window configuration missing")?;
     tauri::WebviewWindowBuilder::from_config(app, config)
         .map_err(|error| error.to_string())?
+        .initialization_script_for_all_frames(crate::server::WEBRTC_GUARD)
         .initialization_script(android_window_script(token))
         .build().map_err(|error| error.to_string())?;
     Ok(())
@@ -424,6 +425,7 @@ async fn reconcile_android_window_inner(service: Arc<Service>) -> Result<(), Str
                 .ok_or_else(|| "Canonical main window configuration missing".to_string())?;
             tauri::WebviewWindowBuilder::from_config(&build_app, config)
                 .map_err(|error| error.to_string())?
+                .initialization_script_for_all_frames(crate::server::WEBRTC_GUARD)
                 .initialization_script(script).build().map_err(|error| error.to_string())?;
             Ok::<_, String>(())
         })();

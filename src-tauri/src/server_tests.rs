@@ -821,6 +821,24 @@ async fn fetch(
 const MEDIA_PATH: &str = "media/probe.mp4";
 
 #[tokio::test]
+async fn archive_documents_get_no_peer_connections() {
+    let fixture = ReaderFixture::start_with("zimit_warc.zim").await;
+    let article = fetch(fixture.port, &fixture.host, "GET", "/example.org/guide/index.html", &[]).await;
+    let policy = article.header("content-security-policy").unwrap();
+    assert!(policy.ends_with("; webrtc 'block'"), "{policy}");
+    // The bridge comes before every archive script, and the guard first in it.
+    let html = String::from_utf8(article.body.clone()).unwrap();
+    let sources: Vec<&str> = html.split("<script src=\"").skip(1).map(|rest| rest.split('"').next().unwrap()).collect();
+    let bridge = sources.iter().position(|source| source.ends_with("/bridge.js")).unwrap();
+    assert!(sources[..bridge].iter().all(|source| source.starts_with("/.kiwix/")), "{sources:?}");
+    assert!(sources.len() > bridge + 1, "the fixture has scripts of its own");
+    let bridge = fetch(fixture.port, &fixture.host, "GET", sources[bridge], &[]).await;
+    assert_eq!(bridge.status, 200);
+    assert!(bridge.body.starts_with(super::WEBRTC_GUARD.as_bytes()));
+    assert!(bridge.body.len() > super::WEBRTC_GUARD.len());
+}
+
+#[tokio::test]
 async fn zimit2_static_replay_and_warc_asset_are_served() {
     let fixture = ReaderFixture::start_with("zimit_warc.zim").await;
     let article = fetch(
