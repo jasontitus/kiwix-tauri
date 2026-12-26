@@ -423,7 +423,7 @@ private final class NearbyBluetoothSession: NSObject, CBCentralManagerDelegate, 
     guard error == nil, let values = service.characteristics, values.count == 2,
           let channel = values.first(where: { $0.uuid == NearbyBluetooth.channel }),
           let info = values.first(where: { $0.uuid == NearbyBluetooth.info }),
-          channel.properties == [.write, .indicate],
+          channel.properties.subtracting(.extendedProperties) == [.write, .indicate],
           info.properties == [.read] else { failConnection("BLE_CHARACTERISTICS_INVALID"); return }
     debugLog("characteristics=\(values.count)")
     self.channel = channel; information = info
