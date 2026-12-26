@@ -399,6 +399,10 @@ final class NativeSpeech: NSObject, AVSpeechSynthesizerDelegate {
       if $0.quality.rawValue != $1.quality.rawValue {
         return $0.quality.rawValue > $1.quality.rawValue
       }
+      // The first voice of a language is its default. The robotic Eloquence
+      // voices have the same quality as the usual ones and sort before them.
+      let robotic = ($0.identifier.hasPrefix("com.apple.eloquence."), $1.identifier.hasPrefix("com.apple.eloquence."))
+      if robotic.0 != robotic.1 { return robotic.1 }
       return $0.identifier < $1.identifier
     }
   }

@@ -24,6 +24,19 @@ test("exact language outranks a higher-quality regional voice", () => {
   );
 });
 
+test("a robotic Eloquence voice ranks below the usual voices of the same quality", () => {
+  assert.deepEqual(
+    ranked([
+      { voice: voice("com.apple.eloquence.en-US.Eddy", 1, true), desired: true },
+      { voice: voice("com.apple.voice.compact.en-US.Samantha", 1), desired: true },
+      { voice: voice("com.apple.voice.enhanced.en-US.Ava", 2), desired: true },
+      { voice: voice("com.apple.voice.compact.en-GB.Daniel", 1), desired: false },
+    ]),
+    ["com.apple.voice.enhanced.en-US.Ava", "com.apple.voice.compact.en-US.Samantha",
+      "com.apple.eloquence.en-US.Eddy", "com.apple.voice.compact.en-GB.Daniel"],
+  );
+});
+
 test("quality ranks above the fabricated default flag", () => {
   assert.deepEqual(
     ranked([
