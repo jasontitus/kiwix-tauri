@@ -439,7 +439,9 @@ async function planArtifacts(options, stageDir, out) {
 async function prepareArtifact(plan, options, scratch) {
   const temporary = path.join(scratch, plan.fileName);
   if (plan.packaged) {
-    run("tar", ["-czf", temporary, "-C", path.dirname(plan.source), path.basename(plan.source)]);
+    // Without this, macOS tar can add "._" entries that the updater rejects.
+    run("tar", ["-czf", temporary, "-C", path.dirname(plan.source), path.basename(plan.source)],
+      { ...process.env, COPYFILE_DISABLE: "1" });
   } else {
     await copyFile(plan.source, temporary);
   }

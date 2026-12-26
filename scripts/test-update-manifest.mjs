@@ -391,6 +391,36 @@ test("same basename architectures retain independent immutable payloads and sign
   }
 });
 
+// macOS tar stores extended attributes as "._" entries unless this is set, and
+// the updater refuses an archive with one beside the app. Other platforms' tar
+// ignores the variable, so this checks what the packaging command receives.
+test("an app is packaged without metadata sidecar entries", { skip: process.platform === "win32" }, async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "kiwix-sidecar-"));
+  const saved = { PATH: process.env.PATH, COPYFILE_DISABLE: process.env.COPYFILE_DISABLE };
+  try {
+    const key = path.join(directory, "key");
+    execFileSync(process.execPath, [await tauriCli(), "signer", "generate", "-w", key, "-p", ""], { stdio: "pipe" });
+    const app = path.join(directory, "Kiwix.app");
+    await mkdir(app);
+    await writeFile(path.join(app, "payload"), "app");
+    const tar = execFileSync("/bin/sh", ["-c", "command -v tar"], { encoding: "utf8" }).trim();
+    const bin = path.join(directory, "bin");
+    await mkdir(bin);
+    const seen = path.join(directory, "seen");
+    await writeFile(path.join(bin, "tar"), `#!/bin/sh\nprintf %s "$COPYFILE_DISABLE" > '${seen}'\nexec '${tar}' "$@"\n`, { mode: 0o755 });
+    delete process.env.COPYFILE_DISABLE;
+    process.env.PATH = `${bin}${path.delimiter}${saved.PATH}`;
+    await generate(optionsFor(directory, [{ target: "darwin-aarch64-app", file: app }], {
+      sign: true, privateKeyPath: key, privateKeyPassword: "", publicKey: (await readFile(`${key}.pub`, "utf8")).trim(),
+    }));
+    assert.equal(await readFile(seen, "utf8"), "1");
+  } finally {
+    for (const [name, value] of Object.entries(saved))
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("a stale staged signature cannot authorize changed source bytes", async () => {
   const directory = await mkdtemp(path.join(tmpdir(), "kiwix-stale-signature-"));
   try {
