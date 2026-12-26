@@ -10,6 +10,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.wifi.WifiInfo
+import android.net.wifi.WifiManager
 import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
 import android.os.Handler
@@ -119,9 +120,15 @@ internal class NearbyJoin(private val context: Context, private val main: Handle
         override fun onUnavailable() { if (live()) retire(attempt, "NEARBY_JOIN_UNAVAILABLE", true) }
     }
 
+    /** Android describes the Wi-Fi in the capabilities of its network from API 31 only. */
+    private fun wifiInfo(caps: NetworkCapabilities): WifiInfo? {
+        if (Build.VERSION.SDK_INT >= 31) return caps.transportInfo as? WifiInfo
+        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        @Suppress("DEPRECATION") return wifi?.connectionInfo
+    }
     private fun association(attempt: Attempt): Boolean {
         val caps = attempt.capabilities ?: return false
-        val info = caps.transportInfo as? WifiInfo ?: return false
+        val info = wifiInfo(caps) ?: return false
         val ssid = info.ssid
         return ssid == "\"${attempt.ssid}\"" &&
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && NearbyRouteChecks.physical(caps) &&
