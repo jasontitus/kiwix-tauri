@@ -10,8 +10,16 @@ const MAX_REQUESTS: usize = 16;
 const MAX_PEER_REQUESTS: usize = 2;
 // All descriptors/grants for one destination share admission. Four acquisition
 // ranges must queue locally rather than race the listener's two per-IP slots.
-static CLIENT_REQUESTS: LazyLock<Mutex<HashMap<IpAddr, Weak<ClientSlots>>>> =
+static CLIENT_REQUESTS: LazyLock<Mutex<HashMap<Sender, Weak<ClientSlots>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Whose slots a request takes. Network.framework resolves a Bonjour service
+/// itself, so before dialling only the sender's session is known, not its address.
+#[derive(PartialEq, Eq, Hash)]
+enum Sender {
+    Address(IpAddr),
+    #[cfg_attr(not(any(target_os = "ios", target_os = "macos", test)), expect(dead_code, reason = "Only Apple's native QUIC adapter dials by service name"))]
+    Session { peer: String, session: String },
+}
 /// Cancelled when a range has to end its current request and queue again.
 pub(super) type Yield = Arc<CancellationToken>;
 #[derive(Clone, Copy)]
@@ -67,12 +75,12 @@ struct Slot {
     _download: Option<tokio::sync::OwnedSemaphorePermit>,
     _slots: Arc<ClientSlots>,
 }
-async fn request_slot(peer: &LibraryPeerDescriptor, address: IpAddr, purpose: Purpose<'_>, cancel: &CancellationToken,
+async fn request_slot(peer: &LibraryPeerDescriptor, sender: Sender, purpose: Purpose<'_>, cancel: &CancellationToken,
     policy_revision: Option<u64>) -> Result<Slot, String> {
     let slots = {
         let mut requests = CLIENT_REQUESTS.lock().unwrap_or_else(|error| error.into_inner());
         requests.retain(|_, slots| slots.strong_count() != 0);
-        let entry = requests.entry(address.to_canonical()).or_default();
+        let entry = requests.entry(sender).or_default();
         entry.upgrade().unwrap_or_else(|| {
             let slots = Arc::new(ClientSlots::new());
             *entry = Arc::downgrade(&slots); slots
@@ -106,7 +114,7 @@ pub(super) struct Transport {
     pub send: SendStream, pub recv: RecvStream,
     connection: Option<quinn::Connection>,
     #[cfg(any(target_os = "ios", target_os = "macos"))]
-    native: Option<super::apple_transport::Connection>,
+    native: Option<(super::apple_transport::Connection, Slot)>,
     cancel: CancellationToken, _watch: tokio::task::JoinHandle<()>,
     _route: Option<crate::transfer_policy::JoinedRoute>,
 }
@@ -126,7 +134,18 @@ impl Drop for Transport {
         }
         self.cancel.cancel();
         #[cfg(any(target_os = "ios", target_os = "macos"))]
-        if let Some(native) = &self.native { native.close(); }
+        if let Some((native, slot)) = self.native.take() {
+            native.close();
+            // The sender frees its side when it has seen the close. Dialling
+            // before that is refused, which costs the next range a retry.
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    native.shutdown().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    drop(slot);
+                });
+            }
+        }
     }
 }
 fn successful_remote_close(reason: &quinn::ConnectionError, cancel: &CancellationToken) -> bool {
@@ -190,6 +209,8 @@ pub(super) async fn connect(peer: &LibraryPeerDescriptor, purpose: Purpose<'_>, 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
     if peer.route.is_none() {
         let mut error = None;
+        let sender = Sender::Session { peer: peer.peer_id.clone(), session: peer.session_id.clone() };
+        let slot = request_slot(peer, sender, purpose, &cancel, policy_revision).await?;
         for service in &peer.native_services {
             let result = tokio::select! {
                 _ = lifetime.cancelled() => return Err("Nearby share retired".into()),
@@ -205,7 +226,7 @@ pub(super) async fn connect(peer: &LibraryPeerDescriptor, purpose: Purpose<'_>, 
                         tokio::select! { _ = stopped.cancelled() => {}, _ = lifetime.cancelled() => {}, _ = local_policy_lost(policy_revision) => {}, _ = route_lost(authority) => {} }
                         watched.close(); stopped.cancel();
                     });
-                    return Ok(Transport { send: SendStream::Apple(connection.clone()), recv: RecvStream::Apple(connection.clone()), connection: None, native: Some(connection), cancel, _watch: watch, _route: None });
+                    return Ok(Transport { send: SendStream::Apple(connection.clone()), recv: RecvStream::Apple(connection.clone()), connection: None, native: Some((connection, slot)), cancel, _watch: watch, _route: None });
                 },
                 Err(e) => error = Some(e),
             }
@@ -226,7 +247,7 @@ pub(super) async fn connect(peer: &LibraryPeerDescriptor, purpose: Purpose<'_>, 
         route.check()?;
         let mut connected = None; let mut error = "No joined QUIC endpoint".to_string();
         for address in &addresses {
-            let slot = request_slot(peer, address.ip(), purpose, &cancel, policy_revision).await?;
+            let slot = request_slot(peer, Sender::Address(address.ip().to_canonical()), purpose, &cancel, policy_revision).await?;
             let socket = route.bind_udp(*address).await?;
             socket.set_nonblocking(true).map_err(|e| e.to_string())?;
             let mut endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime)).map_err(|e| e.to_string())?;
@@ -249,7 +270,7 @@ pub(super) async fn connect(peer: &LibraryPeerDescriptor, purpose: Purpose<'_>, 
         let mut connected = None;
         let mut error = "No nearby QUIC endpoint".to_string();
         for address in &addresses {
-            let slot = request_slot(peer, address.ip(), purpose, &cancel, policy_revision).await?;
+            let slot = request_slot(peer, Sender::Address(address.ip().to_canonical()), purpose, &cancel, policy_revision).await?;
             peer.validate()?;
             let result = tokio::select! {
                 _ = lifetime.cancelled() => return Err("Nearby share retired".into()),
@@ -487,6 +508,27 @@ mod slot_tests {
     async fn soon(slot: impl std::future::Future<Output = Result<Slot, String>>) -> Option<Slot> {
         tokio::time::timeout(Duration::from_millis(200), slot).await.ok().map(|slot| slot.unwrap())
     }
+    /// A sender found through Bonjour is known by its session before its
+    /// address is: its requests share slots, and nobody else's do.
+    #[tokio::test]
+    async fn requests_to_one_bonjour_sender_share_its_two_slots() {
+        let peer = super::LibraryPeerDescriptor { session_id: "a".repeat(32), peer_id: uuid::Uuid::new_v4().to_string(),
+            name: "Sender".into(), port: 1234, addresses: Vec::new(), native_services: Vec::new(), direct: false,
+            route: None, cancel: Default::default(), authority: Default::default() };
+        let cancel = super::CancellationToken::new();
+        let slot = |session: &str| {
+            let sender = super::Sender::Session { peer: peer.peer_id.clone(), session: session.repeat(32) };
+            let (peer, cancel) = (peer.clone(), cancel.clone());
+            async move { super::request_slot(&peer, sender, Purpose::Range(&Yield::default()), &cancel, None).await }
+        };
+        let held = (slot("a").await.unwrap(), slot("a").await.unwrap());
+        let mut third = Box::pin(slot("a"));
+        assert!(soon(&mut third).await.is_none());
+        assert!(soon(slot("b")).await.is_some());
+        drop(held);
+        assert!(soon(third).await.is_some());
+    }
+
     /// Four ranges of one archive keep both slots until it is complete. The
     /// sender's list must open meanwhile, and the range that made room for it
     /// must get its turn again.
