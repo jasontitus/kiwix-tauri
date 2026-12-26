@@ -114,6 +114,15 @@ final class NativeSpeech: NSObject, AVSpeechSynthesizerDelegate {
         forName: name, object: nil, queue: .main
       ) { [weak self] _ in self?.invalidateVoices() })
     }
+    // Unplugged headphones must not leave the article reading on aloud from
+    // the speaker.
+    audioObservers.append(NotificationCenter.default.addObserver(
+      forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main
+    ) { [weak self] notification in
+      guard let reason = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
+            reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue else { return }
+      self?.pauseCurrent()
+    })
   }
 
   deinit {
