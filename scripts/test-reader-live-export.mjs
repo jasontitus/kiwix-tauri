@@ -222,6 +222,19 @@ test("live export rejects obsolete request identity and drops results after navi
   assert.equal(frame.messages.length, 0);
 });
 
+test("an inline SVG with quotes in its address stays a working background", async () => {
+  const frame = reader();
+  const svg = `data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg"><path d="M0 0(1)$&"/></svg>`;
+  const paragraph = frame.body.appendChild(new Element("p", { textContent: "Icon" }));
+  // As a browser serializes the computed value.
+  paragraph.styles["background-image"] = `url("${svg.replaceAll('"', '\\"')}"), url("/a\\20 b.png")`;
+  const result = await frame.capture();
+  assert.equal(result.error, undefined);
+  assert.deepEqual(frame.fetched, ["http://archive.localhost/a%20b.png"]);
+  const css = result.snapshot.html.replaceAll("\\3c ", "<");
+  assert.ok(css.includes(`background-image:url("${svg.replaceAll('"', "%22")}"), url("data:image/png;base64,AQID")`), css);
+});
+
 test("live export cancels a resource stream before it exceeds the capture budget", async () => {
   const frame = reader();
   frame.body.appendChild(new Element("img", { currentSrc: "http://archive.localhost/huge.png" }));

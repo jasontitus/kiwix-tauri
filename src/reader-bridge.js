@@ -3648,15 +3648,18 @@
         ? `#${capturedDocuments.get(owner).prefix}-${fragment.slice(1)}` : null;
     }
     async function cssResources(value, owner = document, base = owner.baseURI) {
-      const matches = Array.from(value.matchAll(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi));
+      // A quote inside the address is written as \" in computed styles.
+      const matches = Array.from(value.matchAll(/url\(\s*(?:"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|([^)]*))\s*\)/gis));
       for (const match of matches) {
-        const path = (match[1] ?? match[2] ?? match[3]).trim();
+        const path = (match[1] ?? match[2] ?? match[3]).trim().replace(/\\(?:([0-9a-f]{1,6})\s?|(.))/gis,
+          (_, code, character) => code ? String.fromCodePoint(Math.min(parseInt(code, 16), 0x10ffff)) : character);
         const fragment = localFragment(path, owner, base);
         if (fragment) {
           value = value.replace(match[0], `url("${fragment}")`);
           continue;
         }
-        value = value.replace(match[0], `url("${await resource(path, owner, base)}")`);
+        const address = (await resource(path, owner, base)).replace(/["\\\n]/g, encodeURIComponent);
+        value = value.replace(match[0], () => `url("${address}")`);
       }
       return value;
     }
