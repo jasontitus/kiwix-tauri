@@ -516,7 +516,9 @@ pub fn initialize(profile: &Path, read_only: bool) -> Result<Initialized, String
         None => None,
     };
     if read_only || (bound && relocation.is_none()) {
-        return Ok(Initialized { relocation, notices, durable: false });
+        // A bound marker that already names this root is on disk: nothing is
+        // left to write, so a writable start is durable.
+        return Ok(Initialized { relocation, notices, durable: !read_only });
     }
     // The intent file exists but its identity could not be verified: it cannot
     // be replaced, and the relocation it authorized cannot be inspected. Stop
@@ -975,6 +977,22 @@ mod tests {
         let marker: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join(CAPABILITY).join(MARKER)).unwrap()).unwrap();
         assert_eq!(marker["root"], serde_json::json!(root.to_string_lossy()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Leaving read-only mode asks for durable initialization again. A marker
+    /// that is already bound and current is durable; nothing has to be written.
+    #[test]
+    fn a_current_bound_marker_is_durable_but_never_in_read_only_mode() {
+        let root = profile_dir("durable-current");
+        write_state(&root, &root.join("archives"), None);
+        assert!(initialize(&root, false).unwrap().durable);
+        let marker = std::fs::read(root.join(CAPABILITY).join(MARKER)).unwrap();
+        assert!(!initialize(&root, true).unwrap().durable);
+        let again = initialize(&root, false).unwrap();
+        assert!(again.durable, "the existing marker already records this root");
+        assert!(again.relocation.is_none());
+        assert_eq!(std::fs::read(root.join(CAPABILITY).join(MARKER)).unwrap(), marker);
         let _ = std::fs::remove_dir_all(root);
     }
 
