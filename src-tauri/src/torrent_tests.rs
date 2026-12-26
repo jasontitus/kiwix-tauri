@@ -1869,6 +1869,22 @@ fn publication_rejects_mutable_parent_before_creating_temporaries() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn a_folder_that_publication_refuses_is_refused_before_the_download() {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = Profile::new();
+    let manager = TorrentManager::new(profile.0.clone(), false, profile.1.clone()).unwrap();
+    let shared = profile.0.join("shared");
+    fs::create_dir(&shared).unwrap();
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o775)).unwrap();
+    let error = manager.start("https://example.invalid/held.torrent".into(), shared.clone(), None).await.unwrap_err();
+    assert!(error.contains("Choose a private download folder"), "{error}");
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 0, "no staging folder is left behind");
+    assert!(manager.list().await.is_empty());
+    manager.shutdown().await.unwrap();
+}
+
+#[cfg(unix)]
 #[test]
 fn cleanup_preserves_payload_until_capture_denies_other_users_writes() {
     use std::os::unix::fs::PermissionsExt;

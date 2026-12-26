@@ -360,6 +360,9 @@ impl TorrentManager {
         if !directory.is_dir() {
             return Err("Choose an existing download directory".into());
         }
+        // The finished files can only be put in a private folder. Say so now,
+        // not after everything has been downloaded.
+        open_publication_directory(&directory)?;
         let suffix = Uuid::new_v4().to_string();
         let staging = directory.join(format!(".kiwix-torrent-{suffix}"));
         #[cfg_attr(not(unix), allow(unused_mut, reason = "the builder is only configured with a Unix mode"))]
