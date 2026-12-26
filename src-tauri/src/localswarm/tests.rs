@@ -459,6 +459,23 @@ fn late_discovery_replenishes_sources_without_retrying_failed_or_cross_swarm_end
 }
 
 #[tokio::test]
+async fn an_archive_with_an_unusable_title_can_be_shared_alone() {
+    let root = Temp::new(); let archive = root.0.join("selected.zim");
+    fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.zim"), &archive).unwrap();
+    let mut book = crate::imports::load_book(archive.to_str().unwrap(), false, false).unwrap();
+    book.metadata.name = "atlas_es".into();
+    let store = Arc::new(Store::new(root.0.join("profile")).unwrap());
+    let long = "\u{e9}".repeat(600);
+    for (title, name) in [("", "atlas_es.zim"), (" \n", "atlas_es.zim"), ("Two\nlines", "Two lines"), (&long, &long[..1024])] {
+        book.metadata.title = title.into();
+        store.update(|state| { state.books = vec![book.clone()]; Ok(()) }).unwrap();
+        let (manifest, _) = SourceSet::prepare(store.clone(), book.clone(), CancellationToken::new()).await.unwrap();
+        assert_eq!(manifest.name, name);
+        manifest.validate().unwrap();
+    }
+}
+
+#[tokio::test]
 async fn source_metadata_monitor_revokes_replacements_without_a_new_chunk_request() {
     let root = Temp::new(); let archive = root.0.join("selected.zim");
     fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/small.zim"), &archive).unwrap();
