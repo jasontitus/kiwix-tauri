@@ -599,7 +599,8 @@ fn same_moved_bookmark(a: &BookmarkRecord, b: &BookmarkRecord) -> bool {
 /// device only. A peer may still hold the earlier edition, so both records stay
 /// live and each device shows the one whose archive it has. Without either
 /// archive, the one already shown stays. Nothing here is stored or sent.
-fn hidden_bookmarks(sync: &ReadingSync, state: &State) -> BTreeSet<String> {
+/// Each hidden record comes with the one that is preferred to it.
+fn hidden_bookmarks(sync: &ReadingSync, state: &State) -> BTreeMap<String, String> {
     let mut related: BTreeMap<(&str, &str), Vec<&str>> = BTreeMap::new();
     let mut live: BTreeMap<&str, &BookmarkRecord> = BTreeMap::new();
     for (key, gs) in &sync.bookmarks {
@@ -607,7 +608,7 @@ fn hidden_bookmarks(sync: &ReadingSync, state: &State) -> BTreeSet<String> {
         live.insert(key, record);
         for id in &record.origin_ids { related.entry((id, resource(record.path.value()))).or_default().push(key); }
     }
-    if related.values().all(|keys| keys.len() < 2) { return BTreeSet::new(); }
+    if related.values().all(|keys| keys.len() < 2) { return BTreeMap::new(); }
     let installed: BTreeSet<&str> = state.books.iter().map(|book| book.metadata.id.as_str()).collect();
     let shown: BTreeSet<&str> = state.bookmarks.iter().map(|b| b.id.as_str()).collect();
     let rank = |key: &str| {
@@ -616,10 +617,32 @@ fn hidden_bookmarks(sync: &ReadingSync, state: &State) -> BTreeSet<String> {
         (!installed, !shown, key.to_owned())
     };
     live.iter().filter(|(_, record)| !installed.contains(record.book_id.value().as_str()))
-        .filter(|(key, record)| record.origin_ids.iter()
+        .filter_map(|(key, record)| record.origin_ids.iter()
             .flat_map(|id| &related[&(id.as_str(), resource(record.path.value()))])
-            .any(|other| other != *key && rank(other) < rank(key)))
-        .map(|(key, _)| (*key).to_owned()).collect()
+            .map(|other| rank(other)).min().filter(|best| *best < rank(key))
+            .map(|(_, _, preferred)| ((*key).to_owned(), preferred)))
+        .collect()
+}
+
+/// A bookmark this device showed gives way when the archive of its other record
+/// is added without Replace. What was written in it comes along, as in a move.
+fn absorb_hidden(sync: &mut ReadingSync, state: &State) -> Result<(), String> {
+    let hidden = hidden_bookmarks(sync, state);
+    let shown: BTreeSet<&str> = state.bookmarks.iter().map(|b| b.id.as_str()).collect();
+    for key in hidden.keys() {
+        if !sync.projection_ids.get(key).is_some_and(|id| shown.contains(id.as_str())) { continue; }
+        // The preferred record can itself give way; ranks only ever improve.
+        let mut to = &hidden[key];
+        while let Some(next) = hidden.get(to) { to = next; }
+        let Some((_, mut record)) = sync.bookmarks.get(key).and_then(live_bookmark).map(|(g, b)| (g, b.clone())) else { continue; };
+        let Some(gs) = sync.bookmarks.get_mut(to) else { continue; };
+        let Some(g) = live_bookmark(gs).map(|(g, _)| g.clone()) else { continue; };
+        let target = gs.get_mut(&g).expect("selected generation");
+        record.book_id = target.book_id.clone();
+        record.legacy_book = target.legacy_book.clone();
+        merge_bookmark(target, &record)?;
+    }
+    Ok(())
 }
 
 /// Carry a bookmark's whole causal history to its key in another edition, so a
@@ -755,7 +778,7 @@ pub fn capture(before: &State, after: &mut State) -> Result<(), String> {
         let mut moved: BTreeSet<String> = BTreeSet::new();
         for (key, group) in &after_groups {
             for b in group {
-                let Some(from) = owners.get(&b.id).filter(|from| *from != key && !after_groups.contains_key(*from) && !hidden.contains(*from)) else { continue; };
+                let Some(from) = owners.get(&b.id).filter(|from| *from != key && !after_groups.contains_key(*from) && !hidden.contains_key(*from)) else { continue; };
                 let Some((_, record)) = sync.bookmarks.get(from).and_then(live_bookmark) else { continue; };
                 if record.book_id.value() == &b.book_id || installed.contains(record.book_id.value().as_str())
                     || resource(record.path.value()) != resource(&b.path) { continue; }
@@ -775,12 +798,12 @@ pub fn capture(before: &State, after: &mut State) -> Result<(), String> {
         // below, so this runs before the baseline is materialized. The person sees
         // one bookmark, so its hidden records in other editions go with it.
         let removed: Vec<BookmarkRecord> = sync.bookmarks.iter()
-            .filter(|(key, _)| !after_groups.contains_key(key.as_str()) && !hidden.contains(*key) && !moved.contains(*key))
+            .filter(|(key, _)| !after_groups.contains_key(key.as_str()) && !hidden.contains_key(*key) && !moved.contains(*key))
             .filter_map(|(_, gs)| live_bookmark(gs).map(|(_, b)| b.clone())).collect();
         for (key, gs) in &mut sync.bookmarks {
             if after_groups.contains_key(key.as_str()) || moved.contains(key) { continue; }
             let Some((_, live)) = live_bookmark(gs) else { continue; };
-            if !hidden.contains(key) || removed.iter().any(|b| same_moved_bookmark(b, live)) {
+            if !hidden.contains_key(key) || removed.iter().any(|b| same_moved_bookmark(b, live)) {
                 for b in gs.values_mut() { b.deleted = true; }
             }
         }
@@ -816,6 +839,7 @@ pub fn capture(before: &State, after: &mut State) -> Result<(), String> {
     }
     if sync.tracked_categories.positions { capture_positions(before, after, &mut sync, admitting_positions)?; }
     ensure_projection_ids(&mut sync);
+    if sync.tracked_categories.bookmarks { absorb_hidden(&mut sync, after)?; }
     // One validation per mutation: the pre-mutation document is covered by the
     // same rules, and every edit above only appends to already-valid registers.
     validate(&sync).map_err(|error| {
@@ -924,7 +948,7 @@ fn projected_bookmark(sync: &ReadingSync, id: &str) -> Result<Option<Bookmark>, 
 fn projected_bookmarks(sync: &ReadingSync, state: &State) -> Result<Vec<Bookmark>, String> {
     let hidden = hidden_bookmarks(sync, state);
     let mut result = Vec::new();
-    for id in sync.bookmarks.keys().filter(|id| !hidden.contains(*id)) {
+    for id in sync.bookmarks.keys().filter(|id| !hidden.contains_key(*id)) {
         if let Some(bookmark) = projected_bookmark(sync, id)? { result.push(bookmark); }
     }
     Ok(result)
@@ -951,6 +975,7 @@ pub fn apply(state: &mut State, snapshot: WireSnapshot, categories: Categories) 
         }
     }
     ensure_projection_ids(&mut sync);
+    if categories.bookmarks { absorb_hidden(&mut sync, state)?; }
     validate(&sync)?;
     let projected = if categories.bookmarks { Some(projected_bookmarks(&sync, state)?) } else { None };
     let changed = sync != state.reading_sync;
@@ -976,7 +1001,7 @@ fn add_conflict<T: Clone + PartialEq + Serialize>(out: &mut Vec<Conflict>, id: &
 pub fn conflicts(state: &State) -> Vec<Conflict> {
     let mut out = Vec::new();
     let hidden = hidden_bookmarks(&state.reading_sync, state);
-    for (id, gs) in state.reading_sync.bookmarks.iter().filter(|(id, _)| !hidden.contains(*id)) {
+    for (id, gs) in state.reading_sync.bookmarks.iter().filter(|(id, _)| !hidden.contains_key(*id)) {
         let Some((g, b)) = live_bookmark(gs) else { continue; };
         let title = b.title.value();
         let recreations: Vec<_> = gs.iter().filter(|(_, r)| !r.deleted).collect();

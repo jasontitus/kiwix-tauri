@@ -946,3 +946,28 @@ fn a_bookmark_moved_away_from_an_installed_archive_leaves_no_copy() {
     exchange(&mut a, &mut b);
     assert_eq!(only(&b).book_id, "other-uuid");
 }
+
+/// Without Replace a person removes the old edition and adds the new one. The
+/// bookmark shown so far then gives way to its record in the new edition, and
+/// what was written on this device must come along.
+#[test]
+fn adding_the_new_edition_by_hand_keeps_what_was_written_in_the_old_one() {
+    for receive_first in [true, false] {
+        let (mut a, mut b) = paired_editions();
+        transition(&mut a, "archive-uuid", "new-uuid");
+        edit(&mut a, |s| s.bookmarks[0].tags = vec!["new edition".into()]);
+        if receive_first { exchange(&mut a, &mut b); }
+        edit(&mut b, |s| s.bookmarks[0].note = "Written in the old edition".into());
+        edit(&mut b, |s| s.books.clear());
+        assert_eq!(only(&b).note, "Written in the old edition");
+        edit(&mut b, |s| s.books.push(book("new-uuid")));
+        exchange(&mut a, &mut b);
+        exchange(&mut a, &mut b);
+        for device in [&a, &b] {
+            assert_eq!(only(device).book_id, "new-uuid");
+            assert_eq!(only(device).note, "Written in the old edition");
+            assert_eq!(only(device).tags, ["new edition"]);
+            assert!(conflicts(device).is_empty(), "{:?}", conflicts(device));
+        }
+    }
+}
