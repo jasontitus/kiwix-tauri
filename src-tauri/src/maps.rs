@@ -243,6 +243,9 @@ impl MapDecision {
             state.settings.sharing_book_ids.retain(|id| id != old_id);
             state.settings.remap_pinned_book(old_id, new_id);
             if old_id != new_id {
+                if let Some(zoom) = state.settings.book_zoom.remove(old_id) {
+                    state.settings.book_zoom.insert(new_id.clone(), zoom);
+                }
                 state.remap_recent_searches(old_id, new_id);
                 // Open windows move their live tabs by this record. Without it
                 // they drop every tab of an archive that is gone.

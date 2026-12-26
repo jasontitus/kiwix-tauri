@@ -4209,6 +4209,7 @@ async fn explicit_map_replacement_verifies_before_switch_and_retires_old_reader_
         std::fs::write(&new_path, &bytes).unwrap();
         let new = load_book(new_path.to_str().unwrap(), true, true).unwrap();
         service.store.update(|state| {
+            state.settings.book_zoom.insert(old.metadata.id.clone(), 1.5);
             state.bookmarks.push(serde_json::from_value(json!({
                 "bookId":old.metadata.id,"path":"index.html","title":"Map bookmark"
             })).unwrap());
@@ -4246,6 +4247,7 @@ async fn explicit_map_replacement_verifies_before_switch_and_retires_old_reader_
         assert_eq!(state.books[0].metadata.id, new.metadata.id);
         assert_ne!(state.books[0].installation_id, old.installation_id);
         assert_eq!(state.books[0].added_at, old.added_at);
+        assert_eq!(state.settings.book_zoom, HashMap::from([(new.metadata.id.clone(), 1.5)]));
         assert_eq!(state.bookmarks[0].book_id, new.metadata.id);
         assert_eq!(state.history[0].book_id, new.metadata.id);
         assert_eq!(state.tabs[0].book_id.as_deref(), Some(new.metadata.id.as_str()));
