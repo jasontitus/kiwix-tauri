@@ -137,6 +137,24 @@ test("archive dialogs and editors recover without losing the current interaction
   await page.keyboard.press("Backspace");
   assert.equal(await page.$eval(tags, (node) => node.value), "one");
   await page.type(tags, ", three, one");
+  // Only a press and a release on the backdrop close the editor: neither a
+  // selection that ends outside nor a click on the dialog's own padding does.
+  const [field, edge] = await page.evaluate((selector) => [selector, "dialog[open]"].map((target) => {
+    const { left, top, width, height } = document.querySelector(target).getBoundingClientRect();
+    return { left, top, width, height };
+  }), tags);
+  const outside = [edge.left - 40, edge.top + edge.height / 2];
+  await page.mouse.move(field.left + field.width / 2, field.top + field.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(...outside, { steps: 4 });
+  await page.mouse.up();
+  await page.mouse.click(edge.left + 6, edge.top + edge.height / 2);
+  assert.equal(await page.$eval(tags, (node) => node.value), "one, three, one");
+  await page.mouse.click(...outside);
+  await page.waitForFunction(() => !document.querySelector("dialog[open]"));
+  await button(".reading-card", "Edit note and tags");
+  await page.click(tags, { count: 3 });
+  await page.type(tags, "one, three, one");
   await button("dialog[open]", "Save changes");
   assert.deepEqual((await calls("save_bookmark"))[0]?.args.bookmark.tags, ["one", "three"]);
 

@@ -129,7 +129,7 @@ import {
   type MediaCheckpointAuthority,
   type MediaPlaybackPosition,
 } from "../reader-media-checkpoint";
-import { confirmAction, errorText, withHighlightCount } from "./UI";
+import { confirmAction, errorText, isOnBackdrop, withHighlightCount } from "./UI";
 import "./reader.css";
 
 export type ReaderProps = {
@@ -754,6 +754,7 @@ function Dialog({
   dismissOnBackdrop?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
+  const pressed = useRef(false);
   // Keep the ownership check from this dialog's mount, including its reader
   // tab/interaction revision, rather than adopting a later destination.
   const focusOwner = useRef(canRestoreFocus);
@@ -783,13 +784,9 @@ function Dialog({
       className={`rw-dialog ${className}`}
       aria-label={title}
       aria-busy={busy}
+      onPointerDown={(event) => { pressed.current = isOnBackdrop(event); }}
       onClick={(event) => {
-        if (dismissOnBackdrop && event.target === event.currentTarget && !busy) {
-          const bounds = event.currentTarget.getBoundingClientRect();
-          if (event.clientX < bounds.left || event.clientX > bounds.right ||
-              event.clientY < bounds.top || event.clientY > bounds.bottom)
-            onClose();
-        }
+        if (dismissOnBackdrop && pressed.current && isOnBackdrop(event) && !busy) onClose();
       }}
       onCancel={(event) => {
         event.preventDefault();
