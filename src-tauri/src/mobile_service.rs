@@ -1861,10 +1861,6 @@ impl Service {
                 if let Err(error)=self.mobile_hotspot_stop().await { errors.push(error); }
             }
             crate::maps::clear_recipe_cache();
-            #[cfg(target_os="android")]
-            let maps=self.maps.lock().map_err(|_| "Map manager unavailable")?.clone();
-            #[cfg(target_os = "android")]
-            if let Some(manager)=maps { if let Err(error)=manager.pause().await {errors.push(error);} }
             #[cfg(target_os="ios")]
             {
                 if let Some(manager)=self.downloads.get() {if let Err(error)=manager.shutdown_for_background().await {errors.push(error);}}
@@ -1876,6 +1872,8 @@ impl Service {
             if let Some(manager)=self.downloads.get() {if let Err(error)=manager.shutdown().await {errors.push(error);}}
             let torrents=self.torrents.lock().map_err(|_| "Torrent manager unavailable")?.clone();
             if let Some(manager)=torrents {if let Err(error)=manager.suspend().await {errors.push(error);}}
+            let maps=self.maps.lock().map_err(|_| "Map manager unavailable")?.clone();
+            if let Some(manager)=maps {if let Err(error)=manager.pause().await {errors.push(error);}}
         }
         }
         #[cfg(target_os = "ios")]
