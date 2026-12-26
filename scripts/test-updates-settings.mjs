@@ -181,3 +181,22 @@ test("update listeners registered after cleanup are removed, not leaked", async 
   await turn();
   assert.deepEqual(mixed.state.unlistened.sort(), ["kiwix-update-available", "kiwix-update-progress"]);
 });
+
+// The shipped lines below the toolbar, for a status without an install offer.
+const [offer] = find((node) => ts.isConditionalExpression(node) && node.condition.getText(tree) === "status.available");
+assert.ok(offer, "Missing the update result");
+test("the panel only claims the latest version after a check that found nothing newer", () => {
+  const claims = (status, checking = false) => {
+    const context = vm.createContext({
+      status: { available: null, lastChecked: "2026-12-01T00:00:00Z", lastAvailableVersion: null, lastError: null, ...status },
+      checking, t: (key) => key, React: { createElement: (_type, _props, ...children) => children.join("") },
+    });
+    const code = ts.transpileModule(`(${offer.getText(tree)})`, { compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } });
+    return vm.runInContext(code.outputText, context) === "You have the latest version.";
+  };
+  assert.equal(claims({}), true);
+  assert.equal(claims({ lastError: "Kiwix could not reach the update server." }), false, "the check failed");
+  assert.equal(claims({ lastAvailableVersion: "9.9.9" }), false, "a newer version is known, but was not kept over a restart");
+  assert.equal(claims({ lastChecked: null }), false);
+  assert.equal(claims({}, true), false);
+});
