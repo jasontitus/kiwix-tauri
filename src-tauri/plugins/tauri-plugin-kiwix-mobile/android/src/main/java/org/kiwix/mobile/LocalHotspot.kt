@@ -92,7 +92,8 @@ internal class LocalHotspot(
             }
             nearbyRequire(currentQuicInterface() == iface, "NEARBY_HOTSPOT_ROUTE_LOST")
             // The Rust socket owner checks the socket type through the OS
-            // and exact SO_BINDTODEVICE + address binding. Android's Java Os
+            // and exact SO_BINDTODEVICE + address binding (kernels before 5.7
+            // refuse the first; the address alone is then used). Android's Java Os
             // interface-binding/type-inspection methods are not public SDK APIs.
             invoke.resolve(JSObject().put("address", iface.address.hostAddress).put("lease", quicLease)
                 .put("interfaceName", iface.name).put("interfaceIndex", iface.index).put("prefixLength", iface.prefix))

@@ -414,6 +414,7 @@ pub(super) async fn listen(handler: Handler, parent: CancellationToken, supplied
             (socket, Some(binding), addresses)
         };
         socket.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let tied = tied(&socket);
         let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(network::server_config()?), socket, Arc::new(quinn::TokioRuntime)).map_err(|e| e.to_string())?;
         let port = endpoint.local_addr().map_err(|e| e.to_string())?.port();
         let task = tokio::spawn(async move {
@@ -426,7 +427,7 @@ pub(super) async fn listen(handler: Handler, parent: CancellationToken, supplied
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break; };
                     let peer = incoming.remote_address().ip();
-                    let local = binding.map_or_else(|| hotspot.is_some_and(|network| in_network(network, peer)), |binding| binding.is_on_link_peer(peer).unwrap_or(false));
+                    let local = binding.map_or_else(|| hotspot.is_some_and(|network| in_network(network, peer) && (tied || only_network(network, addresses_now()))), |binding| binding.is_on_link_peer(peer).unwrap_or(false));
                     let peer_count = peers.lock().unwrap_or_else(|error| error.into_inner()).get(&peer).copied().unwrap_or(0);
                     if tasks.len() >= MAX_REQUESTS || peer_count >= MAX_PEER_REQUESTS || !local { crate::nearby_log!("[nearby] refuse peer={peer} local={local} tracked={} peer_slots={peer_count}", tasks.len()); incoming.refuse(); continue; }
                     *peers.lock().unwrap_or_else(|error| error.into_inner()).entry(peer).or_insert(0) += 1;
@@ -482,10 +483,37 @@ fn in_network((local, mask): (Ipv4Addr, Ipv4Addr), peer: IpAddr) -> bool {
     matches!(peer.to_canonical(), IpAddr::V4(peer) if (peer.is_private() || peer.is_link_local())
         && (u32::from(peer) ^ u32::from(local)) & u32::from(mask) == 0)
 }
+/// Whether the system keeps the socket on one interface. Android with an older
+/// kernel does not: such a socket gets packets for its address from everywhere.
+fn tied(socket: &std::net::UdpSocket) -> bool {
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    { socket2::SockRef::from(socket).device().is_ok_and(|device| device.is_some()) }
+    // Apple's native route adapter bound the supplied socket to its interface.
+    #[cfg(not(any(target_os = "android", target_os = "linux")))]
+    { let _ = socket; true }
+}
+fn addresses_now() -> Vec<Ipv4Addr> {
+    if_addrs::get_if_addrs().unwrap_or_default().into_iter()
+        .filter_map(|interface| match interface.addr { if_addrs::IfAddr::V4(row) => Some(row.ip), _ => None }).collect()
+}
+/// Answers to the hotspot's network leave through the hotspot only while no
+/// other interface has an address in it. A network joined later can bring one.
+fn only_network(network: (Ipv4Addr, Ipv4Addr), addresses: Vec<Ipv4Addr>) -> bool {
+    addresses.into_iter().filter(|ip| in_network(network, IpAddr::V4(*ip))).count() == 1
+}
 
 #[cfg(test)]
 mod network_tests {
-    use super::in_network;
+    use super::{in_network, only_network};
+    #[test]
+    fn an_untied_hotspot_refuses_everyone_while_another_interface_shares_its_network() {
+        let hotspot = ("192.168.43.1".parse().unwrap(), "255.255.255.0".parse().unwrap());
+        let now = |list: &[&str]| list.iter().map(|ip| ip.parse().unwrap()).collect::<Vec<_>>();
+        assert!(only_network(hotspot, now(&["127.0.0.1", "192.168.43.1", "192.168.1.5"])));
+        for list in [&["192.168.43.1", "192.168.43.9"][..], &["192.168.43.1", "192.168.43.1"], &["192.168.1.5"], &[]] {
+            assert!(!only_network(hotspot, now(list)), "{list:?}");
+        }
+    }
     #[test]
     fn a_hotspot_serves_its_own_network_only() {
         let hotspot = ("192.168.43.1".parse().unwrap(), "255.255.255.0".parse().unwrap());

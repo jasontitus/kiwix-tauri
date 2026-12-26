@@ -2263,6 +2263,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/native_pdf/windows_print.rs | {first}-{last} |  |
 | src-tauri/src/nearby_hotspot.rs | Android cannot bind QUIC to the exact temporary-hotspot interface: {error} |  |
 | src-tauri/src/nearby_hotspot.rs | Android did not retain the exact hotspot interface binding |  |
+| src-tauri/src/nearby_hotspot.rs | Another network of this device uses the same addresses as the temporary Wi-Fi. Turn that network off and try again |  |
 | src-tauri/src/nearby_hotspot.rs | Invalid native hotspot IPv4 address |  |
 | src-tauri/src/nearby_hotspot.rs | Invalid native hotspot IPv4 prefix |  |
 | src-tauri/src/nearby_hotspot.rs | Invalid native hotspot interface index |  |

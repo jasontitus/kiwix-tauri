@@ -109,7 +109,9 @@ impl JoinedRoute {
         Err("Automatic hotspot connections require a supported mobile device".into())
     }
     /// All OS socket operations remain with the Rust fd owner; no hidden Java
-    /// SDK methods, reflection, process binding, or weaker default-route fallback.
+    /// SDK methods, reflection, process binding, or default-route fallback. Only
+    /// a kernel that refuses the device binding gets a socket tied to the
+    /// hotspot address instead, under the conditions in `Receipt::check_alone`.
     #[cfg(target_os = "android")]
     pub(crate) fn hotspot_socket(reply: &serde_json::Value, peer: Option<Ipv4Addr>) -> Result<UdpSocket,String> {
         let receipt = hotspot::Receipt::parse(reply, peer)?;

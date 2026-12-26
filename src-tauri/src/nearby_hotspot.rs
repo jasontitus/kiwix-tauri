@@ -104,6 +104,28 @@ impl<'a> Receipt<'a> {
         Ok(())
     }
 
+    fn on_network(&self, row: &InterfaceAddress) -> bool {
+        row.address
+            .as_ref()
+            .and_then(|a| a.as_sockaddr_in())
+            .is_some_and(|a| (u32::from(a.ip()) ^ u32::from(self.address)) & self.mask == 0)
+    }
+
+    /// A socket that is bound to the address only still receives packets for it
+    /// from every interface. Peers must come from the hotspot's network, and
+    /// answers to that network leave through the hotspot, so nobody elsewhere
+    /// can finish a handshake. That ends when another interface has an address
+    /// in the same network: the answers could leave there.
+    #[cfg(any(target_os = "android", target_os = "linux", test))]
+    fn check_alone(&self, mut rows: impl Iterator<Item = InterfaceAddress>) -> Result<(), String> {
+        if rows.any(|row| {
+            row.interface_name.as_bytes() != self.name.as_bytes() && self.on_network(&row)
+        }) {
+            return Err("Another network of this device uses the same addresses as the temporary Wi-Fi. Turn that network off and try again".into());
+        }
+        Ok(())
+    }
+
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub(super) fn bind_socket(&self) -> Result<std::net::UdpSocket, String> {
         self.bind_socket_with(|socket, name| socket.bind_device(Some(name)))
@@ -121,7 +143,7 @@ impl<'a> Receipt<'a> {
         if socket.r#type().ok() != Some(Type::DGRAM) {
             return Err("The owned hotspot requires a UDP socket".into());
         }
-        match bind_device(&socket, self.name.as_bytes_with_nul()) {
+        let tied = match bind_device(&socket, self.name.as_bytes_with_nul()) {
             Ok(()) => {
                 if socket
                     .device()
@@ -131,22 +153,25 @@ impl<'a> Receipt<'a> {
                 {
                     return Err("Android did not retain the exact hotspot interface binding".into());
                 }
+                true
             }
             // Before Linux 5.7 only a privileged process may name a device.
-            // The address below belongs to this interface alone, peers are
-            // admitted only from its network, and the checks around the bind
-            // stay, so the socket is still confined to the hotspot.
-            Err(error) if error.raw_os_error() == Some(libc::EPERM) => {}
+            // This is weaker than the binding above: see `check_alone`, which
+            // the listener repeats for every connection.
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => false,
             Err(error) => {
                 return Err(format!(
                     "Android cannot bind QUIC to the exact temporary-hotspot interface: {error}"
                 ));
             }
-        }
+        };
         socket
             .bind(&std::net::SocketAddrV4::new(self.address, 0).into())
             .map_err(|e| e.to_string())?;
         self.check()?;
+        if !tied {
+            self.check_alone(getifaddrs().map_err(|error| error.to_string())?)?;
+        }
         Ok(socket.into())
     }
 }
@@ -209,6 +234,20 @@ mod tests {
             "192.168.23.255",
         ] {
             assert!(Receipt::parse(&json, Some(ip.parse().unwrap())).is_err());
+        }
+        // Without the device binding no other interface may share the network.
+        let other = |name: &str, ip: &str| InterfaceAddress {
+            interface_name: name.into(),
+            address: Some(SocketAddrV4::new(ip.parse().unwrap(), 0).into()),
+            ..row.clone()
+        };
+        for (rows, alone) in [
+            (vec![row.clone(), other("wlan0", "192.168.1.5")], true),
+            (vec![row.clone(), other("ap0", "192.168.23.7")], true),
+            (vec![row.clone(), other("wlan0", "192.168.23.5")], false),
+            (vec![other("wlan0", "192.168.23.1"), row.clone()], false),
+        ] {
+            assert_eq!(receipt.check_alone(rows.into_iter()).is_ok(), alone);
         }
         let wrong_address = SocketAddrV4::new("192.168.23.2".parse().unwrap(), 0);
         assert!(!receipt.matches(&InterfaceAddress {
