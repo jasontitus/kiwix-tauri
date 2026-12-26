@@ -33,7 +33,8 @@ reqwest13 = { package = "reqwest", version = "0.13", default-features = false, f
 tauri = { version = "2.12", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "1"
+# Saved scroll and media positions must read back as the exact same number.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json"] }
 bytes = "1"

@@ -61,6 +61,20 @@ fn saved_theme_hint_reads_only_valid_shell_themes() {
     assert_eq!(saved_theme_hint(&profile.0), None);
     assert_eq!(saved_theme_hint(&profile.0.join("missing")), None);
 }
+/// A saved number must read back as the same number, or every reload moves a
+/// reading position and a record compared with its saved copy looks edited.
+#[test]
+fn fractional_reading_positions_read_back_exactly() {
+    let mut value = 0.1f64;
+    for step in 0..4000 {
+        value = (value * 1.618_033_988_749_895 + f64::from(step) / 7.0) % 40_000.0;
+        let mut saved = tab("tab", "A/Page");
+        saved.scroll = value;
+        let read: Tab = serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(read.scroll.to_bits(), value.to_bits(), "{value:?}");
+    }
+}
+
 fn tab(id: &str, path: &str) -> Tab {
     Tab {
         restricted: false,
