@@ -12,7 +12,13 @@ unsafe extern "C" {
     fn kiwix_pdf_export_install(commit: unsafe extern "C" fn(*const c_char, *mut c_void, unsafe extern "C" fn(*mut c_void)) -> bool);
 }
 pub struct ExportAdmission(String);
-impl ExportAdmission { pub fn token(&self) -> &str { &self.0 } }
+impl ExportAdmission {
+    pub fn token(&self) -> &str { &self.0 }
+    /// Whether the system sheet has been opened: its one use is spent then.
+    pub fn handed_over(&self) -> bool {
+        !EXPORTS.lock().unwrap_or_else(|error| error.into_inner()).contains_key(&self.0)
+    }
+}
 impl Drop for ExportAdmission {
     fn drop(&mut self) { EXPORTS.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.0); }
 }

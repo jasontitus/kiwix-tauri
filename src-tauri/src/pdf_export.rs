@@ -329,7 +329,12 @@ impl Service {
                 retire_pdf_picker(self, admission.token(), export.as_mut()).await;
                 Err("Article PDF export was cancelled".into())
             },
-            _ = tokio::time::sleep(std::time::Duration::from_secs(90)) => {
+            // Only opening the sheet has a limit. The person can then browse
+            // folders or write a message for as long as they like.
+            _ = async {
+                tokio::time::sleep(std::time::Duration::from_secs(90)).await;
+                if admission.handed_over() { std::future::pending::<()>().await; }
+            } => {
                 retire_pdf_picker(self, admission.token(), export.as_mut()).await;
                 Err("The native PDF export picker timed out".into())
             },
