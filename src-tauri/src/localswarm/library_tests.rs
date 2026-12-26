@@ -25,6 +25,13 @@ fn explicit_snapshot_never_adds_received_installations_and_revokes_reinstalled_m
     assert_eq!(inventory.books.len(), 1); assert_eq!(inventory.books[0].id, book.metadata.id);
     store.update(|s| { s.books[0].installation_id = crate::store::new_installation_id(); Ok(()) }).unwrap();
     assert!(sources.inventory().is_err()); assert!(sources.principal(&book).is_err());
+    // Receivers refuse the whole list for one title they cannot accept.
+    for (title, shared) in [("A map\nof\tSpain ", "A map of Spain"), ("", "")] {
+        let mut odd = book.clone(); odd.metadata.title = title.into();
+        let sources = Sources::new(store.clone(), BTreeMap::from([(odd.metadata.id.clone(), odd)]),
+            "a".repeat(32), "sender-peer".into(), "Sender".into(), Arc::new(RateBudget::new(0)), CancellationToken::new());
+        assert_eq!(sources.inventory_books[0].title, shared);
+    }
     drop(sources); drop(store); std::fs::remove_dir_all(root).unwrap();
 }
 #[test]
