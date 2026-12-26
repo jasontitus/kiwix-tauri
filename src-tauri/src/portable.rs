@@ -498,6 +498,8 @@ pub fn relative_state(directory: &Path, state: &mut Value) -> Result<(), String>
     fn relative_path(directory: &Path, value: &mut Value) -> Result<(), String> {
         let path = Path::new(value.as_str().ok_or("Archive path is not a string")?);
         if let Ok(relative) = path.strip_prefix(directory) {
+            // `..` can lead out of the folder: an external location, as on load.
+            if relative.components().any(|part| part == Component::ParentDir) { return Ok(()); }
             let components = native_relative_components(relative.to_str().ok_or("Archive path is not Unicode")?)?;
             *value = serde_json::json!({ "portableComponents": components });
         }
@@ -628,6 +630,9 @@ mod tests {
         let mut state = original.clone();
         assert!(!paths.rebase_json(RecordKind::State, &mut state).unwrap());
         assert_eq!(state, original, "a path that is not normalized is never guessed at");
+        // The opened profile must also save again.
+        relative_state(&profile.data, &mut state).unwrap();
+        assert_eq!(state, original);
         // Automatic jobs still refuse such a path: they write to it.
         let mut jobs = json!({"jobs": [{
             "staging": dotted, "directory": profile.data, "metadata": null,
