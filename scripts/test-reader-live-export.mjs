@@ -85,6 +85,7 @@ function reader() {
     document, URL, TextEncoder, Uint8Array, btoa, Node: { ELEMENT_NODE: 1, TEXT_NODE: 3 },
     location: { href: document.baseURI, origin: "http://archive.localhost" }, sessionId: "session-1",
     window: { scrollX: 10, scrollY: 150 },
+    webglContexts: new WeakMap(),
     post: (type, data) => messages.push({ type, ...data }),
     getComputedStyle(node, pseudo) {
       const values = pseudo ? node.pseudoStyles?.[pseudo] || { content: "none" } : node.styles;

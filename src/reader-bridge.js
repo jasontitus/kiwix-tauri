@@ -11,6 +11,28 @@
     if (link.namespaceURI !== "http://www.w3.org/1999/xhtml") return link.href;
     return (link.localName === "area" ? nativeAreaHref : nativeAnchorHref).call(link);
   }
+  // A WebGL canvas loses its picture once the browser has shown it, so an
+  // export of the page would get an empty map. The picture is only kept when
+  // the canvas is told so before its first use, that is before archive scripts.
+  const webglContexts = new WeakMap();
+  if (typeof HTMLCanvasElement === "function") {
+    const native = HTMLCanvasElement.prototype.getContext;
+    const { getContext } = {
+      getContext(type) {
+        if (!["webgl", "webgl2", "experimental-webgl"].includes(type))
+          return Reflect.apply(native, this, arguments);
+        const given = arguments[1];
+        const attributes = Object.create(given !== null && typeof given === "object" ? given : null,
+          { preserveDrawingBuffer: { value: true, enumerable: true } });
+        const context = Reflect.apply(native, this, [type, attributes]);
+        if (context) webglContexts.set(this, context);
+        return context;
+      },
+    };
+    const property = Object.getOwnPropertyDescriptor(HTMLCanvasElement.prototype, "getContext");
+    if (property?.configurable)
+      Object.defineProperty(HTMLCanvasElement.prototype, "getContext", { ...property, value: getContext });
+  }
   // Archive scripts run in this same realm after this bootstrap and can replace
   // any prototype getter or method the bridge looks up later. Everything that
   // touches a message from the shell before its secrets are out of reach is
@@ -3845,7 +3867,12 @@
         result.textContent = `${node.paused ? "\u25b6" : "\u275a\u275a"} ${time(node.currentTime)} / ${time(node.duration)}`;
       } else if (tag === "CANVAS" || tag === "VIDEO") {
         result = document.createElement("img");
-        if (tag === "CANVAS") result.src = node.toDataURL("image/png");
+        if (tag === "CANVAS") {
+          const webgl = webglContexts.get(node);
+          if (webgl && (webgl.isContextLost() || !webgl.getContextAttributes()?.preserveDrawingBuffer))
+            throw new Error("A map or 3D view on this page could not be captured. Reload the page and try again.");
+          result.src = node.toDataURL("image/png");
+        }
         else if (node.readyState >= 2) {
           const canvas = document.createElement("canvas");
           canvas.width = node.videoWidth;
