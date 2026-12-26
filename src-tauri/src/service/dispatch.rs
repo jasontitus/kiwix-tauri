@@ -1994,14 +1994,8 @@ impl Service {
                             // so fallback scans still pick up future-mtime clock-skewed files
                             // and immediate maintenance commands.
                             #[cfg(desktop)]
-                            {
-                                let failures = service
-                                    .watch_failures
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner());
-                                if failures.should_skip(&canonical) {
-                                    continue;
-                                }
+                            if service.skips_monitored_file(&canonical)? {
+                                continue;
                             }
                             paths.push(path);
                         }

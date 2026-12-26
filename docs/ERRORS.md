@@ -2913,6 +2913,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/service.rs | crash_report_delete |  |
 | src-tauri/src/service.rs | debug_crash |  |
 | src-tauri/src/service.rs | discoveryId |  |
+| src-tauri/src/service.rs | duplicateOf |  |
 | src-tauri/src/service.rs | explicitOpenChoice |  |
 | src-tauri/src/service.rs | integrity_status |  |
 | src-tauri/src/service.rs | local-sharing-admission |  |

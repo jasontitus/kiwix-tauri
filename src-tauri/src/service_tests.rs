@@ -6554,6 +6554,148 @@ async fn a_cancelled_intake_stays_pending_and_does_not_orphan_its_copy() {
     let cutover = ImportCutover::begin(service.as_ref());
     let (paths, owned) = native_intake(&[&copy]);
     let result = service
+/// Two monitored folders on this filesystem, each seen with its archives, and
+/// the first book of the first folder with reader storage and a pin.
+#[cfg(all(desktop, unix))]
+async fn monitored_library(profile: &Profile) -> (Arc<Service>, PathBuf, PathBuf, Book) {
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let folder = |name: &str| {
+        let path = profile.0.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        path.canonicalize().unwrap()
+    };
+    let (first, second) = (folder("first"), folder("second"));
+    let watched = first.join("article.zim");
+    for path in [&watched, &first.join("stays.zim"), &second.join("other.zim")] {
+        fixture_with_new_uuid(path);
+        touch_archive(path);
+    }
+    service.store.update(|state| {
+        state.settings.monitor_directories = [&first, &second].map(|path| path.to_string_lossy().into_owned()).to_vec();
+        Ok(())
+    }).unwrap();
+    for directory in [&first, &second] {
+        service.reconcile_watched_directory(directory.clone(), false).await.unwrap();
+    }
+    let book = service.store.read().unwrap().books.into_iter().find(|book| Path::new(&book.path) == watched).unwrap();
+    service.store.update(|state| {
+        state.reader_storage.insert(book.installation_id.clone(), json!({"cookie": "kept"}));
+        state.settings.pinned_book_ids.push(book.metadata.id.clone());
+        state.books.iter_mut().find(|saved| saved.metadata.id == book.metadata.id).unwrap().managed = true;
+        Ok(())
+    }).unwrap();
+    (service, first, second, book)
+}
+
+#[cfg(all(desktop, unix))]
+fn assert_followed(service: &Service, book: &Book, path: &Path) {
+    let state = service.store.read().unwrap();
+    assert_eq!(state.books.len(), 3);
+    let saved = state.books.iter().find(|saved| saved.metadata.id == book.metadata.id).expect("the book left the library");
+    assert_eq!(Path::new(&saved.path), path);
+    assert!(saved.available);
+    assert!(!saved.managed, "a file that someone else put there is not Kiwix's own");
+    assert_eq!((&saved.installation_id, &saved.added_at), (&book.installation_id, &book.added_at));
+    assert!(state.reader_storage.contains_key(&book.installation_id));
+    assert!(state.settings.pinned_book_ids.contains(&book.metadata.id));
+}
+
+#[cfg(all(desktop, unix))]
+#[tokio::test]
+async fn a_renamed_monitored_archive_keeps_its_library_entry() {
+    use crate::watch::WatchMessage;
+    // The folder settles first, the file does, or only the periodic scan runs.
+    for order in 0..3 {
+        let profile = Profile::new();
+        let (service, first, _, book) = monitored_library(&profile).await;
+        let renamed = first.join("renamed.zim");
+        std::fs::rename(&book.path, &renamed).unwrap();
+        match order {
+            0 => service.apply_watch(WatchMessage::SettledDirectory(first.clone())).await.unwrap(),
+            1 => service.apply_watch(WatchMessage::SettledFile(renamed.clone())).await.unwrap(),
+            _ => { service.clone().dispatch("library_maintenance", json!({})).await.unwrap(); }
+        }
+        assert_followed(&service, &book, &renamed);
+        service.apply_watch(WatchMessage::SettledDirectory(first.clone())).await.unwrap();
+        assert_followed(&service, &book, &renamed);
+        service.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(all(desktop, unix))]
+#[tokio::test]
+async fn an_archive_moved_between_monitored_folders_keeps_its_library_entry() {
+    for source_first in [true, false] {
+        let profile = Profile::new();
+        let (service, first, second, book) = monitored_library(&profile).await;
+        let moved = second.join("moved.zim");
+        std::fs::rename(&book.path, &moved).unwrap();
+        let order = if source_first { [&first, &second] } else { [&second, &first] };
+        for directory in order {
+            service.reconcile_watched_directory(directory.clone(), false).await.unwrap();
+        }
+        assert_followed(&service, &book, &moved);
+        service.shutdown().await.unwrap();
+    }
+    // Still being copied when the original is deleted: its entry waits for it.
+    let profile = Profile::new();
+    let (service, first, second, book) = monitored_library(&profile).await;
+    let moved = second.join("moved.zim");
+    let bytes = std::fs::read(&book.path).unwrap();
+    std::fs::write(&moved, &bytes[..bytes.len() / 2]).unwrap();
+    std::fs::remove_file(&book.path).unwrap();
+    service.reconcile_watched_directory(first.clone(), false).await.unwrap();
+    assert!(service.store.book(&book.metadata.id).unwrap().is_some());
+    std::fs::write(&moved, &bytes).unwrap();
+    touch_archive(&moved);
+    service.apply_watch(crate::watch::WatchMessage::SettledFile(moved.clone())).await.unwrap();
+    assert_followed(&service, &book, &moved);
+    service.shutdown().await.unwrap();
+}
+
+#[cfg(all(desktop, unix))]
+#[tokio::test]
+async fn an_entry_follows_only_a_file_that_left_a_mounted_folder() {
+    let profile = Profile::new();
+    let (service, first, _, book) = monitored_library(&profile).await;
+    // A copy beside the original changes nothing, and is not taken for damaged.
+    let copy = first.join("copy.zim");
+    std::fs::copy(&book.path, &copy).unwrap();
+    touch_archive(&copy);
+    service.reconcile_watched_directory(first.clone(), false).await.unwrap();
+    assert_eq!(path_of_book(&service, &book).as_deref(), Some(book.path.as_str()));
+    assert!(service.skips_monitored_file(&copy).unwrap(), "an unchanged duplicate is not verified again");
+    // The folder is another filesystem than the one that held the book.
+    std::fs::rename(&book.path, profile.0.join("elsewhere.zim")).unwrap();
+    *service.watched_devices.lock().unwrap().get_mut(&first).unwrap() ^= 1;
+    service.reconcile_watched_directory(first.clone(), false).await.unwrap();
+    assert_eq!(path_of_book(&service, &book).as_deref(), Some(book.path.as_str()));
+    assert!(service.skips_monitored_file(&copy).unwrap());
+    // Back on it, the remaining copy takes the entry over.
+    *service.watched_devices.lock().unwrap().get_mut(&first).unwrap() ^= 1;
+    service.reconcile_watched_directory(first.clone(), false).await.unwrap();
+    assert_followed(&service, &book, &copy);
+    service.shutdown().await.unwrap();
+
+    // The person removes the book: the copy it was refused for is admitted.
+    let profile = Profile::new();
+    let (service, first, _, book) = monitored_library(&profile).await;
+    let copy = first.join("copy.zim");
+    std::fs::copy(&book.path, &copy).unwrap();
+    touch_archive(&copy);
+    service.reconcile_watched_directory(first.clone(), false).await.unwrap();
+    std::fs::remove_file(&book.path).unwrap();
+    service.store.update(|state| { state.books.retain(|saved| saved.metadata.id != book.metadata.id); Ok(()) }).unwrap();
+    service.clone().dispatch("library_maintenance", json!({})).await.unwrap();
+    assert_eq!(path_of_book(&service, &book).as_deref(), Some(copy.to_str().unwrap()));
+    service.shutdown().await.unwrap();
+}
+
+#[cfg(all(desktop, unix))]
+fn path_of_book(service: &Service, book: &Book) -> Option<String> {
+    service.store.book(&book.metadata.id).unwrap().map(|book| book.path)
+}
+
         .admit_intake_batch(paths, owned, Some("native-incoming:suspended".into()), "main")
         .await
         .unwrap();

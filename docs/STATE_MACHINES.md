@@ -307,6 +307,8 @@ Queued → Verifying → Ready / Failed. Ready → `ack` removes the entry. Fail
 ### 5.3 Monitored folders (`watch.rs`)
 
 - **Per file:** unobserved → pending (re-armed on a fingerprint change) → settled after 1 s of quiet → `apply_watch` (under the admission and privacy read leases).
+- **Renamed or moved archive:** a verified file with the archive ID and size of an entry whose own file is gone takes that entry over (path only; the installation, reader storage, pin and tabs stay, `managed` is dropped). Guard: the entry's folder is monitored and still on the filesystem this run saw holding its archives, as for retirement, and no torrent share is active. Before a folder's missing book is retired, candidates in the other monitored folders are admitted first, and a candidate still being written keeps the entry.
+- **Duplicate:** a file refused because the library has the archive elsewhere is skipped only while that entry exists and may not be taken over. Only other failures count as a damaged file until the file changes.
 - **Shutdown:** stop flag → `quit` token, which interrupts only the wait for the next message. **An observation being applied is drained for up to `DRAIN_LIMIT` (5 s)**. After that the consumer is aborted, and the still-running blocking import refuses to register because `import_monitored_paths` checks `ensure_running` before `register_books` (fix F-5).
 
 ### 5.4 Library move journals (`library_files.rs`, `library_root.rs`)

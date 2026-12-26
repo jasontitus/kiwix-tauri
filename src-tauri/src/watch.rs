@@ -144,14 +144,16 @@ fn path_key(path: &Path) -> String {
 /// Imports that already failed for an unchanged file version. Re-opening a
 /// corrupt archive on every directory re-check is pointless and expensive;
 /// a changed size or modification time retries, matching `kiwix-desktop`'s
-/// unchanged-known-bad bookkeeping.
+/// unchanged-known-bad bookkeeping. A good file refused only because the
+/// library already has that archive elsewhere names the book it lost to: such a
+/// refusal ends with that book, not with a change of the file.
 #[derive(Default)]
-pub(crate) struct FailureLog(HashMap<String, Fingerprint>);
+pub(crate) struct FailureLog(HashMap<String, (Fingerprint, Option<String>)>);
 
 impl FailureLog {
     pub(crate) fn should_skip(&self, path: &Path) -> bool {
         match (self.0.get(&path_key(path)), fingerprint(path)) {
-            (Some(recorded), Some(current)) => *recorded == current,
+            (Some((recorded, _)), Some(current)) => *recorded == current,
             _ => false,
         }
     }
@@ -169,6 +171,20 @@ impl FailureLog {
             self.0.remove(&path_key(path));
             return;
         }
+        self.insert(path, None);
+    }
+
+    /// The whole archive was verified, so a split one is complete as well.
+    pub(crate) fn record_duplicate(&mut self, path: &Path, book_id: &str) {
+        self.insert(path, Some(book_id.to_owned()));
+    }
+
+    /// The book this unchanged file was refused for, if that was the reason.
+    pub(crate) fn duplicate_of(&self, path: &Path) -> Option<&str> {
+        self.0.get(&path_key(path)).and_then(|(_, book)| book.as_deref())
+    }
+
+    fn insert(&mut self, path: &Path, duplicate: Option<String>) {
         let Some(current) = fingerprint(path) else {
             self.0.remove(&path_key(path));
             return;
@@ -177,7 +193,7 @@ impl FailureLog {
         if self.0.len() >= MAX_KNOWN_BAD && !self.0.contains_key(&key) {
             self.0.clear();
         }
-        self.0.insert(key, current);
+        self.0.insert(key, (current, duplicate));
     }
 
     pub(crate) fn clear(&mut self, path: &Path) {

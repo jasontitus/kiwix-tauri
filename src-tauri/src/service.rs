@@ -2081,6 +2081,8 @@ impl Service {
         let mut books = Vec::new();
         let mut errors = Vec::new();
         for path in paths {
+            #[cfg(desktop)]
+            let mut duplicate = None;
             let result = (|| {
                 // A path one of our own publishers still owns must never be
                 // opened: the metadata read below is the first point where a
@@ -2110,6 +2112,15 @@ impl Service {
                 // Verification can outlive a bounded watcher drain at Quit:
                 // never register a book once shutdown has begun.
                 self.ensure_running()?;
+                #[cfg(desktop)]
+                {
+                    if let Some(moved) = self.follow_moved_archive(&book)? {
+                        return Ok(Some(moved));
+                    }
+                    duplicate = self.store.book(&book.metadata.id)?
+                        .filter(|existing| Path::new(&existing.path) != Path::new(&book.path))
+                        .map(|existing| existing.metadata.id);
+                }
                 self.register_books(std::slice::from_ref(&book), None)?;
                 self.store.book(&book.metadata.id)?
                     .map(Some)
@@ -2118,12 +2129,97 @@ impl Service {
             match result {
                 Ok(Some(book)) => books.push(book),
                 Ok(None) => {}
+                #[cfg(desktop)]
+                Err(error) => errors.push(json!({"path":path,"error":error,"duplicateOf":duplicate})),
+                #[cfg(not(desktop))]
                 Err(error) => errors.push(json!({"path":path,"error":error})),
             }
         }
         #[cfg(mobile)]
         if !books.is_empty() { self.mobile_apply_archive_backup()?; }
         Ok(json!({"books":books.iter().map(Book::shell_value).collect::<Vec<_>>(),"errors":errors}))
+    }
+    /// Whether a library entry may follow its archive to another path: its file
+    /// is gone from a monitored folder that is known to be mounted. The same
+    /// evidence that would otherwise retire the entry.
+    #[cfg(desktop)]
+    fn archive_left_monitored_folder(&self, book: &Book) -> Result<bool, String> {
+        let path = Path::new(&book.path);
+        if book.source_reference.is_some()
+            || !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Ok(false);
+        }
+        let settings = self.store.settings()?;
+        let Some(directory) = crate::watch::monitored_directories(&settings)
+            .into_iter()
+            .find(|directory| crate::watch::is_direct_child(path, directory))
+        else {
+            return Ok(false);
+        };
+        Ok(directory.is_dir()
+            && self.watched_folder_evidence(&directory, watched_directory_device(&directory), false, true).1
+            && self.active_torrent_share(&book.metadata.id)?.is_none())
+    }
+    /// A renamed or moved archive in the monitored folders keeps its library
+    /// entry, with its installation, reader storage, pin and open tabs. Only the
+    /// entry changes, never a file. `book` was just verified. The same archive ID
+    /// and size at another path do not prove that Kiwix wrote this file, so the
+    /// entry is no longer managed by it, as after Locate.
+    #[cfg(desktop)]
+    fn follow_moved_archive(&self, book: &Book) -> Result<Option<Book>, String> {
+        let Some(old) = self.store.book(&book.metadata.id)? else {
+            return Ok(None);
+        };
+        if Path::new(&old.path) == Path::new(&book.path)
+            || old.metadata.size != book.metadata.size
+            || !self.archive_left_monitored_folder(&old)?
+        {
+            return Ok(None);
+        }
+        let moved = self.store.update(|state| {
+            Self::refuse_edition_files(state, book)?;
+            let Some(existing) = state.books.iter_mut().find(|existing| {
+                existing.metadata.id == old.metadata.id
+                    && existing.installation_id == old.installation_id
+                    && existing.path == old.path
+                    && existing.source_reference.is_none()
+            }) else {
+                return Ok(None);
+            };
+            let before = existing.clone();
+            existing.path.clone_from(&book.path);
+            existing.available = book.available;
+            existing.managed = false;
+            let after = existing.clone();
+            state.reconcile_edition_relocation(&before, &after)?;
+            Ok(Some(after))
+        })?;
+        if let Some(moved) = &moved {
+            self.books_registered(std::slice::from_ref(moved), None, false);
+        }
+        Ok(moved)
+    }
+    /// Whether an unchanged file that was refused before is still refused.
+    #[cfg(desktop)]
+    pub(crate) fn skips_monitored_file(&self, path: &Path) -> Result<bool, String> {
+        let duplicate = {
+            let failures = self
+                .watch_failures
+                .lock()
+                .map_err(|_| "Monitored folder state unavailable")?;
+            if !failures.should_skip(path) {
+                return Ok(false);
+            }
+            failures.duplicate_of(path).map(str::to_owned)
+        };
+        let Some(id) = duplicate else {
+            return Ok(true);
+        };
+        match self.store.book(&id)? {
+            Some(book) => Ok(!self.archive_left_monitored_folder(&book)?),
+            None => Ok(false),
+        }
     }
     /// Start live monitoring of the configured folders. Called once from the
     /// background maintenance task; the periodic scan keeps running regardless.
@@ -2190,14 +2286,10 @@ impl Service {
                 // device: a share can be remounted at a different device with
                 // one file visible. Only the directory reconciliation, which
                 // sees the whole folder, may note a new device.
-                {
-                    let failures = self
-                        .watch_failures
-                        .lock()
-                        .map_err(|_| "Monitored folder state unavailable")?;
-                    if failures.should_skip(&path) {
-                        return Ok(());
-                    }
+                let service = self.clone();
+                let candidate = path.clone();
+                if blocking(move || service.skips_monitored_file(&candidate)).await? {
+                    return Ok(());
                 }
                 if self.store.has_book_at_path(&path)? {
                     if let Ok(mut failures) = self.watch_failures.lock() {
@@ -2209,7 +2301,8 @@ impl Service {
                 let candidate = path.to_string_lossy().into_owned();
                 let result =
                     blocking(move || service.import_monitored_paths(vec![candidate])).await?;
-                self.record_watch_result(&result)
+                self.record_watch_result(&result)?;
+                self.revoke_moved_shares(&result).await
             }
             crate::watch::WatchMessage::SettledDirectory(directory) => {
                 if !directories
@@ -2222,6 +2315,17 @@ impl Service {
                     .await
             }
         }
+    }
+    /// A nearby share offers one file at one path; an entry that followed its
+    /// archive elsewhere no longer backs it.
+    #[cfg(desktop)]
+    async fn revoke_moved_shares(&self, result: &Value) -> Result<(), String> {
+        if result["books"].as_array().is_some_and(|books| !books.is_empty()) {
+            if let Some(manager) = self.localswarm.get() {
+                manager.revoke_invalid_sources().await?;
+            }
+        }
+        Ok(())
     }
     #[cfg(desktop)]
     fn record_watch_result(&self, result: &Value) -> Result<(), String> {
@@ -2253,7 +2357,10 @@ impl Service {
             if error.get("error").and_then(Value::as_str) == Some(crate::imports::IMPORT_CANCELLED) {
                 continue;
             }
-            failures.record(Path::new(path));
+            match error.get("duplicateOf").and_then(Value::as_str) {
+                Some(book) => failures.record_duplicate(Path::new(path), book),
+                None => failures.record(Path::new(path)),
+            }
             eprintln!(
                 "Monitored folders: {path}: {}",
                 error
@@ -2287,16 +2394,20 @@ impl Service {
         let Some((directory, present, device)) = scanned else {
             return Ok(());
         };
+        let known_books = |state: &store::State| -> Vec<Book> {
+            state
+                .books
+                .iter()
+                .filter(|book| {
+                    book.source_reference.is_none()
+                        && crate::watch::is_direct_child(Path::new(&book.path), &directory)
+                })
+                .cloned()
+                .collect()
+        };
         let state = self.store.read()?;
-        let known: Vec<Book> = state
-            .books
-            .iter()
-            .filter(|book| {
-                book.source_reference.is_none()
-                    && crate::watch::is_direct_child(Path::new(&book.path), &directory)
-            })
-            .cloned()
-            .collect();
+        let known = known_books(&state);
+        let monitored = crate::watch::monitored_directories(&state.settings);
         let open: HashSet<String> = state
             .tabs
             .iter()
@@ -2310,34 +2421,29 @@ impl Service {
             .collect();
         drop(state);
 
-        let mut imports = Vec::new();
-        for path in &present {
-            if known
-                .iter()
-                .any(|book| crate::watch::same_path(Path::new(&book.path), path))
-            {
-                continue;
+        let unknown: Vec<PathBuf> = present
+            .iter()
+            .filter(|path| !known.iter().any(|book| crate::watch::same_path(Path::new(&book.path), path)))
+            .cloned()
+            .collect();
+        let service = self.clone();
+        let result = blocking(move || {
+            let mut imports = Vec::new();
+            for path in unknown {
+                if crate::watch::is_settled(&path) && !service.skips_monitored_file(&path)? {
+                    imports.push(path.to_string_lossy().into_owned());
+                }
             }
-            if !crate::watch::is_settled(path) {
-                continue;
-            }
-            let skipped = self
-                .watch_failures
-                .lock()
-                .map_err(|_| "Monitored folder state unavailable")?
-                .should_skip(path);
-            if !skipped {
-                imports.push(path.to_string_lossy().into_owned());
-            }
-        }
-        let mut imported = false;
-        if !imports.is_empty() {
             imports.sort();
-            let service = self.clone();
-            let result = blocking(move || service.import_monitored_paths(imports)).await?;
-            self.record_watch_result(&result)?;
-            imported = result["books"].as_array().is_some_and(|books| !books.is_empty());
-        }
+            if imports.is_empty() { return Ok(Value::Null); }
+            service.import_monitored_paths(imports)
+        })
+        .await?;
+        self.record_watch_result(&result)?;
+        self.revoke_moved_shares(&result).await?;
+        let imported = result["books"].as_array().is_some_and(|books| !books.is_empty());
+        // An archive renamed in this folder is in the library at its new path now.
+        let known = known_books(&self.store.read()?);
 
         // A monitored folder that is a mount point lists as an empty (or
         // unrelated) directory while its volume or share is not mounted, and
@@ -2363,11 +2469,20 @@ impl Service {
         if !retire {
             return Ok(());
         }
+        // It may have been moved to another monitored folder whose own events
+        // come later. Admit it there first, so that its entry follows it.
+        let (moved, arriving) = {
+            let service = self.clone();
+            let missing: Vec<Book> = known.iter().filter(|book| !is_present(book)).cloned().collect();
+            let others: Vec<PathBuf> = monitored.into_iter()
+                .filter(|other| !crate::watch::same_path(other, &directory))
+                .collect();
+            blocking(move || service.import_moved_archives(&missing, &others, portable)).await?
+        };
+        self.record_watch_result(&moved)?;
+        self.revoke_moved_shares(&moved).await?;
         for book in known {
-            if present
-                .iter()
-                .any(|path| crate::watch::same_path(path, Path::new(&book.path)))
-            {
+            if is_present(&book) || arriving.contains(&book.metadata.id) {
                 continue;
             }
             // kiwix-desktop leaves a book that is open in a tab alone; removing
@@ -2378,6 +2493,47 @@ impl Service {
             self.retire_missing_watched_book(&book).await?;
         }
         Ok(())
+    }
+    /// Import the files in `directories` that can be one of the `missing` books.
+    /// Also names the books for which such a file is still being written: they
+    /// are kept, and that file's own settling decides.
+    #[cfg(desktop)]
+    fn import_moved_archives(
+        &self,
+        missing: &[Book],
+        directories: &[PathBuf],
+        portable: bool,
+    ) -> Result<(Value, HashSet<String>), String> {
+        let split = |path: &Path| {
+            path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("zimaa"))
+        };
+        let mut imports = Vec::new();
+        let mut arriving = HashSet::new();
+        for directory in directories {
+            for path in scan_watched_directory(directory, portable).unwrap_or_default() {
+                let Ok(size) = std::fs::metadata(&path).map(|metadata| metadata.len()) else { continue };
+                let settled = crate::watch::is_settled(&path);
+                // A finished single file must have the archive's size. The first
+                // part of a split one, or a file still growing, proves nothing yet.
+                let candidates: Vec<&Book> = missing.iter().filter(|book| {
+                    split(&path) == split(Path::new(&book.path))
+                        && (split(&path) || size == book.metadata.size || (!settled && size < book.metadata.size))
+                }).collect();
+                if candidates.is_empty() || self.store.has_book_at_path(&path)? {
+                    continue;
+                }
+                if !settled {
+                    arriving.extend(candidates.into_iter().map(|book| book.metadata.id.clone()));
+                } else if !self.skips_monitored_file(&path)? {
+                    imports.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        if imports.is_empty() {
+            return Ok((Value::Null, arriving));
+        }
+        imports.sort();
+        Ok((self.import_monitored_paths(imports)?, arriving))
     }
     /// Note the filesystem a monitored folder was on while it visibly held
     /// archives (see `reconcile_watched_directory`).
@@ -2422,7 +2578,8 @@ impl Service {
             else {
                 return Ok(());
             };
-            if existing.installation_id != installation_id {
+            // An entry that followed its file to another path is not missing.
+            if existing.installation_id != installation_id || existing.path != book.path {
                 return Ok(());
             }
             // Re-check under the transaction: a reader may have opened the book
@@ -2460,20 +2617,25 @@ impl Service {
         Ok(())
     }
 
+    fn refuse_edition_files(state: &store::State, book: &Book) -> Result<(), String> {
+        if state.edition_intents.iter().any(|intent| intent.destination == book.path)
+            || state.edition_transactions.iter().any(|transaction|
+                // A completed rollback retains history, not import
+                // authority over the preserved original after removal.
+                // Nor does an original the person chose to delete.
+                transaction.rolled_back_installation_id.is_none()
+                    && !transaction.original_discarded
+                    && (transaction.original.path == book.path || transaction.replacement.path == book.path
+                        || transaction.rollback_book.as_ref().is_some_and(|saved| saved.path == book.path)))
+        {
+            return Err("This file belongs to an archive edition decision. Review it in Downloads instead of importing it separately".into());
+        }
+        Ok(())
+    }
+
     fn register_books_state(state: &mut store::State, books: &[Book], receipt: Option<&str>) -> Result<bool, String> {
         for book in books {
-            if state.edition_intents.iter().any(|intent| intent.destination == book.path)
-                || state.edition_transactions.iter().any(|transaction|
-                    // A completed rollback retains history, not import
-                    // authority over the preserved original after removal.
-                    // Nor does an original the person chose to delete.
-                    transaction.rolled_back_installation_id.is_none()
-                        && !transaction.original_discarded
-                        && (transaction.original.path == book.path || transaction.replacement.path == book.path
-                            || transaction.rollback_book.as_ref().is_some_and(|saved| saved.path == book.path)))
-            {
-                return Err("This file belongs to an archive edition decision. Review it in Downloads instead of importing it separately".into());
-            }
+            Self::refuse_edition_files(state, book)?;
         }
         // Canonical file paths are resolved before this transaction. Never
         // probe every installed path here: one unavailable NAS would block
