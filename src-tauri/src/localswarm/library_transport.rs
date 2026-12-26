@@ -394,11 +394,13 @@ pub(super) async fn listen(handler: Handler, parent: CancellationToken, supplied
         return Ok(Listener { port, addresses, cancel, native: true, task: Some(task) });
     }
     {
+        let mut hotspot = None;
         let (socket, binding, addresses) = if let Some((socket, addresses)) = supplied {
             let local = socket.local_addr().map_err(|e| e.to_string())?;
             if addresses != [local.ip().to_string()] || !local.ip().is_ipv4() || !network::usable_address(local.ip()) {
                 return Err("The supplied library socket does not own its advertised address".into());
             }
+            hotspot = Some(own_network(local.ip())?);
             (socket, None, addresses)
         } else {
             let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))
@@ -424,7 +426,7 @@ pub(super) async fn listen(handler: Handler, parent: CancellationToken, supplied
                 incoming = endpoint.accept() => {
                     let Some(incoming) = incoming else { break; };
                     let peer = incoming.remote_address().ip();
-                    let local = binding.map_or_else(|| matches!(peer, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local()), |binding| binding.is_on_link_peer(peer).unwrap_or(false));
+                    let local = binding.map_or_else(|| hotspot.is_some_and(|network| in_network(network, peer)), |binding| binding.is_on_link_peer(peer).unwrap_or(false));
                     let peer_count = peers.lock().unwrap_or_else(|error| error.into_inner()).get(&peer).copied().unwrap_or(0);
                     if tasks.len() >= MAX_REQUESTS || peer_count >= MAX_PEER_REQUESTS || !local { crate::nearby_log!("[nearby] refuse peer={peer} local={local} tracked={} peer_slots={peer_count}", tasks.len()); incoming.refuse(); continue; }
                     *peers.lock().unwrap_or_else(|error| error.into_inner()).entry(peer).or_insert(0) += 1;
@@ -464,6 +466,31 @@ pub(super) async fn listen(handler: Handler, parent: CancellationToken, supplied
             endpoint.wait_idle().await;
         });
         Ok(Listener { port, addresses, cancel, native: false, task: Some(task) })
+    }
+}
+
+/// The network of the interface that has `local`: a hotspot listener serves
+/// that network only, also where the kernel cannot tie the socket to it.
+fn own_network(local: IpAddr) -> Result<(Ipv4Addr, Ipv4Addr), String> {
+    if_addrs::get_if_addrs().map_err(|error| error.to_string())?.into_iter()
+        .find_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(row) if IpAddr::V4(row.ip) == local => Some((row.ip, row.netmask)),
+            _ => None,
+        }).ok_or_else(|| "The supplied library socket has no live interface".into())
+}
+fn in_network((local, mask): (Ipv4Addr, Ipv4Addr), peer: IpAddr) -> bool {
+    matches!(peer.to_canonical(), IpAddr::V4(peer) if (peer.is_private() || peer.is_link_local())
+        && (u32::from(peer) ^ u32::from(local)) & u32::from(mask) == 0)
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::in_network;
+    #[test]
+    fn a_hotspot_serves_its_own_network_only() {
+        let hotspot = ("192.168.43.1".parse().unwrap(), "255.255.255.0".parse().unwrap());
+        for peer in ["192.168.43.7", "::ffff:192.168.43.7"] { assert!(in_network(hotspot, peer.parse().unwrap()), "{peer}"); }
+        for peer in ["192.168.1.7", "10.0.0.7", "8.8.8.8", "fe80::7"] { assert!(!in_network(hotspot, peer.parse().unwrap()), "{peer}"); }
     }
 }
 

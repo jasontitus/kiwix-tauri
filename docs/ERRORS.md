@@ -1215,6 +1215,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/localswarm/library_transport.rs | No nearby QUIC endpoint |  |
 | src-tauri/src/localswarm/library_transport.rs | The selected native QUIC interface is unavailable |  |
 | src-tauri/src/localswarm/library_transport.rs | The supplied library socket does not own its advertised address |  |
+| src-tauri/src/localswarm/library_transport.rs | The supplied library socket has no live interface |  |
 | src-tauri/src/localswarm/library_transport.rs | Trailing library response payload |  |
 | src-tauri/src/localswarm/library_transport.rs | made no progress |  |
 | src-tauri/src/localswarm/library_transport.rs | not a local peer |  |
@@ -2260,6 +2261,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/native_pdf/windows_print.rs | The live article is too wide for the selected printer scale |  |
 | src-tauri/src/native_pdf/windows_print.rs | Unsupported printer duplex setting |  |
 | src-tauri/src/native_pdf/windows_print.rs | {first}-{last} |  |
+| src-tauri/src/nearby_hotspot.rs | Android cannot bind QUIC to the exact temporary-hotspot interface: {error} |  |
 | src-tauri/src/nearby_hotspot.rs | Android did not retain the exact hotspot interface binding |  |
 | src-tauri/src/nearby_hotspot.rs | Invalid native hotspot IPv4 address |  |
 | src-tauri/src/nearby_hotspot.rs | Invalid native hotspot IPv4 prefix |  |

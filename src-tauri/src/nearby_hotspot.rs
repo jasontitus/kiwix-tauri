@@ -106,6 +106,14 @@ impl<'a> Receipt<'a> {
 
     #[cfg(any(target_os = "android", target_os = "linux"))]
     pub(super) fn bind_socket(&self) -> Result<std::net::UdpSocket, String> {
+        self.bind_socket_with(|socket, name| socket.bind_device(Some(name)))
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    fn bind_socket_with(
+        &self,
+        bind_device: impl FnOnce(&socket2::Socket, &[u8]) -> std::io::Result<()>,
+    ) -> Result<std::net::UdpSocket, String> {
         use socket2::{Domain, Protocol, Socket, Type};
         self.check()?;
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
@@ -113,18 +121,27 @@ impl<'a> Receipt<'a> {
         if socket.r#type().ok() != Some(Type::DGRAM) {
             return Err("The owned hotspot requires a UDP socket".into());
         }
-        socket
-            .bind_device(Some(self.name.as_bytes_with_nul()))
-            .map_err(|e| {
-                format!("Android cannot bind QUIC to the exact temporary-hotspot interface: {e}")
-            })?;
-        if socket
-            .device()
-            .map_err(|_| "Android did not retain the exact hotspot interface binding")?
-            .as_deref()
-            != Some(self.name.as_bytes())
-        {
-            return Err("Android did not retain the exact hotspot interface binding".into());
+        match bind_device(&socket, self.name.as_bytes_with_nul()) {
+            Ok(()) => {
+                if socket
+                    .device()
+                    .map_err(|_| "Android did not retain the exact hotspot interface binding")?
+                    .as_deref()
+                    != Some(self.name.as_bytes())
+                {
+                    return Err("Android did not retain the exact hotspot interface binding".into());
+                }
+            }
+            // Before Linux 5.7 only a privileged process may name a device.
+            // The address below belongs to this interface alone, peers are
+            // admitted only from its network, and the checks around the bind
+            // stay, so the socket is still confined to the hotspot.
+            Err(error) if error.raw_os_error() == Some(libc::EPERM) => {}
+            Err(error) => {
+                return Err(format!(
+                    "Android cannot bind QUIC to the exact temporary-hotspot interface: {error}"
+                ));
+            }
         }
         socket
             .bind(&std::net::SocketAddrV4::new(self.address, 0).into())
@@ -226,5 +243,29 @@ mod tests {
         assert!(receipt.check().is_err());
         #[cfg(any(target_os = "android", target_os = "linux"))]
         assert!(receipt.bind_socket().is_err());
+    }
+
+    /// Android 8 to 11 phones often run a kernel that does not let an app name
+    /// the interface. The socket must then still own the hotspot address.
+    #[test]
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[ignore = "Needs an interface with a private IPv4 address"]
+    fn a_kernel_that_refuses_the_device_still_binds_the_hotspot_address() {
+        let (name, address, mask) = if_addrs::get_if_addrs().unwrap().into_iter()
+            .find_map(|interface| match &interface.addr {
+                if_addrs::IfAddr::V4(row) if row.ip.is_private() && !interface.is_p2p() =>
+                    Some((interface.name.clone(), row.ip, row.netmask)),
+                _ => None,
+            }).expect("an interface with a private IPv4 address");
+        let json = serde_json::json!({"address": address.to_string(), "interfaceName": name,
+            "interfaceIndex": if_nametoindex(name.as_str()).unwrap(),
+            "prefixLength": u32::from(mask).leading_ones(), "lease": reply()["lease"]});
+        let receipt = Receipt::parse(&json, None).unwrap();
+        let refuse = |code| move |_: &socket2::Socket, _: &[u8]| Err(std::io::Error::from_raw_os_error(code));
+        let socket = receipt.bind_socket_with(refuse(libc::EPERM)).unwrap();
+        assert_eq!(socket.local_addr().unwrap().ip(), address);
+        assert!(receipt.bind_socket_with(refuse(libc::ENODEV)).unwrap_err().contains("exact temporary-hotspot"));
+        // A device that was accepted but not retained is still refused.
+        assert!(receipt.bind_socket_with(|_, _| Ok(())).unwrap_err().contains("did not retain"));
     }
 }
