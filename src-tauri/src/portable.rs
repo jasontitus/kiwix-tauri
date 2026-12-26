@@ -220,6 +220,11 @@ pub struct PortablePaths {
     receipts: HashMap<String, String>,
 }
 
+fn has_dot_segment(path: &str) -> bool {
+    let windows = windows_absolute(path);
+    path.split(|c| c == '/' || (windows && c == '\\')).any(|part| part == ".." || part == ".")
+}
+
 impl PortablePaths {
     pub fn initialize(profile: &PortableProfile, read_only: bool) -> Result<Self, String> {
         let directory = real_directory(&profile.data)?;
@@ -331,7 +336,7 @@ impl PortablePaths {
         if path.contains('\0') { return Err("Portable filesystem path contains NUL".into()); }
         let windows = windows_absolute(path);
         let normalized = if windows { path.replace('\\', "/") } else { path.to_owned() };
-        if normalized.split('/').any(|part| part == ".." || part == ".") { return Err("Portable filesystem path contains traversal".into()); }
+        if has_dot_segment(path) { return Err("Portable filesystem path contains traversal".into()); }
         if !is_absolute(&normalized) && !windows {
             // Only tagged component records are data-relative. Bare legacy
             // strings retain their existing meaning; never guess their base.
@@ -382,6 +387,11 @@ impl PortablePaths {
             }
             let original = value.as_str().ok_or("Persisted filesystem path is not a string")?;
             if original.is_empty() { return Ok(false); }
+            // Older versions saved a chosen folder as it was typed. A path that
+            // is not normalized is never matched to a portable root, and in the
+            // library state it is only an external location: leave it as it is
+            // instead of refusing the whole profile.
+            if matches!(kind, RecordKind::State) && has_dot_segment(original) { return Ok(false); }
             let Some(relative) = self.relative(original)? else {
                 // Imported originals and explicit user-selected external archives
                 // remain external. Automatic transfer destinations never may.
@@ -603,6 +613,27 @@ mod tests {
         assert_eq!(state["books"][2]["path"], temporary.0.join("external.zim").to_str().unwrap());
         assert_eq!(fs::read(moved.data.join(".portable-roots.json")).unwrap(), before);
         assert!(paths.relative("/unknown/../escape").is_err());
+    }
+
+    #[test]
+    fn a_saved_path_with_dot_segments_stays_external_instead_of_blocking_the_profile() {
+        let temporary = Temporary::new();
+        let profile = temporary.profile("dots");
+        let paths = PortablePaths::initialize(&profile, false).unwrap();
+        let dotted = format!("{}/../elsewhere/book.zim", profile.data.display());
+        let original = json!({
+            "books": [{"path": "/library/../elsewhere/book.zim"}, {"path": dotted}, {"path": r"C:\books\..\book.zim"}],
+            "settings": {"downloadDirectory": "/downloads/./zim", "monitorDirectories": ["/media/../watched"]},
+        });
+        let mut state = original.clone();
+        assert!(!paths.rebase_json(RecordKind::State, &mut state).unwrap());
+        assert_eq!(state, original, "a path that is not normalized is never guessed at");
+        // Automatic jobs still refuse such a path: they write to it.
+        let mut jobs = json!({"jobs": [{
+            "staging": dotted, "directory": profile.data, "metadata": null,
+            "job": {"id": "torrent:x", "destination": profile.data, "completedPaths": []},
+        }]});
+        assert!(paths.rebase_json(RecordKind::Torrents, &mut jobs).is_err());
     }
 
     #[test]
