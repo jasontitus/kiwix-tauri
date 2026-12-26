@@ -1446,6 +1446,7 @@ async fn suspended_limits_persist_without_reopening_transfer_admission() {
         &fs::read(profile.0.join("torrents/jobs.json")).unwrap(),
     ).unwrap();
     assert_eq!((saved.download_limit, saved.upload_limit), (32_768, 16_384));
+    assert_eq!(manager.inner.web_seed_throttle.limit.load(Ordering::SeqCst), 32_768);
     assert_eq!(serde_json::to_value(&saved.jobs).unwrap(), jobs_before);
     assert!(manager.inner.suspended.load(Ordering::SeqCst));
     assert!(manager.inner.runtimes.lock().unwrap().is_empty());

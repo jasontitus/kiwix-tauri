@@ -451,18 +451,58 @@ impl SeedError {
     }
 }
 
+/// The download limit, shared by every web seed response. The engine's own
+/// limiter counts only what peers send.
+#[derive(Default)]
+pub(super) struct Throttle {
+    /// Bytes per second; zero is unlimited.
+    pub(super) limit: AtomicU64,
+    /// When everything received so far fits in the limit.
+    paid_until: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Throttle {
+    pub(super) fn new(limit: u64) -> Self {
+        Self { limit: AtomicU64::new(limit), paid_until: Mutex::new(None) }
+    }
+
+    pub(super) fn set(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Wait until `bytes` that just arrived fit in the limit. While nothing is
+    /// read, the connection's flow control slows the mirror down.
+    async fn pay(&self, bytes: u64) {
+        let limit = self.limit.load(Ordering::Relaxed);
+        if limit == 0 {
+            return;
+        }
+        let due = {
+            let mut paid_until = self.paid_until.lock().unwrap_or_else(|error| error.into_inner());
+            let now = tokio::time::Instant::now();
+            let due = paid_until.map_or(now, |paid| paid.max(now)) + Duration::from_secs_f64(bytes as f64 / limit as f64);
+            *paid_until = Some(due);
+            due
+        };
+        tokio::time::sleep_until(due).await;
+    }
+}
+
 /// Holds one response to the minimum pace: `owed` bytes are due by `deadline`.
-struct Pace {
+/// Time spent keeping to the download limit is not the mirror's.
+struct Pace<'a> {
+    throttle: &'a Throttle,
     quota: u64,
     window: Duration,
     owed: u64,
     deadline: tokio::time::Instant,
 }
 
-impl Pace {
+impl<'a> Pace<'a> {
     /// Nothing is owed until a response body starts.
-    fn new(piece_length: u64, window: Duration) -> Self {
+    fn new(piece_length: u64, window: Duration, throttle: &'a Throttle) -> Self {
         Self {
+            throttle,
             quota: SEED_PACE_BYTES.min(piece_length),
             window,
             owed: 0,
@@ -484,6 +524,12 @@ impl Pace {
         } else {
             self.owed -= bytes;
         }
+    }
+
+    async fn throttle(&mut self, bytes: u64) {
+        let started = tokio::time::Instant::now();
+        self.throttle.pay(bytes).await;
+        self.deadline += started.elapsed();
     }
 
     /// Completes when the window has passed with bytes still owed. Never
@@ -533,8 +579,9 @@ pub(super) async fn download(
     factory: &ConfinedFactory,
     seed: &WebSeedTorrent,
     progress: &(dyn Fn(u64, u64, f64) + Sync),
+    throttle: &Throttle,
 ) -> Result<(), String> {
-    download_with(token, factory, seed, progress, SEED_BACKOFF, SEED_PACE_WINDOW).await
+    download_with(token, factory, seed, progress, SEED_BACKOFF, SEED_PACE_WINDOW, throttle).await
 }
 
 async fn download_with(
@@ -544,6 +591,7 @@ async fn download_with(
     progress: &(dyn Fn(u64, u64, f64) + Sync),
     backoff: Duration,
     window: Duration,
+    throttle: &Throttle,
 ) -> Result<(), String> {
     let client = reqwest::Client::builder()
         .connect_timeout(SEED_CONNECT_TIMEOUT)
@@ -573,7 +621,7 @@ async fn download_with(
     loop {
         state.gained = 0;
         state.repaired = false;
-        let error = match download_once(&client, token, factory, seed, progress, &mut state, window).await {
+        let error = match download_once(&client, token, factory, seed, progress, &mut state, window, throttle).await {
             Ok(()) => return Ok(()),
             Err(_) if token.is_cancelled() => return Ok(()),
             Err(SeedError::Transport(error)) => error,
@@ -608,6 +656,7 @@ async fn download_with(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn download_once(
     client: &reqwest::Client,
     token: &CancellationToken,
@@ -616,6 +665,7 @@ async fn download_once(
     progress: &(dyn Fn(u64, u64, f64) + Sync),
     state: &mut SeedProgress,
     window: Duration,
+    throttle: &Throttle,
 ) -> Result<(), SeedError> {
     state.waiting_since = Instant::now();
     let mut files: Vec<Option<Arc<File>>> = Vec::with_capacity(seed.files.len());
@@ -665,7 +715,7 @@ async fn download_once(
                     completed,
                     seed.total,
                     progress,
-                    Pace::new(seed.piece_length, window),
+                    Pace::new(seed.piece_length, window, throttle),
                 )
                 .await;
                 // Whatever this mirror did, the next request continues from
@@ -712,7 +762,7 @@ async fn download_once(
             Err(error) => return Err(SeedError::Fatal(error)),
         },
     };
-    let result = repair(client, token, seed, &files, &mut missing, &mut state.repaired, progress, window).await;
+    let result = repair(client, token, seed, &files, &mut missing, &mut state.repaired, progress, window, throttle).await;
     state.missing = Some(missing);
     result?;
     if token.is_cancelled() {
@@ -735,6 +785,7 @@ async fn repair(
     repaired: &mut bool,
     progress: &(dyn Fn(u64, u64, f64) + Sync),
     window: Duration,
+    throttle: &Throttle,
 ) -> Result<(), SeedError> {
     if missing.is_empty() {
         return Ok(());
@@ -772,7 +823,7 @@ async fn repair(
                         seed.total,
                         progress,
                         &mut written,
-                        Pace::new(seed.piece_length, window),
+                        Pace::new(seed.piece_length, window, throttle),
                     )
                     .await
                 }
@@ -899,7 +950,7 @@ async fn download_file(
     completed: u64,
     total: u64,
     progress: &(dyn Fn(u64, u64, f64) + Sync),
-    mut pace: Pace,
+    mut pace: Pace<'_>,
 ) -> Result<(), SeedError> {
     let mut request = client
         .get(url.clone())
@@ -958,6 +1009,10 @@ async fn download_file(
         writer.write_all(&chunk).map_err(display)?;
         offset = offset.saturating_add(chunk.len() as u64);
         pace.received(chunk.len() as u64, length - offset);
+        tokio::select! {
+            _ = token.cancelled() => return Ok(()),
+            _ = pace.throttle(chunk.len() as u64) => {}
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(last_progress);
         if elapsed >= Duration::from_millis(250) {
@@ -998,7 +1053,7 @@ async fn fetch_ranges(
     total: u64,
     progress: &(dyn Fn(u64, u64, f64) + Sync),
     written: &mut u64,
-    mut pace: Pace,
+    mut pace: Pace<'_>,
 ) -> Result<usize, SeedError> {
     let Some(&(_, first, first_end)) = ranges.first() else {
         return Ok(0);
@@ -1055,6 +1110,10 @@ async fn fetch_ranges(
                     None => return Err(SeedError::Transport("Web seed returned a short file".into())),
                 };
                 pace.received(chunk.len() as u64, last_end.saturating_sub(at.saturating_add(chunk.len() as u64)));
+                tokio::select! {
+                    _ = token.cancelled() => return Ok(0),
+                    _ = pace.throttle(chunk.len() as u64) => {}
+                }
                 continue;
             }
             let skip = (next - at) as usize;
@@ -1271,7 +1330,7 @@ mod tests {
             dirs: Arc::new(Mutex::new(HashSet::new())),
             owner: None,
         };
-        download(&CancellationToken::new(), &factory, &seed, &|_, _, _| {})
+        download(&CancellationToken::new(), &factory, &seed, &|_, _, _| {}, &Throttle::default())
             .await
             .unwrap();
         assert_eq!(std::fs::read(temp.join("map.zim")).unwrap(), body);
@@ -1315,7 +1374,7 @@ mod tests {
             download_file(&client, &CancellationToken::new(), &url, &file, 4, 10, 5, 15, &|done, total, rate| {
                 samples.lock().unwrap().push((done, total, rate));
                 if let Some(release) = release.lock().unwrap().take() { release.send(()).unwrap(); }
-            }, Pace::new(5, SEED_PACE_WINDOW)).await.unwrap();
+            }, Pace::new(5, SEED_PACE_WINDOW, &Throttle::default())).await.unwrap();
             server.await.unwrap();
             let samples = samples.into_inner().unwrap();
             assert_eq!(samples[0], (if honors_range { 9 } else { 5 }, 15, 0.0));
@@ -1416,7 +1475,7 @@ mod tests {
             dirs: Arc::new(Mutex::new(HashSet::new())),
             owner: None,
         };
-        download(&CancellationToken::new(), &factory, &seed, &|_, _, _| {})
+        download(&CancellationToken::new(), &factory, &seed, &|_, _, _| {}, &Throttle::default())
             .await
             .unwrap();
         assert_eq!(std::fs::read(temp.join("a.bin")).unwrap(), first);
@@ -1531,7 +1590,7 @@ mod tests {
         let result = download(token, factory, seed, &|done, total, _| {
             assert_eq!(total, seed.total);
             reported.lock().unwrap().push(done);
-        }).await;
+        }, &Throttle::default()).await;
         (result, reported.into_inner().unwrap())
     }
 
@@ -1674,7 +1733,7 @@ mod tests {
             stop.cancel();
         });
         let started = Instant::now();
-        let result = download_with(&token, &factory, &seed, &|_, _, _| {}, wait, SEED_PACE_WINDOW).await;
+        let result = download_with(&token, &factory, &seed, &|_, _, _| {}, wait, SEED_PACE_WINDOW, &Throttle::default()).await;
         assert_eq!(result, Ok(()));
         assert!(started.elapsed() < wait / 3, "stopping took {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(temp);
@@ -1721,6 +1780,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mirrors_keep_to_the_download_limit_without_being_called_slow() {
+        // The whole file, and then the piece that failed, at 20 bytes a second.
+        // The window is far shorter than the waiting, which must not count.
+        let window = Duration::from_millis(200);
+        for (staged, bytes) in [(None, BODY.len()), (Some([&BODY[..5], &[0; 5], &BODY[10..]].concat()), 5)] {
+            let (port, requests) = paced_mirror(4, Duration::from_millis(5)).await;
+            let (temp, factory) = body_staging(staged.as_deref());
+            let throttle = Throttle::new(20);
+            let started = Instant::now();
+            let result = download_with(&CancellationToken::new(), &factory, &body_seed(&[port]), &|_, _, _| {}, SEED_BACKOFF, window, &throttle).await;
+            assert_eq!(result, Ok(()));
+            let least = Duration::from_secs_f64(bytes as f64 / 20.0);
+            assert!(started.elapsed() >= least, "{bytes} bytes took {:?}, not {least:?}", started.elapsed());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(std::fs::read(temp.join("map.zim")).unwrap(), BODY);
+            let _ = std::fs::remove_dir_all(temp);
+        }
+
+        // Two transfers share one limit, and a stop does not wait for it.
+        let throttle = Throttle::new(20);
+        let started = Instant::now();
+        tokio::join!(throttle.pay(6), throttle.pay(6));
+        assert!(started.elapsed() >= Duration::from_millis(600), "{:?}", started.elapsed());
+        let (port, _) = paced_mirror(4, Duration::from_millis(5)).await;
+        let (temp, factory) = body_staging(None);
+        let token = CancellationToken::new();
+        let stop = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            stop.cancel();
+        });
+        let started = Instant::now();
+        assert_eq!(download_with(&token, &factory, &body_seed(&[port]), &|_, _, _| {}, SEED_BACKOFF, SEED_PACE_WINDOW, &Throttle::new(1)).await, Ok(()));
+        assert!(started.elapsed() < Duration::from_secs(4), "stopping took {:?}", started.elapsed());
+        let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
     async fn a_mirror_that_only_trickles_is_dropped_and_ends_the_stage() {
         // One byte, then nothing for far longer than the test allows. Each byte
         // restarts the silence allowance, so only the pace can end this.
@@ -1738,9 +1835,10 @@ mod tests {
         let client = reqwest::Client::new();
         let token = CancellationToken::new();
         let silent = |_, _, _| {};
+        let unlimited = Throttle::default();
         let unpaced = download_file(
             &client, &token, &url, &file, 0, BODY.len() as u64, 0, BODY.len() as u64,
-            &silent, Pace::new(5, hold * 10),
+            &silent, Pace::new(5, hold * 10, &unlimited),
         );
         assert!(tokio::time::timeout(window * 4, unpaced).await.is_err(), "the trickling response ended by itself");
 
@@ -1748,7 +1846,7 @@ mod tests {
         // so the stage ends and the peers can start.
         requests.store(0, Ordering::SeqCst);
         let started = Instant::now();
-        let result = download_with(&CancellationToken::new(), &factory, &seed, &|_, _, _| {}, SEED_BACKOFF, window).await;
+        let result = download_with(&CancellationToken::new(), &factory, &seed, &|_, _, _| {}, SEED_BACKOFF, window, &Throttle::default()).await;
         assert_eq!(result, Err("Web seed is sending too slowly".into()));
         assert!(started.elapsed() < hold / 2, "ending the stage took {:?}", started.elapsed());
         assert_eq!(requests.load(Ordering::SeqCst), SEED_STALLED_PASSES as usize);
@@ -1763,7 +1861,7 @@ mod tests {
             stop.cancel();
         });
         let started = Instant::now();
-        let result = download_with(&token, &factory, &seed, &|_, _, _| {}, SEED_BACKOFF, hold).await;
+        let result = download_with(&token, &factory, &seed, &|_, _, _| {}, SEED_BACKOFF, hold, &Throttle::default()).await;
         assert_eq!(result, Ok(()));
         assert!(started.elapsed() < hold / 2, "stopping took {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(temp);
@@ -1782,7 +1880,7 @@ mod tests {
         staged[10..15].fill(0);
         let (temp, factory) = body_staging(Some(&staged));
         let started = Instant::now();
-        let result = download_with(&CancellationToken::new(), &factory, &body_seed(&[port]), &|_, _, _| {}, SEED_BACKOFF, window).await;
+        let result = download_with(&CancellationToken::new(), &factory, &body_seed(&[port]), &|_, _, _| {}, SEED_BACKOFF, window, &Throttle::default()).await;
         assert_eq!(result, Err("Web seed is sending too slowly".into()));
         assert!(started.elapsed() < hold / 2, "ending the stage took {:?}", started.elapsed());
         // The first pass repaired a piece; the stalled passes after it end the stage.
@@ -1802,7 +1900,7 @@ mod tests {
         let (port, requests) = paced_mirror(5, Duration::from_millis(100)).await;
         let (temp, factory) = body_staging(None);
         let started = Instant::now();
-        let result = download_with(&CancellationToken::new(), &factory, &body_seed(&[port]), &|_, _, _| {}, SEED_BACKOFF, window).await;
+        let result = download_with(&CancellationToken::new(), &factory, &body_seed(&[port]), &|_, _, _| {}, SEED_BACKOFF, window, &Throttle::default()).await;
         assert_eq!(result, Ok(()));
         assert!(started.elapsed() >= Duration::from_millis(300));
         assert_eq!(std::fs::read(temp.join("map.zim")).unwrap(), BODY);

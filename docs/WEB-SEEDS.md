@@ -50,7 +50,10 @@ torrent has no peers to make progress.
    may stay silent for 90. Once a response body has started it must also keep
    a minimum pace: 128 KiB (one piece, or all that is left, when that is
    less) in every 60 seconds, about 2 KiB/s. A response that falls behind is
-   dropped. A pause or cancel ends any wait immediately. On every failure the
+   dropped. A pause or cancel ends any wait immediately. All mirror downloads
+   together keep to the torrent download limit, and a change of it applies at
+   once; time spent waiting for it does not count against a mirror's pace. The
+   engine applies the same limit to the peers by itself. On every failure the
    staged files are left as they are.
 6. The normal librqbit engine then opens/hashes the same files and publishes
    through the existing no-replace publication path. The adapter is an
