@@ -944,7 +944,8 @@ pub(crate) fn validate_state(state: &State) -> Result<(), String> {
         if transition.revision != previous.checked_add(1).ok_or("Invalid reference revision")?
             || transition.from_book_id.is_empty() || transition.to_book_id.is_empty()
             || transition.from_installation_id == transition.to_installation_id
-            || !transaction_ids.contains(&transition.transaction_id)
+            // A replaced map has no edition transaction, only its import receipt.
+            || !(transaction_ids.contains(&transition.transaction_id) || transition.transaction_id.starts_with("map:"))
         { return Err("Saved edition reference-transition history is invalid".into()); }
         previous = transition.revision;
     }

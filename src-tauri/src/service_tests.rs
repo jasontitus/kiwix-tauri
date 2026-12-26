@@ -4225,6 +4225,15 @@ async fn explicit_map_replacement_verifies_before_switch_and_retires_old_reader_
         assert!(!state.reader_storage.contains_key(&old.installation_id));
         assert!(!state.settings.sharing_book_ids.contains(&old.metadata.id));
         assert!(state.consumed_acquisitions.contains(&receipt));
+        // A window that still shows the old map finds where its tabs went, and
+        // a session it saves before that is moved as well.
+        assert_eq!(state.reference_transitions.len(), usize::from(new_version));
+        let mut live = [tab("live", &old.metadata.id)];
+        state.translate_reference_tabs(&mut live, 0).unwrap();
+        assert_eq!(live[0].book_id.as_deref(), Some(new.metadata.id.as_str()));
+        state.validate().unwrap();
+        let snapshot = service.clone().dispatch("snapshot", json!({})).await.unwrap();
+        assert_eq!(snapshot["referenceRevision"], json!(u64::from(new_version)));
         assert!(service.readers.lock().await.is_empty());
         assert_eq!(service.clone().dispatch("reader_storage_write", old_write).await.unwrap()["status"], "rejected");
         let fresh = service.clone().dispatch("open_article",
