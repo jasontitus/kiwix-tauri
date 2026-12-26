@@ -1180,6 +1180,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/localswarm/library.rs | Nearby sharing stopped |  |
 | src-tauri/src/localswarm/library.rs | Shared archive changed or is no longer available | shared archive |
 | src-tauri/src/localswarm/library.rs | Shared archive is unavailable or changed | shared archive |
+| src-tauri/src/localswarm/library.rs | The download made room for browsing this device |  |
 | src-tauri/src/localswarm/library.rs | The library exceeds the Nearby inventory limit |  |
 | src-tauri/src/localswarm/library.rs | The library inventory exceeds its transport bound |  |
 | src-tauri/src/localswarm/library.rs | The selected Nearby library is no longer available |  |

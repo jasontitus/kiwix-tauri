@@ -3,9 +3,10 @@
 //! inventory of unrelated cellular, VPN, or other LAN interfaces on the device.
 #![forbid(unsafe_code)]
 use crate::transfer_policy::{self, LocalBinding};
-use std::{net::IpAddr, sync::{Arc, Mutex}};
+use std::{net::IpAddr, sync::{Arc, Mutex}, time::{Duration, Instant}};
+/// The receipt, and when a download last received data over this route.
 #[derive(Clone, Default)]
-pub(crate) struct LibraryRouteAuthority(Arc<Mutex<Option<Receipt>>>);
+pub(crate) struct LibraryRouteAuthority(Arc<Mutex<Option<Receipt>>>, Arc<Mutex<Option<Instant>>>);
 struct Receipt {
     revision: Option<u64>,
     selected: SelectedInterface,
@@ -74,6 +75,15 @@ impl SelectedInterface {
     }
 }
 impl LibraryRouteAuthority {
+    pub(super) fn received(&self) {
+        *self.1.lock().unwrap_or_else(|error| error.into_inner()) = Some(Instant::now());
+    }
+    /// Whether a download is being served over this route right now. Such a
+    /// route is not dead, whatever happened to another request on it.
+    pub(crate) fn carries_download(&self) -> bool {
+        self.1.lock().unwrap_or_else(|error| error.into_inner())
+            .is_some_and(|received| received.elapsed() < Duration::from_secs(15))
+    }
     pub(crate) fn check(&self) -> Result<(), String> {
         let receipt = self.0.lock().map_err(|_| "Nearby route unavailable")?;
         if let Some(receipt) = receipt.as_ref() {
@@ -114,6 +124,15 @@ impl LibraryRouteAuthority {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_route_in_use_by_a_download_is_known_to_work() {
+        let authority = LibraryRouteAuthority::default();
+        assert!(!authority.carries_download());
+        authority.clone().received();
+        assert!(authority.carries_download());
+        *authority.1.lock().unwrap() = Instant::now().checked_sub(Duration::from_secs(16));
+        assert!(!authority.carries_download());
+    }
     #[test]
     fn selected_route_ignores_unrelated_networks_and_extra_addresses() {
         let selected = SelectedInterface { name: "awdl0".into(), index: Some(7), local_ip: "fe80::1234".parse().unwrap() };

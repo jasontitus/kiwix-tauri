@@ -10,16 +10,71 @@ const MAX_REQUESTS: usize = 16;
 const MAX_PEER_REQUESTS: usize = 2;
 // All descriptors/grants for one destination share admission. Four acquisition
 // ranges must queue locally rather than race the listener's two per-IP slots.
-static CLIENT_REQUESTS: LazyLock<Mutex<HashMap<IpAddr, Weak<tokio::sync::Semaphore>>>> =
+static CLIENT_REQUESTS: LazyLock<Mutex<HashMap<IpAddr, Weak<ClientSlots>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-async fn request_slot(peer: &LibraryPeerDescriptor, address: IpAddr, cancel: &CancellationToken,
-    policy_revision: Option<u64>) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
+/// Cancelled when a range has to end its current request and queue again.
+pub(super) type Yield = Arc<CancellationToken>;
+#[derive(Clone, Copy)]
+pub(super) enum Purpose<'a> {
+    /// Somebody waits for it in front of the screen.
+    Browsing,
+    /// One of several ranges. Its owner repeats it after an interruption.
+    Range(&'a Yield),
+    /// A download in one piece: an interruption would end it as failed.
+    WholeFile,
+}
+/// A range can keep its slot until a large archive is complete, so somebody
+/// who opens the sender's list would wait as long. Browsing therefore asks one
+/// range to give way. Downloads queue among themselves first, which leaves
+/// browsing at the head of the queue for the slot that becomes free.
+struct ClientSlots {
+    requests: Arc<tokio::sync::Semaphore>,
+    downloads: Arc<tokio::sync::Semaphore>,
+    running: Mutex<Vec<Weak<CancellationToken>>>,
+}
+impl ClientSlots {
+    fn new() -> Self {
+        let slots = || Arc::new(tokio::sync::Semaphore::new(MAX_PEER_REQUESTS));
+        Self { requests: slots(), downloads: slots(), running: Mutex::new(Vec::new()) }
+    }
+    async fn admit(self: Arc<Self>, purpose: Purpose<'_>) -> Result<Slot, String> {
+        let acquire = |slots: &Arc<tokio::sync::Semaphore>| {
+            let slots = slots.clone();
+            async move { slots.acquire_owned().await.map_err(|error| error.to_string()) }
+        };
+        if matches!(purpose, Purpose::Browsing) {
+            if self.requests.available_permits() == 0 {
+                let running = self.running.lock().unwrap_or_else(|error| error.into_inner());
+                if let Some(download) = running.iter().rev().filter_map(Weak::upgrade).find(|download| !download.is_cancelled()) {
+                    download.cancel();
+                }
+            }
+            let request = acquire(&self.requests).await?;
+            return Ok(Slot { _request: request, _download: None, _slots: self });
+        }
+        let download = acquire(&self.downloads).await?;
+        let request = acquire(&self.requests).await?;
+        if let Purpose::Range(giving_way) = purpose {
+            let mut running = self.running.lock().unwrap_or_else(|error| error.into_inner());
+            running.retain(|download| download.strong_count() != 0);
+            running.push(Arc::downgrade(giving_way));
+        }
+        Ok(Slot { _request: request, _download: Some(download), _slots: self })
+    }
+}
+struct Slot {
+    _request: tokio::sync::OwnedSemaphorePermit,
+    _download: Option<tokio::sync::OwnedSemaphorePermit>,
+    _slots: Arc<ClientSlots>,
+}
+async fn request_slot(peer: &LibraryPeerDescriptor, address: IpAddr, purpose: Purpose<'_>, cancel: &CancellationToken,
+    policy_revision: Option<u64>) -> Result<Slot, String> {
     let slots = {
         let mut requests = CLIENT_REQUESTS.lock().unwrap_or_else(|error| error.into_inner());
         requests.retain(|_, slots| slots.strong_count() != 0);
         let entry = requests.entry(address.to_canonical()).or_default();
         entry.upgrade().unwrap_or_else(|| {
-            let slots = Arc::new(tokio::sync::Semaphore::new(MAX_PEER_REQUESTS));
+            let slots = Arc::new(ClientSlots::new());
             *entry = Arc::downgrade(&slots); slots
         })
     };
@@ -33,7 +88,7 @@ async fn request_slot(peer: &LibraryPeerDescriptor, address: IpAddr, cancel: &Ca
         _ = joined.cancelled() => Err("Nearby joined route retired".into()),
         _ = local_policy_lost(policy_revision) => Err("Nearby local policy changed".into()),
         _ = route_lost(peer.authority.clone()) => Err("Nearby route retired".into()),
-        permit = slots.acquire_owned() => permit.map_err(|error| error.to_string()),
+        slot = slots.admit(purpose) => slot,
     }
 }
 struct PeerSlot { peers: Arc<Mutex<HashMap<IpAddr, usize>>>, peer: IpAddr }
@@ -122,7 +177,7 @@ impl Transport {
         Ok(())
     }
 }
-pub(super) async fn connect(peer: &LibraryPeerDescriptor, request: &CancellationToken) -> Result<Transport, String> {
+pub(super) async fn connect(peer: &LibraryPeerDescriptor, purpose: Purpose<'_>, request: &CancellationToken) -> Result<Transport, String> {
     peer.validate()?;
     let native = cfg!(any(target_os = "ios", target_os = "macos")) && !peer.native_services.is_empty();
     let mut policy_revision = if peer.route.is_none() && !native {
@@ -171,7 +226,7 @@ pub(super) async fn connect(peer: &LibraryPeerDescriptor, request: &Cancellation
         route.check()?;
         let mut connected = None; let mut error = "No joined QUIC endpoint".to_string();
         for address in &addresses {
-            let slot = request_slot(peer, address.ip(), &cancel, policy_revision).await?;
+            let slot = request_slot(peer, address.ip(), purpose, &cancel, policy_revision).await?;
             let socket = route.bind_udp(*address).await?;
             socket.set_nonblocking(true).map_err(|e| e.to_string())?;
             let mut endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, Arc::new(quinn::TokioRuntime)).map_err(|e| e.to_string())?;
@@ -194,7 +249,7 @@ pub(super) async fn connect(peer: &LibraryPeerDescriptor, request: &Cancellation
         let mut connected = None;
         let mut error = "No nearby QUIC endpoint".to_string();
         for address in &addresses {
-            let slot = request_slot(peer, address.ip(), &cancel, policy_revision).await?;
+            let slot = request_slot(peer, address.ip(), purpose, &cancel, policy_revision).await?;
             peer.validate()?;
             let result = tokio::select! {
                 _ = lifetime.cancelled() => return Err("Nearby share retired".into()),
@@ -422,5 +477,63 @@ mod completion_tests {
         ] {
             assert!(!successful_remote_close(&reason, &cancel), "Accepted non-completion closure: {reason:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use super::{Arc, ClientSlots, Purpose, Slot, Yield};
+    use std::time::Duration;
+    async fn soon(slot: impl std::future::Future<Output = Result<Slot, String>>) -> Option<Slot> {
+        tokio::time::timeout(Duration::from_millis(200), slot).await.ok().map(|slot| slot.unwrap())
+    }
+    /// Four ranges of one archive keep both slots until it is complete. The
+    /// sender's list must open meanwhile, and the range that made room for it
+    /// must get its turn again.
+    #[tokio::test]
+    async fn browsing_takes_the_place_of_one_download_and_gives_it_back() {
+        let slots = Arc::new(ClientSlots::new());
+        let ranges: Vec<Yield> = (0..4).map(|_| Yield::default()).collect();
+        let first = slots.clone().admit(Purpose::Range(&ranges[0])).await.unwrap();
+        let second = slots.clone().admit(Purpose::Range(&ranges[1])).await.unwrap();
+        let mut waiting = Vec::new();
+        for range in &ranges[2..] {
+            let mut slot = Box::pin(slots.clone().admit(Purpose::Range(range)));
+            assert!(soon(&mut slot).await.is_none(), "the sender serves two requests at a time");
+            waiting.push(slot);
+        }
+        assert!(ranges.iter().all(|range| !range.is_cancelled()));
+
+        let mut browse = Box::pin(slots.clone().admit(Purpose::Browsing));
+        assert!(soon(&mut browse).await.is_none());
+        assert!(!ranges[0].is_cancelled() && ranges[1].is_cancelled(), "exactly one running download gives way");
+        drop(second);
+        let browse = soon(browse).await.expect("the free slot belongs to browsing, not to a waiting range");
+        assert!(soon(&mut waiting[0]).await.is_none());
+        // Both requests end: the waiting ranges and then the retried one follow.
+        drop(browse);
+        let third = soon(waiting.remove(0)).await.unwrap();
+        drop(first);
+        let fourth = soon(waiting.remove(0)).await.unwrap();
+        let again = Yield::default();
+        let mut retried = Box::pin(slots.clone().admit(Purpose::Range(&again)));
+        assert!(soon(&mut retried).await.is_none());
+        drop(third);
+        assert!(soon(retried).await.is_some());
+        drop(fourth);
+        // With a slot to spare nobody gives way.
+        let quiet = Yield::default();
+        let download = slots.clone().admit(Purpose::Range(&quiet)).await.unwrap();
+        assert!(soon(slots.clone().admit(Purpose::Browsing)).await.is_some());
+        assert!(!quiet.is_cancelled());
+        // Only a range gives way: browsing waits for downloads in one piece.
+        let whole = slots.clone().admit(Purpose::WholeFile).await.unwrap();
+        drop(download);
+        let other = slots.clone().admit(Purpose::WholeFile).await.unwrap();
+        let mut browse = Box::pin(slots.clone().admit(Purpose::Browsing));
+        assert!(soon(&mut browse).await.is_none());
+        drop(whole);
+        assert!(soon(browse).await.is_some());
+        drop(other);
     }
 }

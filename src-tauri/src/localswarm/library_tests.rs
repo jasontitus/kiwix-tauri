@@ -70,9 +70,13 @@ fn response_identity_and_range_metadata_reject_cross_session_and_overflow() {
     reply.status = 416; assert!(validate_reply(&peer, &reply).is_err());
 }
 
+/// These tests use one address, and requests to one address share their slots.
+static LAN_ROUTE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 #[ignore = "Uses the actual physical LAN route and encrypted QUIC listener"]
 async fn exact_socket_rebind_keeps_session_snapshot_and_retires_old_streams() {
+    let _route = LAN_ROUTE.lock().await;
     let (root, store, book) = source();
     let mut server = LibraryServer::start_default(store.clone(), "sender-peer".into(), "Sender".into(), CancellationToken::new()).await.unwrap();
     let old = server.descriptor.clone();
@@ -96,6 +100,7 @@ async fn exact_socket_rebind_keeps_session_snapshot_and_retires_old_streams() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "Uses the actual physical LAN route and encrypted QUIC listener"]
 async fn four_exact_length_ranges_release_admission_without_an_eof_poll() {
+    let _route = LAN_ROUTE.lock().await;
     let (root, store, book) = source();
     let expected = std::fs::read(&book.path).unwrap();
     let server = LibraryServer::start_default(store.clone(), "sender-peer".into(), "Sender".into(), CancellationToken::new()).await.unwrap();
@@ -143,6 +148,42 @@ async fn four_exact_length_ranges_release_admission_without_an_eof_poll() {
         assert_eq!(inventory.books[0].size, expected.len() as u64);
     }).await.expect("parallel ranges or the subsequent catalog were blocked by retained response admission");
     drop(retained);
+    server.shutdown().await;
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "Uses the actual physical LAN route and encrypted QUIC listener"]
+async fn the_list_opens_while_downloads_from_the_same_sender_keep_running() {
+    let _route = LAN_ROUTE.lock().await;
+    let (root, store, book) = source();
+    let expected = std::fs::read(&book.path).unwrap();
+    let server = LibraryServer::start_default(store.clone(), "sender-peer".into(), "Sender".into(), CancellationToken::new()).await.unwrap();
+    let peer = server.descriptor.clone();
+    assert!(!peer.authority.carries_download());
+    let mut headers = HeaderMap::new();
+    headers.insert("range", format!("bytes=0-{}", expected.len() - 1).parse().unwrap());
+    // Two responses that nobody finishes reading hold both slots of the sender.
+    let mut first = open(&peer, &book.metadata.id, headers.clone(), CancellationToken::new()).await.unwrap();
+    let mut second = open(&peer, &book.metadata.id, headers.clone(), CancellationToken::new()).await.unwrap();
+    let browsing = tokio::spawn({ let peer = peer.clone(); async move { browse(&peer, CancellationToken::new()).await } });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!browsing.is_finished());
+    let error = second.chunk().await.unwrap_err();
+    assert!(error.contains("made room"), "{error}");
+    drop(second);
+    let inventory = tokio::time::timeout(std::time::Duration::from_secs(10), browsing).await
+        .expect("the list waited for a download").unwrap().unwrap();
+    assert_eq!(inventory.books[0].id, book.metadata.id);
+    // The other download was not touched, and the interrupted one starts again.
+    let mut second = open(&peer, &book.metadata.id, headers.clone(), CancellationToken::new()).await.unwrap();
+    for response in [&mut first, &mut second] {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await.unwrap() { bytes.extend_from_slice(&chunk); }
+        assert_eq!(bytes, expected);
+    }
+    assert!(peer.authority.carries_download());
     server.shutdown().await;
     drop(store);
     std::fs::remove_dir_all(root).unwrap();
