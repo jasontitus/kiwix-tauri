@@ -314,7 +314,7 @@ Queued → Verifying → Ready / Failed. Ready → `ack` removes the entry. Fail
 ### 5.4 Library move journals (`library_files.rs`, `library_root.rs`)
 
 - **Desktop:** journal → same-filesystem rename or cross-volume staged copy → publish → cleanup → journal removed. Replay on start.
-- **Mobile:** Copying → Publishing → Store commit → Committed → cleanup. Recovery checks the configured root, journal phase, registered archive paths and file identities. When the preferred folder has been switched back following a committed move, it verifies the registered destinations and keeps the original files.
+- **Mobile:** destination names checked → Copying → Publishing → Store commit → Committed → cleanup. Recovery checks the configured root, journal phase, registered archive paths and file identities. When the preferred folder has been switched back following a committed move, it verifies the registered destinations and keeps the original files. An archive whose parts all lie at the destination already, byte for byte, is journaled as `reused`: it is neither copied nor published, and a rollback never removes it. Any other file at a destination name stops the switch before anything is copied.
 
 ### 5.5 Catalog cache (`catalog_cache.rs`)
 

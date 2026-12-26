@@ -144,6 +144,10 @@ struct JournalEntry {
     primary: String,
     relative: Vec<String>,
     parts: Vec<JournalPart>,
+    /// The destination already held this exact archive before the operation.
+    /// Its files are adopted, never copied over and never rolled back.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reused: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -363,7 +367,7 @@ pub fn switch(
     }
     if old_root == target {
         return Ok(json!({
-            "copied": 0, "parts": 0, "bytes": 0,
+            "copied": 0, "parts": 0, "bytes": 0, "reused": 0,
             "from": old_root.to_string_lossy(), "to": target.to_string_lossy(),
             "removedOld": false, "keptOld": true, "skipped": 0,
         }));
@@ -375,14 +379,6 @@ pub fn switch(
         return Err(ACTIVE_TRANSFERS.into());
     }
     let planned = plan_entries(store, &old_root)?;
-    let bytes = planned
-        .iter()
-        .flat_map(|entry| entry.parts.iter())
-        .try_fold(0u64, |total, part| total.checked_add(part.size))
-        .ok_or("Library size overflow")?;
-    if let Some((free, _)) = crate::storage::volume_space(target) {
-        ensure_space(Some(free), bytes)?;
-    }
     let marker_directory = Some(prepare_target(store, target)?);
     let id = Uuid::new_v4().to_string();
     let staging_name = format!(".kiwix-library-root-{id}");
@@ -415,11 +411,14 @@ pub fn switch(
                         publication_identity: None,
                     })
                     .collect(),
+                reused: false,
             })
             .collect(),
     };
+    let reused = reuse_destinations(target, &old_root, &mut journal)?;
+    ensure_space(crate::storage::volume_space(target).map(|space| space.0), copied_bytes(&journal)?)?;
     write_journal(store, &journal)?;
-    let result = copy_and_commit(store, target, &old_root, &planned, &mut journal, remove_old);
+    let result = copy_and_commit(store, target, &old_root, &planned, &mut journal, reused);
     match result {
         Ok(value) => Ok(value),
         Err(error) => {
@@ -495,8 +494,6 @@ pub fn relocate_selected(
         let delete_receipt = if remove_old { book.source_reference.as_ref().map(prepare_provider_move).transpose()? } else { None };
         selection.push(SelectedSource { book: book.clone(), delete_receipt });
     }
-    let bytes = planned.iter().flat_map(|entry| &entry.parts).try_fold(0u64, |sum, part| sum.checked_add(part.size)).ok_or("Archive size overflow")?;
-    ensure_space(crate::storage::volume_space(target).map(|space| space.0), bytes)?;
     let marker_directory = Some(prepare_target(store, target)?);
     let id = Uuid::new_v4().to_string();
     let old_root = configured_root(store)?;
@@ -510,10 +507,13 @@ pub fn relocate_selected(
             parts: entry.parts.iter().map(|part| JournalPart {
                 name: part.name.clone(), size: part.size, sha256: None, staging_identity: None, source_identity: None, publication_identity: None,
             }).collect(),
+            reused: false,
         }).collect(),
     };
+    let reused = reuse_destinations(target, &old_root, &mut journal)?;
+    ensure_space(crate::storage::volume_space(target).map(|space| space.0), copied_bytes(&journal)?)?;
     write_journal(store, &journal)?;
-    match copy_and_commit(store, target, &old_root, &planned, &mut journal, remove_old) {
+    match copy_and_commit(store, target, &old_root, &planned, &mut journal, reused) {
         Ok(value) => Ok(value),
         Err(error) => {
             if selection_state(store, &journal)? != Some(false) {
@@ -655,23 +655,95 @@ pub fn recover(store: &Store) -> Result<Option<String>, String> {
     ))
 }
 
+fn copied_bytes(journal: &Journal) -> Result<u64, String> {
+    journal.entries.iter().filter(|entry| !entry.reused).flat_map(|entry| &entry.parts)
+        .try_fold(0u64, |total, part| total.checked_add(part.size))
+        .ok_or_else(|| "Library size overflow".into())
+}
+
+/// Look at every destination name before anything is copied. An earlier switch
+/// that kept its old copies leaves the same archive there: use those files when
+/// all parts are the same bytes as the source, which already passed the
+/// integrity gate. Any other file at such a name stops the operation at once.
+/// Nothing is created, replaced or removed here. Returns stamps of the reused
+/// files, taken around their checksum.
+#[cfg(any(target_os = "android", test))]
+fn reuse_destinations(
+    target: &Path, old_root: &Path, journal: &mut Journal,
+) -> Result<std::collections::HashMap<PathBuf, FileStamp>, String> {
+    let conflict = |path: &Path| format!(
+        "A different file already exists at {}. Move or delete it, then try again. Nothing was copied",
+        crate::storage::display_path(path)
+    );
+    let mut matching = Vec::new();
+    for (index, entry) in journal.entries.iter().enumerate() {
+        let directory = target.join(relative_path(&entry.relative));
+        let mut present = Vec::new();
+        for part in &entry.parts {
+            let path = directory.join(&part.name);
+            match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("Checking {}: {error}", crate::storage::display_path(&path))),
+                Ok(meta) if meta.len() != part.size || file_identity(&path).is_err() => return Err(conflict(&path)),
+                Ok(_) => present.push(path),
+            }
+        }
+        if present.len() == entry.parts.len() { matching.push(index); }
+        else if let Some(path) = present.first() { return Err(conflict(path)); }
+    }
+    let mut stamps = std::collections::HashMap::new();
+    for index in matching {
+        let entry = &journal.entries[index];
+        let directory = target.join(relative_path(&entry.relative));
+        let selected = journal.selection.as_ref().and_then(|sources| sources.iter().find(|source| source.book.metadata.id == entry.book_id));
+        let mut retained = selected.map(|source| retain_relocation_source(&source.book)).transpose()?;
+        let mut parts = entry.parts.clone();
+        for part in &mut parts {
+            let source = selected.map(|selected| Path::new(&selected.book.path).with_file_name(&part.name))
+                .unwrap_or_else(|| old_root.join(relative_path(&entry.relative)).join(&part.name));
+            if !selected.is_some_and(|source| source.book.source_reference.is_some()) {
+                part.source_identity = Some(file_identity(&source)?);
+            }
+            let digest = if let Some(retained) = retained.as_mut() {
+                let (_, file) = retained.files_mut().iter_mut().find(|(name, _)| name == &part.name)
+                    .ok_or("Selected source part disappeared")?;
+                read_descriptor(file, part.size, |_| Ok(()))?
+            } else {
+                let mut input = crate::acquisition::open_history(&source)?.ok_or("The original archive disappeared")?;
+                read_descriptor(&mut input, part.size, |_| Ok(()))?
+            };
+            let path = directory.join(&part.name);
+            let stamp = file_stamp(&path)?;
+            part.sha256 = Some(digest);
+            part.publication_identity = Some(file_identity(&path)?);
+            if !source_matches(&path, part) || file_stamp(&path) != Ok(stamp) { return Err(conflict(&path)); }
+            stamps.insert(path, stamp);
+        }
+        if let Some(retained) = retained { retained.unchanged()?; }
+        let entry = &mut journal.entries[index];
+        entry.parts = parts;
+        entry.reused = true;
+    }
+    Ok(stamps)
+}
+
 fn copy_and_commit(
     store: &Store,
     target: &Path,
     old_root: &Path,
     planned: &[PlannedEntry],
     journal: &mut Journal,
-    remove_old: bool,
+    // Stamps of the bytes written or checked by this process, keyed by their
+    // published path, so cleanup can prove them without re-reading them.
+    mut published: std::collections::HashMap<PathBuf, FileStamp>,
 ) -> Result<Value, String> {
+    let remove_old = journal.remove_old;
     let staging = target.join(&journal.staging);
     let (target_dir, opened) = reserve_staging(store, target, journal)?;
     let mut copied_parts = 0usize;
-    // Stamps of the bytes written by this process, keyed by their published
-    // path, so cleanup can prove the replacements without re-reading them.
-    let mut published: std::collections::HashMap<PathBuf, FileStamp> =
-        std::collections::HashMap::new();
     let mut uncheckpointed = 0usize;
     for (index, entry) in planned.iter().enumerate() {
+        if journal.entries[index].reused { continue; }
         let parent = open_staging_parent(&opened, &entry.relative, &mut journal.staging_directories, false)?;
         let selected = journal.selection.as_ref().and_then(|sources| sources.iter().find(|source| source.book.metadata.id == entry.book_id));
         let mut retained = selected.map(|source| retain_relocation_source(&source.book)).transpose()?;
@@ -726,6 +798,12 @@ fn copy_and_commit(
     write_journal(store, journal)?;
     let mut destinations = Vec::with_capacity(journal.entries.len());
     for recorded in &journal.entries {
+        if recorded.reused {
+            let destination = destination_parent(&target_dir, &recorded.relative, false)?;
+            for part in &recorded.parts { check_published_part(&destination, part)?; }
+            destinations.push(directory_identity(&destination)?);
+            continue;
+        }
         let source = open_staging_parent(&opened, &recorded.relative, &mut journal.staging_directories, false)?;
         let destination = destination_parent(&target_dir, &recorded.relative, true)?;
         for part in &recorded.parts {
@@ -803,9 +881,8 @@ fn copy_and_commit(
     Ok(json!({
         "copied": journal.entries.len(),
         "parts": copied_parts,
-        "bytes": journal.entries.iter().flat_map(|entry| entry.parts.iter())
-            .try_fold(0u64, |total, part| total.checked_add(part.size))
-            .ok_or("Library size overflow")?,
+        "bytes": copied_bytes(journal)?,
+        "reused": journal.entries.iter().filter(|entry| entry.reused).count(),
         "from": journal.old_root,
         "to": journal.new_root,
         "removedOld": cleanup.is_ok() && remove_old,
@@ -868,7 +945,7 @@ fn finish_cleanup(
 fn rollback(store: &Store, journal: &Journal) -> Result<(), String> {
     let target = PathBuf::from(&journal.new_root);
     let mut errors = Vec::new();
-    for entry in &journal.entries {
+    for entry in journal.entries.iter().filter(|entry| !entry.reused) {
         let relative = relative_path(&entry.relative);
         for part in &entry.parts {
             let destination = target.join(&relative).join(&part.name);
@@ -1235,7 +1312,7 @@ fn reserve_staging(store: &Store, target: &Path, journal: &mut Journal) -> Resul
     root.create_dir(&journal.staging).map_err(|e| format!("Creating library staging directory: {e}"))?;
     let staging = root.open_dir_nofollow(&journal.staging).map_err(|e| e.to_string())?;
     journal.staging_directories.insert(String::new(), directory_identity(&staging)?);
-    for entry in &mut journal.entries {
+    for entry in journal.entries.iter_mut().filter(|entry| !entry.reused) {
         let parent = open_staging_parent(&staging, &entry.relative, &mut journal.staging_directories, true)?;
         for part in &mut entry.parts {
             let mut options = cap_std::fs::OpenOptions::new();
@@ -1287,6 +1364,17 @@ fn open_staged_output(parent: &cap_std::fs::Dir, part: &JournalPart) -> Result<F
 
 fn copy_descriptor(input: &mut File, output: &mut File, expected: u64,
     mut write: impl FnMut(&mut File, &[u8]) -> std::io::Result<()>) -> Result<String, String> {
+    let digest = read_descriptor(input, expected, |bytes| write(output, bytes)
+        .map_err(|error| format!("Writing staged archive part: {error}")))?;
+    output
+        .sync_all()
+        .map_err(|error| format!("Synchronizing staged archive part: {error}"))?;
+    Ok(digest)
+}
+
+/// Read exactly the expected bytes from the start and return their SHA-256.
+fn read_descriptor(input: &mut File, expected: u64,
+    mut each: impl FnMut(&[u8]) -> Result<(), String>) -> Result<String, String> {
     use std::io::{Seek, SeekFrom};
     input.seek(SeekFrom::Start(0)).map_err(|error| format!("Seeking archive source: {error}"))?;
     let metadata = input
@@ -1312,12 +1400,8 @@ fn copy_descriptor(input: &mut File, output: &mut File, expected: u64,
             return Err("Archive part changed size while copying".into());
         }
         digest.update(&buffer[..count]);
-        write(output, &buffer[..count])
-            .map_err(|error| format!("Writing staged archive part: {error}"))?;
+        each(&buffer[..count])?;
     }
-    output
-        .sync_all()
-        .map_err(|error| format!("Synchronizing staged archive part: {error}"))?;
     if copied != expected {
         return Err("Archive part changed size while copying".into());
     }
@@ -2019,6 +2103,7 @@ mod tests {
             phase: Phase::Publishing,
             selection: None,
             entries: vec![JournalEntry {
+                reused: false,
                 book_id: store.read().unwrap().books[0].metadata.id.clone(),
                 title: "small".into(),
                 primary: "small.zim".into(),
@@ -2070,6 +2155,7 @@ mod tests {
             phase: Phase::Committed,
             selection: None,
             entries: vec![JournalEntry {
+                reused: false,
                 book_id: store.read().unwrap().books[0].metadata.id.clone(),
                 title: "small".into(),
                 primary: "small.zim".into(),
@@ -2227,6 +2313,7 @@ mod tests {
             phase: Phase::Copying,
             selection: None,
             entries: vec![JournalEntry {
+                reused: false,
                 book_id: "id".into(),
                 title: "title".into(),
                 primary: "small.zim".into(),
@@ -2241,6 +2328,65 @@ mod tests {
             }],
         };
         assert!(validate_journal(&store, &journal).is_err());
+    }
+
+    #[test]
+    fn switching_back_reuses_the_kept_copies() {
+        let (_profile, store, target) = profile_with_book();
+        let first = store.data_dir().join("archives");
+        let second = target.join("archives");
+        let bytes = fs::read(first.join("small.zim")).unwrap();
+        switch(&store, &second, false, &native_for(&target), &Activity::default()).unwrap();
+        let kept = file_identity(&first.join("small.zim")).unwrap();
+        let result = switch(&store, &first, false, &native_for(&target), &Activity::default()).unwrap();
+        assert_eq!(result["reused"], 1);
+        assert_eq!(result["bytes"], 0, "nothing was copied again");
+        assert_eq!(file_identity(&first.join("small.zim")).unwrap(), kept);
+        assert_eq!(fs::read(first.join("small.zim")).unwrap(), bytes);
+        let state = store.read().unwrap();
+        assert_eq!(state.books[0].path, first.join("small.zim").to_string_lossy());
+        assert_eq!(state.settings.download_directory, first.to_string_lossy());
+        assert!(second.join("small.zim").exists());
+        assert!(!has_pending_operation(&store).unwrap());
+        // And forward again, this time without keeping the old copies.
+        switch(&store, &second, true, &native_for(&target), &Activity::default()).unwrap();
+        assert!(!first.join("small.zim").exists());
+        assert_eq!(fs::read(second.join("small.zim")).unwrap(), bytes);
+    }
+
+    #[test]
+    fn a_changed_file_at_the_destination_is_named_before_anything_is_copied() {
+        let (_profile, store, target) = profile_with_book();
+        let first = store.data_dir().join("archives");
+        let second = target.join("archives");
+        fs::create_dir(&second).unwrap();
+        let mut other = fs::read(first.join("small.zim")).unwrap();
+        *other.last_mut().unwrap() ^= 1;
+        fs::write(second.join("small.zim"), &other).unwrap();
+        let error = switch(&store, &second, true, &native_for(&target), &Activity::default()).unwrap_err();
+        assert!(error.contains(&second.join("small.zim").to_string_lossy().into_owned()), "{error}");
+        assert_eq!(fs::read(second.join("small.zim")).unwrap(), other);
+        assert!(first.join("small.zim").exists());
+        assert!(!has_pending_operation(&store).unwrap());
+    }
+
+    #[test]
+    fn rolling_back_never_removes_a_copy_that_was_reused() {
+        let (_profile, store, target) = profile_with_book();
+        let new_root = target.join("archives");
+        let mut journal = committed_cleanup_journal(&store, &new_root);
+        journal.phase = Phase::Publishing;
+        journal.entries[0].reused = true;
+        write_journal(&store, &journal).unwrap();
+        store.update(|state| {
+            state.books[0].path = Path::new(&journal.old_root).join("small.zim").to_string_lossy().into_owned();
+            state.settings.download_directory.clone_from(&journal.old_root);
+            Ok(())
+        }).unwrap();
+        assert!(recover(&store).unwrap().unwrap().contains("rolled back"));
+        assert!(new_root.join("small.zim").exists(), "this file was there before the switch");
+        assert!(Path::new(&journal.old_root).join("small.zim").exists());
+        assert!(!has_pending_operation(&store).unwrap());
     }
 
     #[test]
@@ -2274,6 +2420,7 @@ mod tests {
             new_root: new_root.to_string_lossy().into_owned(),
             remove_old: true, _legacy_marker_created: false, marker_directory: None, staging_directories: Default::default(), phase: Phase::Committed, selection: None,
             entries: vec![JournalEntry {
+                reused: false,
                 book_id: store.read().unwrap().books[0].metadata.id.clone(), title: "Small".into(),
                 primary: "small.zim".into(), relative: vec![],
                 parts: vec![JournalPart {
@@ -2527,6 +2674,7 @@ mod tests {
         other.path = new_root.join("other.zim").to_string_lossy().into_owned();
         store.update(|state| { state.books.push(other.clone()); Ok(()) }).unwrap();
         journal.entries.push(JournalEntry {
+            reused: false,
             book_id: other.metadata.id, title: "Other".into(), primary: "other.zim".into(), relative: vec![],
             parts: vec![JournalPart {
                 name: "other.zim".into(), size: fs::metadata(&other_path).unwrap().len(), sha256: None,
@@ -2735,6 +2883,7 @@ mod tests {
                 _legacy_marker_created: false, marker_directory: None, staging_directories: Default::default(), phase: Phase::Publishing,
                 selection: Some(vec![SelectedSource { book: provider.clone(), delete_receipt: None }]),
                 entries: vec![JournalEntry {
+                    reused: false,
                     book_id: provider.metadata.id.clone(), title: provider.metadata.title.clone(),
                     primary: names[0].into(), relative, parts: recorded,
                 }],

@@ -948,6 +948,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/library_root.rs | Changed file preserved at {}: {e} |  |
 | src-tauri/src/library_root.rs | Checking for a pending storage move: {err} |  |
 | src-tauri/src/library_root.rs | Checking library location: {error} |  |
+| src-tauri/src/library_root.rs | Checking {}: {error} |  |
 | src-tauri/src/library_root.rs | Choose one of the storage locations this app exposes |  |
 | src-tauri/src/library_root.rs | Copied provider digest is missing; original and journal were preserved |  |
 | src-tauri/src/library_root.rs | Creating library location: {error} |  |
@@ -1035,7 +1036,6 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/library_root.rs | external |  |
 | src-tauri/src/library_root.rs | internal |  |
 | src-tauri/src/library_root.rs | profile |  |
-| src-tauri/src/library_root.rs | removedOld |  |
 | src-tauri/src/library_root.rs | sha256 |  |
 | src-tauri/src/library_root.rs | size |  |
 | src-tauri/src/library_root.rs | version |  |
