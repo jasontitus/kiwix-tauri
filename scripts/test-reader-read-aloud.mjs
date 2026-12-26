@@ -607,6 +607,9 @@ test("a contents heading leaves out its list and nothing after it", () => {
   // Only the list directly below the heading belongs to it.
   assert.equal(spokenText(build("h3", {}, "Gallery"), build("p", {}, "Pictures."),
     build("ul", {}, build("li", {}, link("one")))), "Pictures.\none");
+  // Old pages put everything in a layout table: with headings it is the text itself.
+  assert.equal(spokenText(build("h2", {}, "Contents"), build("table", {}, build("tr", {}, build("td", {}, ...chapters, link("next"))))),
+    "Chapter one\nIt began.\nChapter two\nIt went on.\nnext");
 });
 
 test("notes in the middle of a book are left out without ending it", () => {

@@ -3428,7 +3428,7 @@
       if (endMatterLevel) return !node.querySelector("h1,h2,h3,h4,h5,h6");
       if (skipLinkList && ["UL", "OL", "DL", "TABLE"].includes(node.tagName)) {
         skipLinkList = false;
-        return Boolean(node.querySelector("a[href]"));
+        return Boolean(node.querySelector("a[href]")) && !node.querySelector("h1,h2,h3,h4,h5,h6");
       }
       return false;
     }
