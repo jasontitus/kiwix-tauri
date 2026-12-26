@@ -92,9 +92,10 @@ internal fun localNetworkShouldRequest(sdk: Int, granted: Boolean, prompt: Boole
     // It shares the NEARBY_DEVICES group with the Bluetooth and Wi-Fi aliases below.
     Permission(alias = "localNetwork", strings = [LOCAL_NETWORK_PERMISSION]),
     // LocalOnlyHotspot needs nearby Wi-Fi on 33+ and fine location before it.
+    // Android 12 can ignore a request for fine location without coarse.
     // Nothing else is requested; unrelated plugin commands never touch these.
     Permission(alias = "hotspotWifi", strings = [Manifest.permission.NEARBY_WIFI_DEVICES]),
-    Permission(alias = "hotspotLocation", strings = [Manifest.permission.ACCESS_FINE_LOCATION]),
+    Permission(alias = "hotspotLocation", strings = [Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION]),
     Permission(alias = "nearbyBluetoothCentral", strings = [Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.BLUETOOTH_CONNECT]),
     Permission(alias = "nearbyBluetoothPeripheral", strings = [Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_ADVERTISE]),
     Permission(alias = "nearbyBluetoothLocation", strings = [Manifest.permission.ACCESS_FINE_LOCATION]),
