@@ -185,6 +185,13 @@ fn file_identity(path: &Path) -> Result<FileIdentity, String> {
     Ok(FileIdentity { device: metadata.dev(), inode: metadata.ino() })
 }
 
+#[cfg(any(target_os = "android", test))]
+fn descriptor_identity(file: &File) -> Result<FileIdentity, String> {
+    use cap_fs_ext::MetadataExt;
+    let metadata = cap_std::fs::Metadata::from_file(file).map_err(|error| error.to_string())?;
+    Ok(FileIdentity { device: metadata.dev(), inode: metadata.ino() })
+}
+
 fn owned_part(path: &Path, identity: &Option<FileIdentity>) -> bool {
     identity.as_ref().is_some_and(|expected| file_identity(path).as_ref() == Ok(expected))
 }
@@ -714,6 +721,21 @@ fn reuse_destinations(
             };
             let path = directory.join(&part.name);
             let stamp = file_stamp(&path)?;
+            // One folder can be visible under two paths. Adopting the original
+            // as its own copy would let "remove the old copies" delete it.
+            let original = match retained.as_ref() {
+                Some(retained) => retained.files().iter().find(|(name, _)| name == &part.name)
+                    .map(|(_, file)| descriptor_identity(file)).transpose()?,
+                None => part.source_identity.clone(),
+            };
+            if original.as_ref() == Some(&FileIdentity { device: stamp.device, inode: stamp.inode }) {
+                return Err(format!("Kiwix already uses the archive at {} from its current place. Nothing was copied", crate::storage::display_path(&path)));
+            }
+            // The original may be removed after this, so the reused bytes have
+            // to be on the disk, as they are after a copy.
+            #[cfg(unix)]
+            crate::acquisition::open_history(&path)?.ok_or("Archive disappeared")?.sync_all()
+                .map_err(|error| format!("Checking {}: {error}", crate::storage::display_path(&path)))?;
             part.sha256 = Some(digest);
             part.publication_identity = Some(file_identity(&path)?);
             if !source_matches(&path, part) || file_stamp(&path) != Ok(stamp) { return Err(conflict(&path)); }
@@ -2352,6 +2374,24 @@ mod tests {
         switch(&store, &second, true, &native_for(&target), &Activity::default()).unwrap();
         assert!(!first.join("small.zim").exists());
         assert_eq!(fs::read(second.join("small.zim")).unwrap(), bytes);
+    }
+
+    /// Android can expose one folder under two paths. The file found at the
+    /// destination is then the original itself, not a second copy of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_destination_that_is_the_current_folder_under_another_path_keeps_the_archive() {
+        let (profile, store, _target) = profile_with_book();
+        let root = store.data_dir().join("archives");
+        let alias = profile.0.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        // `switch` refuses links; a bind mount reaches this check.
+        let mut journal = committed_cleanup_journal(&store, &alias);
+        journal.old_root = root.to_string_lossy().into_owned();
+        journal.phase = Phase::Copying;
+        let error = reuse_destinations(&alias, &root, &mut journal).unwrap_err();
+        assert!(error.contains("already uses the archive"), "{error}");
+        assert!(!journal.entries[0].reused);
     }
 
     #[test]

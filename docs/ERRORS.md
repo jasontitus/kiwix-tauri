@@ -954,6 +954,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/library_root.rs | Creating library location: {error} |  |
 | src-tauri/src/library_root.rs | Creating library staging directory: {e} |  |
 | src-tauri/src/library_root.rs | Invalid library filename |  |
+| src-tauri/src/library_root.rs | Kiwix already uses the archive at {} from its current place. Nothing was copied |  |
 | src-tauri/src/library_root.rs | Kiwix could not confirm permission to delete the original, so it was kept |  |
 | src-tauri/src/library_root.rs | Kiwix could not confirm which original files belong to this move. The files were kept |  |
 | src-tauri/src/library_root.rs | Library destination changed |  |
