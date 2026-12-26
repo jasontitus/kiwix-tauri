@@ -1865,10 +1865,30 @@ async fn terminal_deletion_cannot_spend_an_edition_publication_exception() {
     assert!(manager.delete_terminal(&id).await.is_err());
     assert_eq!(fs::read(&destination).unwrap(), bytes);
     assert!(!manager.inner.snapshot(&id).unwrap().files_deleted);
+    // A finished intent still reserves its name against a new publication, but
+    // no longer against deleting the file this very download wrote.
     store.update(|state| { state.edition_intents[0].status = "cancelled".into(); Ok(()) }).unwrap();
     assert!(store.with_http_acquisition_destinations(&[&destination], url, || Ok(())).is_err());
+    assert!(store.with_acquisition_destinations(&[&destination], || Ok(())).is_err());
+    // An installed book or an unfinished intent at that path keeps the file.
+    let installed = store.read().unwrap().edition_intents[0].verified.clone().unwrap();
+    store.update(|state| { state.books.push(installed); Ok(()) }).unwrap();
+    assert!(manager.delete_terminal(&id).await.is_err());
+    store.update(|state| {
+        state.books.clear();
+        let mut waiting = state.edition_intents[0].clone();
+        waiting.id = crate::store::new_id();
+        waiting.status = "ready".into();
+        state.edition_intents.push(waiting);
+        Ok(())
+    }).unwrap();
     assert!(manager.delete_terminal(&id).await.is_err());
     assert_eq!(fs::read(&destination).unwrap(), bytes);
+    assert!(!manager.inner.snapshot(&id).unwrap().files_deleted);
+    store.update(|state| { state.edition_intents.truncate(1); Ok(()) }).unwrap();
+    manager.delete_terminal(&id).await.unwrap();
+    assert!(!destination.exists());
+    assert!(manager.inner.snapshot(&id).unwrap().files_deleted);
     drop(manager);
     drop(store);
     fs::remove_dir_all(root).unwrap();

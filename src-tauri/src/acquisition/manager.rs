@@ -514,7 +514,7 @@ impl DownloadManager {
                 return Err("Published download changed; file and history were preserved".into());
             }
         }
-        self.inner.store.with_acquisition_destinations(&[&destination, &part], || {
+        self.inner.store.with_owned_download_removal(&[&destination, &part], || {
             // The published member is first. Its complete digest was verified
             // above (public name) or by `validate_cleanup` (captured payload),
             // so delete_owned_file only has to pin the inode it moves and never

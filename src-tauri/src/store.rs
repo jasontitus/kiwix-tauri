@@ -1414,6 +1414,16 @@ enum Persist {
     Coalesced,
 }
 
+/// Why a caller asks whether a file name is free of library and edition claims.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DestinationUse<'a> {
+    /// Create a file there. The exact artifact of an unfinished edition may
+    /// publish into its own reservation.
+    Publish { http_url: Option<&'a str> },
+    /// Delete a file whose ownership the calling download has proved.
+    RemoveOwned,
+}
+
 pub struct Store {
     data_dir: PathBuf,
     // Retain the descriptor, never unlink the lock file while this descriptor is held.
@@ -3050,7 +3060,19 @@ impl Store {
         paths: &[P],
         work: impl FnOnce() -> Result<T, String>,
     ) -> Result<Result<T, PathBuf>, String> {
-        self.with_acquisition_destinations_available_for_http(paths, None, work)
+        self.with_unreserved_destinations(paths, DestinationUse::Publish { http_url: None }, work)
+    }
+
+    /// Delete the files a finished download itself wrote and still owns. The
+    /// name a committed or cancelled edition was published under stays closed to
+    /// other publications, but it must not keep that download's own file on disk
+    /// for ever. An installed book, an unfinished edition and everything kept
+    /// for a rollback still refuse. The caller proves the file's ownership.
+    pub(crate) fn with_owned_download_removal<P: AsRef<Path>, T>(
+        &self, paths: &[P], work: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_unreserved_destinations(paths, DestinationUse::RemoveOwned, work)?
+            .map_err(|path| format!("{} belongs to an installed library book or a kept archive edition, so it was not deleted", path.display()))
     }
 
     /// Full HTTP editions use the normal downloader. Only the exact
@@ -3059,12 +3081,12 @@ impl Store {
     pub(crate) fn with_http_acquisition_destinations<P: AsRef<Path>, T>(
         &self, paths: &[P], url: &str, work: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
-        self.with_acquisition_destinations_available_for_http(paths, Some(url), work)?
+        self.with_unreserved_destinations(paths, DestinationUse::Publish { http_url: Some(url) }, work)?
             .map_err(|path| format!("Acquisition destination {} is reserved by an installed library book or retained archive edition; choose another destination", path.display()))
     }
 
-    fn with_acquisition_destinations_available_for_http<P: AsRef<Path>, T>(
-        &self, paths: &[P], http_url: Option<&str>, work: impl FnOnce() -> Result<T, String>,
+    fn with_unreserved_destinations<P: AsRef<Path>, T>(
+        &self, paths: &[P], purpose: DestinationUse<'_>, work: impl FnOnce() -> Result<T, String>,
     ) -> Result<Result<T, PathBuf>, String> {
         if paths.is_empty() || paths.iter().any(|path| !path.as_ref().is_absolute()) {
             return Err("Acquisition destination must be an absolute verified path".into());
@@ -3094,13 +3116,17 @@ impl Store {
                 // targeted it.
                 || inner.state.edition_transactions.iter().any(|transaction|
                     (!transaction.original_discarded && matches(&transaction.original.path))
-                        || matches(&transaction.replacement.path)
+                        || (purpose != DestinationUse::RemoveOwned && matches(&transaction.replacement.path))
                         || transaction.rollback_book.as_ref().is_some_and(|book| matches(&book.path)))
                 || inner.state.edition_intents.iter().any(|intent|
                     (!inner.state.original_discarded(&intent.target) && matches(&intent.target.path))
                         || (matches(&intent.destination)
-                        && (!matches!(intent.status.as_str(), "reserved" | "downloading" | "ready")
-                            || http_url != Some(intent.selection.entry.url.as_str()))))
+                        && match (purpose, intent.status.as_str()) {
+                            (DestinationUse::Publish { http_url }, "reserved" | "downloading" | "ready") =>
+                                http_url != Some(intent.selection.entry.url.as_str()),
+                            (DestinationUse::RemoveOwned, "committed" | "cancelled") => false,
+                            _ => true,
+                        }))
         }) {
             return Ok(Err(path.to_path_buf()));
         }
