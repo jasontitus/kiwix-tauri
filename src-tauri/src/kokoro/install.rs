@@ -185,10 +185,8 @@ struct Header {
 }
 
 impl Header {
-    fn open(&self, parent: &Dir) -> Result<Dir> {
-        if self.parent_id != id(&parent.dir_metadata()?) {
-            return Err(changed());
-        }
+    /// Only a name this installer chose can lead to a voice folder.
+    fn generation(&self) -> Result<&str> {
         let uuid = self
             .directory
             .strip_prefix(".voice-pack-")
@@ -200,7 +198,14 @@ impl Header {
         {
             return Err(changed());
         }
-        let dir = checked_dir(parent, &self.directory)?;
+        Ok(&self.directory)
+    }
+
+    fn open(&self, parent: &Dir) -> Result<Dir> {
+        if self.parent_id != id(&parent.dir_metadata()?) {
+            return Err(changed());
+        }
+        let dir = checked_dir(parent, self.generation()?)?;
         if id(&dir.dir_metadata()?) != self.directory_id {
             return Err(changed());
         }
@@ -305,19 +310,31 @@ impl Journal {
     }
 
     fn load(parent: &Dir, name: &str) -> Result<Self> {
+        let journal = Self::parse(parent, name, layout())?;
+        if journal.moved(parent)? {
+            return Err(changed());
+        }
+        Ok(journal)
+    }
+
+    /// The saved file numbers no longer describe this record or its folder.
+    /// That happens to every file at once when the profile was copied, restored
+    /// or migrated, or when its volume got another device number at mount.
+    fn moved(&self, parent: &Dir) -> Result<bool> {
+        Ok(id(&Metadata::from_file(&self.file)?) != self.header.record_id
+            || id(&parent.dir_metadata()?) != self.header.parent_id)
+    }
+
+    /// Read a record without trusting its saved file numbers.
+    fn parse(parent: &Dir, name: &str, pack: impl Iterator<Item = PackMember>) -> Result<Self> {
         let handle = file(parent, name.as_ref(), false)?;
         if handle.metadata()?.len() > MAX_RECORD {
             return Err(changed());
         }
         let mut reader = BufReader::new((&handle).take(MAX_RECORD + 1));
         let header: Header = read_line(&mut reader)?.ok_or_else(changed)?;
-        if id(&Metadata::from_file(&handle)?) != header.record_id
-            || id(&parent.dir_metadata()?) != header.parent_id
-            || header.directory == super::MODEL_DIR
-        {
-            return Err(changed());
-        }
-        let expected = layout()
+        header.generation()?;
+        let expected = pack
             .filter(|(p, _)| *p != Path::new("."))
             .map(|(p, info)| (p, info.map(|(size, _)| size)))
             .collect::<BTreeMap<_, _>>();
@@ -764,6 +781,9 @@ impl Lease {
     ) -> Result<Self> {
         check_cancel(cancel)?;
         let mut lease = Self::open(path, true)?;
+        if explicit {
+            settle_moved_records(&lease.parent, &[PREVIOUS, INSTALLED], cancel, |_| Ok(()))?;
+        }
         recover_previous(&lease.parent, cancel)?;
         if lease.parent.try_exists(REMOVING)? {
             return Err(io::Error::other(
@@ -837,14 +857,19 @@ fn authenticate_owned_member(
     Ok(())
 }
 
-fn verify_complete_files(dir: &Dir, journal: &Journal, cancel: &CancellationToken) -> Result<()> {
+fn verify_complete_files(
+    dir: &Dir,
+    members: &BTreeMap<PathBuf, Member>,
+    pack: impl Iterator<Item = PackMember>,
+    cancel: &CancellationToken,
+) -> Result<()> {
     // Every published payload must still resolve through its expected name.
     // Partial cleanup alone accepts missing members or removal capture names.
-    for (path, info) in layout() {
+    for (path, info) in pack {
         let Some((size, digest)) = info else { continue };
         check_cancel(cancel)?;
-        let member = journal.members.get(path).ok_or_else(changed)?;
-        let parent = subdir(&journal.members, dir, path.parent().ok_or_else(changed)?)?;
+        let member = members.get(path).ok_or_else(changed)?;
+        let parent = subdir(members, dir, path.parent().ok_or_else(changed)?)?;
         authenticate_owned_member(
             &parent,
             Path::new(path.file_name().ok_or_else(changed)?),
@@ -863,8 +888,137 @@ fn verified_generation(parent: &Dir, journal: &Journal, cancel: &CancellationTok
         return Err(changed());
     }
     validate(&journal.members, &dir, true)?;
-    verify_complete_files(&dir, journal, cancel)?;
+    verify_complete_files(&dir, &journal.members, layout(), cancel)?;
     validate(&journal.members, &dir, true)
+}
+
+/// Give a moved record its current file numbers. The old numbers are not used
+/// as evidence of anything: the folder must hold exactly the pinned files, and
+/// every one of them must have its pinned length and checksum. A record that is
+/// not moved is left alone. On any failure the old record and all files stay.
+fn renew_record(
+    parent: &Dir,
+    name: &str,
+    pack: &[PackMember],
+    cancel: &CancellationToken,
+) -> Result<()> {
+    let old = Journal::parse(parent, name, pack.iter().copied())?;
+    if !old.moved(parent)? {
+        return Ok(());
+    }
+    let dir = checked_dir(parent, old.header.generation()?)?;
+    let mut members = BTreeMap::new();
+    for (path, info) in pack.iter().copied().filter(|(path, _)| *path != Path::new(".")) {
+        let holder = subdir(&members, &dir, path.parent().ok_or_else(changed)?)?;
+        let entry = path.file_name().ok_or_else(changed)?;
+        let bytes = info.map(|(bytes, _)| bytes);
+        let identity = if bytes.is_some() {
+            id(&Metadata::from_file(&file(&holder, entry, false)?)?)
+        } else {
+            id(&checked_dir(&holder, entry)?.dir_metadata()?)
+        };
+        let path = path.to_owned();
+        members.insert(path.clone(), Member { path, identity, bytes });
+    }
+    // Lengths and unexpected entries are cheap to refuse before any checksum.
+    validate(&members, &dir, true)?;
+    verify_complete_files(&dir, &members, pack.iter().copied(), cancel)?;
+    validate(&members, &dir, true)?;
+
+    let draft = format!(".voice-header-{}", uuid::Uuid::new_v4());
+    let mut handle = file(parent, draft.as_ref(), true)?;
+    let record_id = id(&Metadata::from_file(&handle)?);
+    let header = Header {
+        bundled: old.header.bundled,
+        record_id,
+        directory: old.header.directory.clone(),
+        parent_id: id(&parent.dir_metadata()?),
+        directory_id: id(&dir.dir_metadata()?),
+    };
+    let result = (|| {
+        let mut out = io::BufWriter::new(&mut handle);
+        encode_record(&mut out, &header)?;
+        for member in members.values() {
+            encode_record(&mut out, member)?;
+        }
+        out.flush()?;
+        drop(out);
+        handle.sync_all()?;
+        check_cancel(cancel)?;
+        // The installation lease keeps other Kiwix operations out. One atomic
+        // rename, so an interruption leaves either the old or the new record.
+        require_record(parent, name, &old)?;
+        drop(old);
+        parent.rename(&draft, parent, name)?;
+        sync(parent)
+    })();
+    drop(handle);
+    if result.is_err() && parent.try_exists(&draft)? {
+        remove_owned_file(parent, draft.as_ref(), record_id)?;
+    }
+    result
+}
+
+/// The selected voice was moved with its profile and needs `renew`.
+pub(super) fn moved(path: &Path) -> bool {
+    selected_moved(path).unwrap_or(false)
+}
+
+fn selected_moved(path: &Path) -> Result<bool> {
+    let parent = open_root(path, false)?;
+    for name in [INSTALLED, PREVIOUS] {
+        match Journal::parse(&parent, name, layout()) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            result => return result?.moved(&parent),
+        }
+    }
+    Ok(false)
+}
+
+/// Accept the installed voice of a moved profile again, after a full checksum.
+pub(super) fn renew(path: &Path, cancel: &CancellationToken) -> Result<()> {
+    let lease = Lease::open(path, false)?;
+    let pack = layout().collect::<Vec<_>>();
+    for name in [INSTALLED, PREVIOUS] {
+        match renew_record(&lease.parent, name, &pack, cancel) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !lease.parent.try_exists(name)? => {}
+            result => return result,
+        }
+    }
+    Ok(())
+}
+
+/// Install, repair and removal start from records that name current files. A
+/// moved voice whose files do not pass the checksums is set aside, unchanged,
+/// so that it cannot block the operation the person asked for.
+fn settle_moved_records(
+    parent: &Dir,
+    names: &[&str],
+    cancel: &CancellationToken,
+    mut set_aside: impl FnMut(&Journal) -> Result<()>,
+) -> Result<()> {
+    let pack = layout().collect::<Vec<_>>();
+    for name in names {
+        let journal = match Journal::parse(parent, name, layout()) {
+            // A malformed record is judged where it is used, as before.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+                ) =>
+            {
+                continue
+            }
+            result => result?,
+        };
+        if journal.moved(parent)?
+            && !verification_outcome(renew_record(parent, name, &pack, cancel))?
+        {
+            set_aside(&journal)?;
+            preserve_record(parent, name, &journal)?;
+        }
+    }
+    Ok(())
 }
 
 // A storage or permission failure cannot establish that the user's selection
@@ -1089,6 +1243,12 @@ pub(super) fn delete_model(path: &Path) -> Result<()> {
         result => result?,
     };
     let parent = &lease.parent;
+    settle_moved_records(
+        parent,
+        &[REMOVING, PREVIOUS, INSTALLED],
+        &CancellationToken::new(),
+        |journal| persist_removal_choice(parent, journal),
+    )?;
     match Journal::load(parent, REMOVING) {
         Ok(journal) => {
             persist_removal_choice(parent, &journal)?;
@@ -1317,7 +1477,9 @@ pub(super) fn partial_fixture(root: &Path, prefix: &[u8]) -> PathBuf {
 // This application accepts one immutable distributor release. Use its known member
 // order, names and lengths instead of parsing any path, type or size from TAR.
 // The expanded hash includes every raw header and padding byte.
-fn layout() -> impl Iterator<Item = (&'static Path, Option<(u64, &'static str)>)> {
+type PackMember = (&'static Path, Option<(u64, &'static str)>);
+
+fn layout() -> impl Iterator<Item = PackMember> {
     include_str!("pack-v1.tsv").lines().map(|row| {
         let (bytes, rest) = row.split_once('\t').expect("pack layout size");
         let (digest, path) = rest.split_once('\t').expect("pack layout path");
@@ -1686,6 +1848,123 @@ mod tests {
         assert_eq!(names, [OsStr::new(LOCK)]);
     }
 
+    /// A tiny voice with the entries every generation must have.
+    fn small_pack() -> Vec<PackMember> {
+        let digest = "039058c6f2c0cb492c533b0a4d14ef77cc0f78abccced5287d84a1a2011cfb81";
+        let mut pack = vec![(Path::new("."), None), (Path::new("espeak-ng-data"), None)];
+        pack.push((Path::new("espeak-ng-data/phontab"), Some((3, digest))));
+        pack.extend(REQUIRED.iter().map(|name| (Path::new(*name), Some((3, digest)))));
+        pack
+    }
+
+    /// Install the small voice, then copy the whole folder as a backup, restore
+    /// or migration would. Returns the copy, whose file numbers are all new.
+    fn moved_voice(base: &Path) -> (PathBuf, String) {
+        let root = base.join("models");
+        let lease = Lease::admit(&root).unwrap();
+        let (mut journal, dir) = Journal::create(&lease.parent, false).unwrap();
+        for (path, info) in small_pack().into_iter().skip(1) {
+            let holder = subdir(&journal.members, &dir, path.parent().unwrap()).unwrap();
+            let name = path.file_name().unwrap();
+            if info.is_none() {
+                let child = new_directory(&holder, name).unwrap();
+                journal.add(path, &child.dir_metadata().unwrap(), None).unwrap();
+            } else {
+                let mut out = file(&holder, name, true).unwrap();
+                out.write_all(&[1, 2, 3]).unwrap();
+                journal
+                    .add(path, &Metadata::from_file(&out).unwrap(), Some(3))
+                    .unwrap();
+            }
+        }
+        move_record(&lease.parent, &journal.pending_name(), INSTALLED, &journal).unwrap();
+        let generation = journal.header.directory.clone();
+        drop((journal, dir, lease));
+        location(&root).unwrap();
+
+        let copy = base.join("copy");
+        for part in [PathBuf::new(), generation.clone().into(), Path::new(&generation).join("espeak-ng-data")] {
+            crate::fs_ext::create_private_dir_all(copy.join(&part)).unwrap();
+            for entry in root.join(&part).read_dir().unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    let bytes = fs::read(entry.path()).unwrap();
+                    fixtures::write_private(copy.join(&part).join(entry.file_name()), &bytes).unwrap();
+                }
+            }
+        }
+        (copy, generation)
+    }
+
+    #[test]
+    fn a_moved_voice_is_accepted_again_only_after_every_file_matches_the_pack() {
+        let cancel = CancellationToken::new();
+        let pack = small_pack();
+        let profile = fixtures::profile().unwrap();
+        let base = profile.path().canonicalize().unwrap();
+        let (root, generation) = moved_voice(&base);
+        assert!(location(&root).is_err(), "the saved numbers describe the old files");
+        let record = || fs::read(root.join(INSTALLED)).unwrap();
+        let original = record();
+        let parent = open_root(&root, false).unwrap();
+        let member = root.join(&generation).join("voices.bin");
+
+        fs::write(&member, [1, 2, 4]).unwrap();
+        assert!(renew_record(&parent, INSTALLED, &pack, &cancel).is_err());
+        fs::write(&member, [1, 2, 3]).unwrap();
+        fs::write(root.join(&generation).join("extra"), b"mine").unwrap();
+        assert!(renew_record(&parent, INSTALLED, &pack, &cancel).is_err());
+        fs::remove_file(root.join(&generation).join("extra")).unwrap();
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert!(renew_record(&parent, INSTALLED, &pack, &cancelled).is_err());
+        assert_eq!(record(), original);
+        assert!(location(&root).is_err());
+
+        renew_record(&parent, INSTALLED, &pack, &cancel).unwrap();
+        assert_eq!(location(&root).unwrap(), root.join(&generation));
+        source_stamp(&root).unwrap();
+        let renewed = record();
+        renew_record(&parent, INSTALLED, &pack, &cancel).unwrap();
+        assert_eq!(record(), renewed, "a current record is left alone");
+        assert!(parent.entries().unwrap().all(|entry| {
+            !entry.unwrap().file_name().to_string_lossy().starts_with(".voice-header-")
+        }));
+    }
+
+    #[test]
+    fn a_moved_and_changed_voice_blocks_neither_installation_nor_removal() {
+        for remove in [false, true] {
+            let profile = fixtures::profile().unwrap();
+            let base = profile.path().canonicalize().unwrap();
+            let root = base.join("models");
+            let lease = Lease::admit(&root).unwrap();
+            let (mut journal, dir) = Journal::create(&lease.parent, false).unwrap();
+            let generation = root.join(&journal.header.directory);
+            let mut member = file(&dir, "tokens.txt".as_ref(), true).unwrap();
+            journal
+                .add("tokens.txt".as_ref(), &Metadata::from_file(&member).unwrap(), Some(687))
+                .unwrap();
+            member.write_all(b"not the pinned bytes").unwrap();
+            // The same record under another inode, as in a copied profile.
+            let bytes = fs::read(root.join(journal.pending_name())).unwrap();
+            fixtures::write_private(root.join(INSTALLED), &bytes).unwrap();
+            fs::remove_file(root.join(journal.pending_name())).unwrap();
+            drop((member, dir, journal, lease));
+            assert!(moved(&root));
+
+            if remove {
+                delete_model(&root).unwrap();
+            } else {
+                drop(Lease::for_install(&root, true, &CancellationToken::new()).unwrap());
+            }
+            assert!(!root.join(INSTALLED).exists());
+            assert!(!moved(&root));
+            assert_eq!(fs::read(generation.join("tokens.txt")).unwrap(), b"not the pinned bytes");
+            assert!(root.join(EARLIER).exists(), "Settings can say that files were kept");
+        }
+    }
+
     #[test]
     fn torn_headers_and_rows_do_not_authorize_cleanup_or_block_a_new_generation() {
         let profile = fixtures::profile().unwrap();
@@ -2048,7 +2327,7 @@ mod tests {
         let cancel = CancellationToken::new();
         assert!(verify_remaining(&journal, &dir, None, &cancel).is_ok());
         assert_eq!(
-            verify_complete_files(&dir, &journal, &cancel)
+            verify_complete_files(&dir, &journal.members, layout(), &cancel)
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::NotFound

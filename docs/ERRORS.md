@@ -694,6 +694,7 @@ failure. Command dispatch also applies `user_error::plain`.
 | src-tauri/src/kokoro.rs | The natural voice installation is no longer active |  |
 | src-tauri/src/kokoro.rs | The natural voice model changed before it could be loaded |  |
 | src-tauri/src/kokoro.rs | The natural voice model changed while loading: {e} |  |
+| src-tauri/src/kokoro.rs | The natural voice of this moved profile could not be verified. Choose Install to download it again. {error} |  |
 | src-tauri/src/kokoro.rs | The natural voice performance check failed unexpectedly |  |
 | src-tauri/src/kokoro.rs | The natural voice performance check found no pronounceable text |  |
 | src-tauri/src/kokoro.rs | The natural voice performance check produced no audio |  |

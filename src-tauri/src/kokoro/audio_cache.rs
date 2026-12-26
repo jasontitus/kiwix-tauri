@@ -50,7 +50,6 @@ impl Receipt {
             .to_string()
             != uuid
             || row.key != key
-            || row.parent != id(&dir.dir_metadata()?)
             || row.bytes < 44
             || row.bytes > u32::MAX as u64
             || !row.bytes.is_multiple_of(2)
@@ -60,11 +59,29 @@ impl Receipt {
         Ok((row, marker))
     }
 
+    /// The profile was copied or restored, or its volume got another device
+    /// number: the saved file numbers describe files that no longer exist, so
+    /// only the recorded length and checksum can tell whether the audio is ours.
+    fn moved(&self, dir: &Dir) -> Result<bool> {
+        Ok(self.parent != id(&dir.dir_metadata()?))
+    }
+
+    /// The receipt no longer leads to its audio, so a new one may take its
+    /// place. The file it named is kept unless it was missing.
+    fn replaceable(&self, dir: &Dir, error: &io::Error) -> Result<bool> {
+        Ok(match error.kind() {
+            io::ErrorKind::NotFound => true,
+            io::ErrorKind::InvalidData => self.moved(dir)?,
+            _ => false,
+        })
+    }
+
     fn opened(&self, dir: &Dir) -> Result<File> {
         let mut audio = file(dir, self.file.as_ref(), false)?;
         let stamp =
             |f: &File| ContentIdentity::from_handles(std::iter::once(f)).map_err(io::Error::other);
-        if stamp(&audio)? != self.stamp || audio.metadata()?.len() != self.bytes {
+        let before = stamp(&audio)?;
+        if (before != self.stamp && !self.moved(dir)?) || audio.metadata()?.len() != self.bytes {
             return Err(changed());
         }
         let mut hash = chksum_hash_sha2_256::new();
@@ -76,7 +93,7 @@ impl Receipt {
             hash.update(&buffer[..n]);
             remaining -= n as u64;
         }
-        if hash.digest().to_hex_lowercase() != self.sha256 || stamp(&audio)? != self.stamp {
+        if hash.digest().to_hex_lowercase() != self.sha256 || stamp(&audio)? != before {
             return Err(changed());
         }
         audio.rewind()?;
@@ -90,10 +107,13 @@ pub(in super::super) fn cached_audio(path: &Path, name: &OsStr) -> Result<Option
         r => r?,
     };
     let key = key(name)?;
-    match Receipt::read(&dir, key).and_then(|(row, _)| row.opened(&dir)) {
-        Ok(file) => Ok(Some(file)),
+    let opened = Receipt::read(&dir, key).and_then(|(row, _)| match row.opened(&dir) {
+        Err(e) if row.replaceable(&dir, &e)? => Ok(None),
+        result => result.map(Some),
+    });
+    match opened {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        result => result,
     }
 }
 
@@ -103,7 +123,7 @@ pub(in super::super) fn publish_audio(path: &Path, name: &Path, wav: &[u8]) -> R
     let key = key(name.as_os_str())?;
     match Receipt::read(dir, key) {
         Ok((row, marker)) => match row.opened(dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Err(e) if row.replaceable(dir, &e)? => {
                 lease.unchanged()?;
                 remove_owned_file(
                     dir,
@@ -266,5 +286,49 @@ mod tests {
         assert_eq!(fs::read(&source).unwrap(), other);
         assert!(cache.join(receipt_name(&key)).is_file());
         assert!(cache.join("saved.wav").is_file());
+    }
+
+    /// A copied or restored profile, or a volume that got another device number
+    /// at mount, keeps every byte but none of the saved file numbers.
+    fn move_receipt(cache: &Path, key: &str) -> Receipt {
+        let path = cache.join(receipt_name(key));
+        let mut row: Receipt = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        row.parent.0 ^= 0x5a5a;
+        let other = cache.join("copied");
+        fixtures::write_private(&other, &fs::read(cache.join(&row.file)).unwrap()).unwrap();
+        fs::rename(other, cache.join(&row.file)).unwrap();
+        fs::write(&path, serde_json::to_vec(&row).unwrap()).unwrap();
+        row
+    }
+
+    #[test]
+    fn audio_of_a_moved_profile_is_used_or_made_again_but_never_an_error() {
+        let profile = fixtures::profile().unwrap();
+        let models = profile.path().canonicalize().unwrap().join("models");
+        crate::fs_ext::create_private_dir_all(&models).unwrap();
+        let cache = models.join("voice-audio-v2");
+        let read = |file: File| {
+            let mut bytes = Vec::new();
+            { file }.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        let (intact, damaged) = ("b".repeat(64), "c".repeat(64));
+        let name = |key: &str| format!("{key}.wav");
+        let audio = super::super::super::wav_bytes(&[0.25, 0.5], 24000);
+        for key in [&intact, &damaged] {
+            drop(publish_audio(&cache, name(key).as_ref(), &audio).unwrap());
+        }
+        move_receipt(&cache, &intact);
+        let row = move_receipt(&cache, &damaged);
+        let other = super::super::super::wav_bytes(&[0.5, 0.75], 24000);
+        fs::write(cache.join(&row.file), &other).unwrap();
+
+        assert_eq!(read(cached_audio(&cache, name(&intact).as_ref()).unwrap().unwrap()), audio);
+        assert!(cached_audio(&cache, name(&damaged).as_ref()).unwrap().is_none());
+        drop(publish_audio(&cache, name(&damaged).as_ref(), &audio).unwrap());
+        assert_eq!(read(cached_audio(&cache, name(&damaged).as_ref()).unwrap().unwrap()), audio);
+        assert_eq!(fs::read(cache.join(&row.file)).unwrap(), other, "an unrecognized file is kept");
+        clean_cache(&cache, true).unwrap();
+        assert!(!cache.join(receipt_name(&intact)).exists());
     }
 }

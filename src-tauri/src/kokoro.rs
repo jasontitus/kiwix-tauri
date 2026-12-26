@@ -301,6 +301,7 @@ impl KokoroManager {
         let (generation, cancel, finished) = {
             let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
             refresh_downloaded(&self.root, &mut state);
+            if !state.downloaded && self.renew_moved_voice(&mut state) { return; }
             if !state.downloaded || state.performance.is_some() || state.probing ||
                 state.performance_error.is_some() { return; }
             state.probing = true;
@@ -343,6 +344,40 @@ impl KokoroManager {
             if !complete_probe(&mut state, generation) { return; }
             state.performance_error = Some(format!("Starting the natural voice performance check failed: {error}"));
         }
+    }
+
+    /// A profile that was copied, restored or migrated keeps an intact voice
+    /// whose saved file numbers are all old. Check its files once, off the
+    /// command executor, and offer it again. Runs under the same start, cancel
+    /// and retirement rules as the performance check, which follows it.
+    fn renew_moved_voice(self: &Arc<Self>, state: &mut State) -> bool {
+        if state.probing || state.download.is_some() || !install::moved(&self.root) { return false; }
+        let (cancel, finished) = (CancellationToken::new(), CancellationToken::new());
+        state.probing = true;
+        state.probe_generation = state.probe_generation.wrapping_add(1);
+        let generation = state.probe_generation;
+        state.probe = Some((generation, cancel.clone(), finished.clone()));
+        let manager = self.clone();
+        let finished = finished.drop_guard();
+        let started = thread::Builder::new().name("kokoro-renewal".into()).spawn(move || {
+            let result = install::renew(&manager.root, &cancel);
+            let current = {
+                let mut state = manager.state.lock().unwrap_or_else(|error| error.into_inner());
+                let current = state.probe.as_ref().is_some_and(|(job, _, _)| *job == generation);
+                if current { state.probing = false; state.probe = None; }
+                if let Err(error) = &result {
+                    if current && !cancel.is_cancelled() {
+                        state.error = Some(format!("The natural voice of this moved profile could not be verified. Choose Install to download it again. {error}"));
+                    }
+                }
+                refresh_downloaded(&manager.root, &mut state);
+                current
+            };
+            drop(finished);
+            if current && result.is_ok() { manager.ensure_performance_probe(); }
+        });
+        if started.is_err() { state.probing = false; state.probe = None; }
+        true
     }
 
     /// Clear a cached verdict and start a fresh measurement. Used by the
