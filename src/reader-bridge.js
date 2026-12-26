@@ -3806,6 +3806,9 @@
       }
       let result;
       if (["IFRAME", "FRAME", "OBJECT", "EMBED"].includes(tag)) {
+        // Helper frames that show nothing contribute nothing, like AUDIO below.
+        if (liveStyle(node, owner).display === "none" ||
+            !Array.from(node.getClientRects()).some((rect) => rect.width > 0 && rect.height > 0)) return null;
         const child = node.contentDocument;
         const view = child?.defaultView;
         if (!child?.documentElement || !view || depth >= 32 ||

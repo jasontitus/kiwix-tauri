@@ -48,6 +48,7 @@ class Element {
   toggleAttribute(name, enabled) { if (enabled) this.setAttribute(name, ""); else this.removeAttribute(name); }
   appendChild(child) { this.childNodes.push(child); child.parentElement = this; return child; }
   cloneNode() { const clone = new Element(this.tagName); clone.attrs = new Map(this.attrs); return clone; }
+  getClientRects() { return [{ width: 300, height: 150 }]; }
   querySelector(tag) {
     for (const child of this.childNodes) {
       if (child.localName === tag) return child;
@@ -174,6 +175,26 @@ test("live export captures current form/details/canvas state and self-contained 
   assert.match(html, /data:image\/png;base64,Y2FudmFz/);
   assert.match(html, /data:image\/png;base64,AQID/);
   assert.doesNotMatch(html, /<script|onclick|malicious\(\)|http:\/\/archive/);
+});
+
+test("frames that show nothing do not stop the export", async () => {
+  const frame = reader();
+  const hidden = embedded(frame);
+  hidden.element.styles.display = "none";
+  hidden.element.getClientRects = () => [];
+  const empty = embedded(frame);
+  empty.document.defaultView.innerHeight = 0;
+  empty.element.getClientRects = () => [{ width: 320, height: 0 }];
+  const foreign = frame.body.appendChild(new Element("iframe", { getClientRects: () => [] }));
+  foreign.styles.display = "none";
+  frame.body.appendChild(new Element("p", { textContent: "Article" }));
+  const result = await frame.capture();
+  assert.equal(result.error, undefined);
+  assert.match(result.snapshot.html, /Article/);
+
+  const huge = reader();
+  embedded(huge).document.defaultView.innerWidth = 20000;
+  assert.match((await huge.capture()).error, /too large/);
 });
 
 test("live export refuses inaccessible external resources and frame documents without original-content fallback", async () => {
