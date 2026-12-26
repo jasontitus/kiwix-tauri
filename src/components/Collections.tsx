@@ -47,7 +47,7 @@ export default function Collections({
   readOnlyRef.current = readOnly;
   const [query, setQuery] = useState("");
   const [tag, setTag] = useState("");
-  const [edit, setEdit] = useState<(Bookmark & { tagsText: string }) | null>(null);
+  const [edit, setEdit] = useState<(Bookmark & { tagsText: string; opened: Bookmark }) | null>(null);
   const [sort, setSort] = useState<
     "recent" | "oldest" | "alphabetical" | "reverse-alphabetical"
   >("recent");
@@ -230,17 +230,22 @@ export default function Collections({
     e.preventDefault();
     if (!edit || readOnlyRef.current || busy) return;
     setBusy(true);
+    // Send only what was changed here: another window or a sync may have saved
+    // the other fields since the editor opened. A bookmark that was removed
+    // meanwhile is saved again as a whole.
+    const { opened } = edit;
+    const whole = !bookmarks.some((item) => item.id === edit.id);
     try {
       await api("save_bookmark", {
         bookmark: {
           id: edit.id,
           bookId: edit.bookId,
           path: edit.path,
-          title: edit.title,
-          note: edit.note,
-          tags: [
+          ...(whole || edit.title !== opened.title ? { title: edit.title } : {}),
+          ...(whole || edit.note !== opened.note ? { note: edit.note } : {}),
+          ...(whole || edit.tagsText !== opened.tags.join(", ") ? { tags: [
             ...new Set(edit.tagsText.split(",").map((value) => value.trim()).filter(Boolean)),
-          ],
+          ] } : {}),
         },
       });
       // The submitted draft owns only its own completion. Typing while the
@@ -486,7 +491,7 @@ export default function Collections({
                   </div>
                   <button
                     disabled={readOnly}
-                    onClick={() => setEdit({ ...item, tagsText: item.tags.join(", ") })}
+                    onClick={() => setEdit({ ...item, tagsText: item.tags.join(", "), opened: item })}
                   >
                     {t("Edit note and tags")}
                   </button>

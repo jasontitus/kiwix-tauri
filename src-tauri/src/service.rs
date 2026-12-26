@@ -349,6 +349,9 @@ pub struct Service {
     import_cancel: Mutex<ImportCancel>,
     #[cfg(test)]
     import_hook: Mutex<Option<ImportHook>>,
+    /// Broadcasts so far: tests run without the application that carries them.
+    #[cfg(test)]
+    library_changes: std::sync::atomic::AtomicUsize,
     spelling: Arc<SpellingManager>,
     /// When the spelling cache was last garbage-collected.
     spelling_swept_at: Mutex<Option<std::time::Instant>>,
@@ -1022,6 +1025,8 @@ impl Service {
             }),
             #[cfg(test)]
             import_hook: Mutex::new(None),
+            #[cfg(test)]
+            library_changes: std::sync::atomic::AtomicUsize::new(0),
             spelling,
             spelling_swept_at: Mutex::new(None),
             pdf_scratch_swept: AtomicBool::new(false),
@@ -3058,6 +3063,8 @@ impl Service {
         }
     }
     pub fn notify_library_changed(&self) {
+        #[cfg(test)]
+        self.library_changes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Ok(app) = self.app.lock() {
             if let Some(app) = app.as_ref() {
                 use tauri::Emitter;

@@ -1100,6 +1100,7 @@ impl Service {
                     });
                     Ok(())
                 })?;
+                self.notify_library_changed();
                 Ok(Value::Null)
             }
             "clear_history" => {
@@ -1111,6 +1112,7 @@ impl Service {
                     s.recent_searches.clear();
                     Ok(())
                 })?;
+                self.notify_library_changed();
                 Ok(Value::Null)
             }
             "export_history" => {
@@ -1238,6 +1240,7 @@ impl Service {
                     s.bookmarks.push(bookmark.clone());
                     Ok(bookmark)
                 })?;
+                self.notify_library_changed();
                 value(bookmark)
             }
             "remove_bookmark" => {
@@ -1249,6 +1252,7 @@ impl Service {
                     s.bookmarks.retain(|b| b.id != id);
                     Ok(())
                 })?;
+                self.notify_library_changed();
                 Ok(Value::Null)
             }
             "export_bookmarks" => {
@@ -1267,7 +1271,9 @@ impl Service {
                 }
                 let _window = self.active_window_guard(&label)?;
                 let input = text(&args, "text")?;
-                value(self.store.update(|s| store::import_bookmarks(input, s))?)
+                let imported = self.store.update(|s| store::import_bookmarks(input, s))?;
+                self.notify_library_changed();
+                value(imported)
             }
             "migrate_library" => {
                 if args.get("privacyGeneration").is_some() {

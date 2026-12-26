@@ -632,6 +632,41 @@ async fn collection_deletions_require_original_current_privacy_authority() {
 }
 
 #[tokio::test]
+async fn reading_list_and_history_changes_are_announced_to_the_other_windows() {
+    let profile = Profile::new();
+    let service = Service::new(profile.0.clone(), false, false).unwrap();
+    let announced = || service.library_changes.load(std::sync::atomic::Ordering::Relaxed);
+    let generation = service.launch_generation();
+    let visit = |title: &str| json!({
+        "privacyGeneration":generation, "bookId":"book", "path":format!("A/{title}"), "title":title, "scroll":0, "create":true,
+    });
+    let saved = service.clone().dispatch("save_bookmark", json!({"bookmark":{
+        "bookId":"book", "path":"A/one", "title":"One", "note":"Note", "tags":["tag"],
+    }})).await.unwrap();
+    assert_eq!(announced(), 1);
+    // A window that knows only an older note keeps the newer one by leaving it out.
+    let tagged = service.clone().dispatch("save_bookmark", json!({"bookmark":{
+        "id":saved["id"], "bookId":"book", "path":"A/one", "tags":["other"],
+    }})).await.unwrap();
+    assert_eq!((&tagged["title"], &tagged["note"], &tagged["tags"]), (&json!("One"), &json!("Note"), &json!(["other"])));
+    assert_eq!(announced(), 2);
+    let export = service.clone().dispatch("export_bookmarks", json!({})).await.unwrap();
+    service.clone().dispatch("remove_bookmark", json!({"id":saved["id"],"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 3);
+    service.clone().dispatch("import_bookmarks", json!({"text":export,"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 4);
+    service.clone().dispatch("record_visit", visit("one")).await.unwrap();
+    service.clone().dispatch("record_visit", visit("two")).await.unwrap();
+    assert_eq!(announced(), 6);
+    let id = service.store.read().unwrap().history[0].id.clone();
+    service.clone().dispatch("remove_history_entry", json!({"id":id,"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 7);
+    service.clone().dispatch("clear_history", json!({"privacyGeneration":generation})).await.unwrap();
+    assert_eq!(announced(), 8);
+    service.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn tracked_bookmarks_are_saved_once_per_article_from_any_section() {
     let profile = Profile::new();
     let service = Service::new(profile.0.clone(), false, false).unwrap();

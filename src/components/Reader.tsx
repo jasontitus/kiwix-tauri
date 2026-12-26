@@ -261,7 +261,9 @@ export function isApplicationShortcut(
   ].includes(action);
 }
 // Only unsaved edits enter this map; reopening a panel never resets a draft.
-type BookmarkDraft = { title: string; note: string; tags: string };
+// A draft holds only the fields that were edited: the others keep following the
+// saved bookmark, which another window, the reading list or a sync can change.
+type BookmarkDraft = { title?: string; note?: string; tags?: string };
 export type ReaderWorkspace = {
   panel: Panel;
   // Only real navigation may create history; pane/document restoration cannot.
@@ -340,14 +342,15 @@ type HighlightChange =
   | { type: "comment"; id: string; comment: string }
   | { type: "remove"; id: string };
 // Annotation operations address the latest native bookmark, never replace a
-// cached metadata/annotation snapshot. New bookmarks alone supply a title.
+// cached metadata/annotation snapshot. Fields left out keep their stored value;
+// a new bookmark needs a title.
 type BookmarkSave = Pick<Bookmark, "bookId" | "path"> &
   (
     | {
         id?: string;
-        title: string;
-        note: string;
-        tags: string[];
+        title?: string;
+        note?: string;
+        tags?: string[];
         highlightChange?: never;
       }
     | (({ id: string; title?: never } | { id?: never; title: string }) & {
@@ -1449,18 +1452,12 @@ export default function Reader(props: ReaderProps) {
   const bookmarkNote = bookmarkDraft?.note ?? savedBookmark?.note ?? "";
   const bookmarkTags =
     bookmarkDraft?.tags ?? savedBookmark?.tags.join(", ") ?? "";
-  const editBookmark = (patch: Partial<BookmarkDraft>) => {
+  const editBookmark = (patch: BookmarkDraft) => {
     latest.current.onWorkspaceChange((previous) => ({
       ...previous,
       bookmarkDrafts: {
         ...previous.bookmarkDrafts,
-        [draftKey]: {
-          title: bookmarkTitle,
-          note: bookmarkNote,
-          tags: bookmarkTags,
-          ...previous.bookmarkDrafts[draftKey],
-          ...patch,
-        },
+        [draftKey]: { ...previous.bookmarkDrafts[draftKey], ...patch },
       },
     }));
   };
@@ -4766,16 +4763,14 @@ export default function Reader(props: ReaderProps) {
       ...(existing ? { id: existing.id } : {}),
       bookId: current.bookId,
       path: existing?.path ?? current.path,
-      title:
-        (draft?.title ?? existing?.title ?? current.title).trim() ||
-        current.title,
-      note: draft?.note ?? existing?.note ?? "",
-      tags: draft
-        ? draft.tags
-            .split(",")
-            .map((tag) => tag.trim())
-            .filter(Boolean)
-        : (existing?.tags ?? []),
+      // The store keeps the fields of a saved bookmark that are left out.
+      ...(!existing || draft?.title !== undefined
+        ? { title: (draft?.title ?? current.title).trim() || current.title }
+        : {}),
+      ...(draft?.note !== undefined ? { note: draft.note } : {}),
+      ...(draft?.tags !== undefined
+        ? { tags: draft.tags.split(",").map((tag) => tag.trim()).filter(Boolean) }
+        : {}),
     });
     if (!saved) return;
     clearBookmarkDraft(key, draft);
@@ -4824,7 +4819,7 @@ export default function Reader(props: ReaderProps) {
       ...(existing ? { id: existing.id } : { title: current.title }),
       bookId: current.bookId,
       path: existing?.path ?? current.path,
-      highlightChange: { type: "add", highlight },
+      highlightChange: { type: "add" as const, highlight },
     });
     if (
       saved &&
@@ -4903,7 +4898,7 @@ export default function Reader(props: ReaderProps) {
       // Same warning as the reading list, when something the person wrote goes
       // too. The button stays enabled, so focus can return to it.
       const unsaved = latest.current.workspace.bookmarkDrafts[key];
-      if (existing.note || existing.tags.length || existing.highlights.length || unsaved?.note.trim() || unsaved?.tags.trim()) {
+      if (existing.note || existing.tags.length || existing.highlights.length || unsaved?.note?.trim() || unsaved?.tags?.trim()) {
         if (!(await confirmAction(withHighlightCount(t(
           "Remove “{title}” from your reading list? Its note and tags will also be removed.",
           { title: existing.title },

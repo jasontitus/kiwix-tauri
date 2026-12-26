@@ -29,18 +29,20 @@ async function handlers(path, names) {
 }
 const collectionCode = await handlers("../src/components/Collections.tsx", ["save", "remove", "clearList", "importList", "exportCollection"]);
 const warningCode = await handlers("../src/components/UI.tsx", ["withHighlightCount"]);
+const readerSaveCode = await handlers("../src/components/Reader.tsx", ["saveBookmark"]);
 const readerRemoveCode = await handlers("../src/components/Reader.tsx", ["removeBookmark"]);
 const pagedCode = await handlers("../src/components/UI.tsx", ["PagedResults"]);
 const binaryCode = await handlers("../src/api.ts", ["saveBytes", "saveResource", "saveMhtml"]);
 const pickerCode = await handlers("../src/api.ts", ["readTextFile"]);
-const bookmark = () => ({ id: "one", bookId: "book", path: "A/Article", title: "Title", note: "Original", tags: ["saved"], tagsText: "saved", highlights: [] });
+const bookmark = () => ({ id: "one", bookId: "book", path: "A/Article", title: "Title", note: "Original", tags: ["saved"], highlights: [] });
+const editor = (changes) => ({ ...bookmark(), tagsText: "saved", opened: bookmark(), ...changes });
 function deferred() {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 }
 function collection(overrides = {}) {
-  const state = { edit: bookmark(), busy: false, refreshed: 0, errors: [], notice: "", importError: "" };
+  const state = { edit: editor({ note: "Edited" }), busy: false, refreshed: 0, errors: [], notice: "", importError: "" };
   const context = vm.createContext({
     edit: state.edit, busy: false, readOnlyRef: { current: false },
     bookmarks: [bookmark(), { ...bookmark(), id: "two" }],
@@ -82,12 +84,63 @@ for (const scenario of ["same draft", "newer text", "another article", "reopened
     const latest = state.edit;
     write.resolve();
     await pending;
-    assert.equal(submitted.note, "Original");
+    assert.equal(submitted.note, "Edited");
     assert.equal(state.edit, scenario === "same draft" ? null : latest);
     assert.equal(state.busy, false);
     assert.equal(state.refreshed, 1);
   });
 }
+
+for (const [name, changes, sent] of [
+  ["only the tags", { tagsText: "saved, new" }, { tags: ["saved", "new"] }],
+  ["only the title", { title: "New title" }, { title: "New title" }],
+  ["an emptied note", { note: "" }, { note: "" }],
+  ["nothing", {}, {}],
+  ["a bookmark removed meanwhile", { id: "gone", tagsText: "" }, { title: "Title", note: "Original", tags: [] }],
+]) {
+  test(`the reading list editor sends what was changed in it: ${name}`, async () => {
+    const edit = editor(changes);
+    let submitted;
+    const { context } = collection({ edit, api: async (_command, args) => { submitted = args.bookmark; } });
+    await context.save({ preventDefault() {} });
+    assert.deepEqual(JSON.parse(JSON.stringify(submitted)), { id: edit.id, bookId: "book", path: "A/Article", ...sent });
+  });
+}
+
+for (const [name, saved, draft, sent] of [
+  ["a tag", true, { tags: "saved, new" }, { id: "one", path: "A/Article", tags: ["saved", "new"] }],
+  ["a cleared title", true, { title: " " }, { id: "one", path: "A/Article", title: "Page" }],
+  ["an unchanged saved article", true, undefined, { id: "one", path: "A/Article" }],
+  ["a new article", false, { note: "Mine" }, { path: "A/Page", title: "Page", note: "Mine" }],
+]) {
+  test(`the reader's bookmark panel sends what was changed in it: ${name}`, async () => {
+    let submitted;
+    const context = vm.createContext({
+      t: (key) => key, tabRef: { current: { bookId: "book", path: "A/Page", title: "Page" } }, bookmarkKey: () => "key",
+      savedBookmarkFor: (bookmarks) => bookmarks[0],
+      latest: { current: { bookmarks: saved ? [bookmark()] : [], settings: { readOnly: false }, workspace: { bookmarkDrafts: draft ? { key: draft } : {} } } },
+      storeBookmark: async (value) => { submitted = value; return value; },
+      clearBookmarkDraft() {}, setPanel() {}, setNotice() {},
+    });
+    vm.runInContext(readerSaveCode, context);
+    await context.saveBookmark({ preventDefault() {} });
+    assert.deepEqual(JSON.parse(JSON.stringify(submitted)), { bookId: "book", ...sent });
+  });
+}
+
+test("a reader draft keeps only the edited fields, so the others follow the saved bookmark", async () => {
+  const edit = await handlers("../src/components/Reader.tsx", ["editBookmark"]);
+  let workspace = { bookmarkDrafts: {} };
+  const context = vm.createContext({
+    draftKey: "key", bookmarkTitle: "Title", bookmarkNote: "Old note", bookmarkTags: "saved",
+    latest: { current: { onWorkspaceChange: (update) => { workspace = update(workspace); } } },
+  });
+  vm.runInContext(edit, context);
+  context.editBookmark({ tags: "saved, new" });
+  assert.deepEqual(JSON.parse(JSON.stringify(workspace.bookmarkDrafts.key)), { tags: "saved, new" });
+  context.editBookmark({ title: "Mine" });
+  assert.deepEqual(JSON.parse(JSON.stringify(workspace.bookmarkDrafts.key)), { tags: "saved, new", title: "Mine" });
+});
 
 test("a failed save preserves the draft and reports the failure", async () => {
   const failure = new Error("Storage is full");
