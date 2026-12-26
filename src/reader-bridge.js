@@ -2659,9 +2659,11 @@
   // Readable where an archive's own background is as light, or as dark, as the
   // theme's text.
   const themeContrastText = (name) => themeSurfaces[name === "dark" ? "light" : "dark"].text;
-  const themeHex = (value) => [1, 3, 5].map((index) => parseInt(value.slice(index, index + 2), 16));
+  // Spelled as `getComputedStyle` reports them.
+  const themeComputed = (value) =>
+    `rgb(${[1, 3, 5].map((index) => parseInt(value.slice(index, index + 2), 16)).join(", ")})`;
   const themeInks = Object.fromEntries(themeNames.map((name) => [name,
-    { text: themeHex(themeSurfaces[name].text), contrast: themeHex(themeContrastText(name)) }]));
+    { text: themeComputed(themeSurfaces[name].text), contrast: themeComputed(themeContrastText(name)) }]));
   const themeExcluded = new Set([
     "IMG", "SVG", "VIDEO", "AUDIO", "IFRAME", "OBJECT", "EMBED", "CANVAS",
     "MAP", "SCRIPT", "STYLE", "LINK", "META", "INPUT", "SELECT", "TEXTAREA",
@@ -2705,6 +2707,8 @@
     orderDirty: false,
     queued: new WeakSet(),
     backdrop: new WeakMap(),
+    // Text colour per element: as read, and as shown once its mark is written.
+    inks: new WeakMap(),
     batch: [],
     readings: [],
   };
@@ -2907,13 +2911,17 @@
     let contrastMark = false;
     // Text without a colour of its own inherits the theme's, or the contrast
     // colour of a box around it, whichever background the archive gave it here.
+    // The marks of a batch are written after all of it was read, so a parent in
+    // the same batch still showed the archive's colour when this was read.
     const { text: themeText, contrast: contrastText } = themeInks[themeState.theme];
-    const isColor = (color) => color.every((part, index) => part === ink?.[index]);
+    const parent = themeState.inks.get(element.parentElement);
+    let shown = parent && (reading.color === parent.read || reading.color === parent.shown)
+      ? parent.shown : reading.color;
     if (background && background[3] >= 0.99 &&
-        (isColor(themeText) || (inherited === "contrast" && isColor(contrastText)))) {
-      const contrast = themeContrast(background, themeText);
+        (shown === themeText || (inherited === "contrast" && shown === contrastText))) {
+      const contrast = themeContrast(background, themeRgb(themeText));
       if (backdrop === "preserved" && contrast < 4.5 &&
-          themeContrast(background, contrastText) > contrast) {
+          themeContrast(background, themeRgb(contrastText)) > contrast) {
         contrastMark = true;
         backdrop = "contrast";
       } else if (inherited === "contrast") inkMark = true;
@@ -2931,6 +2939,9 @@
     reading.ink = inkMark;
     reading.contrast = contrastMark;
     themeState.backdrop.set(element, backdrop);
+    if (contrastMark) shown = contrastText;
+    else if (inkMark) shown = themeText;
+    themeState.inks.set(element, { read: reading.color, shown });
   }
   function writeThemeMarks(reading) {
     if (reading.surface) reading.element.dataset.kiwixSurface = reading.surface;
@@ -3169,6 +3180,7 @@
     themeState.batch.length = 0;
     themeState.queued = new WeakSet();
     themeState.backdrop = new WeakMap();
+    themeState.inks = new WeakMap();
     for (const element of document.querySelectorAll(
       "[data-kiwix-surface],[data-kiwix-ink],[data-kiwix-contrast],[data-kiwix-edge]",
     ))

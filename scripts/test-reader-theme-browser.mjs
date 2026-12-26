@@ -17,7 +17,9 @@ const article = `<style>body{color:#202122;background:#fff}.night{background:#1a
   <table><tr><th id="header" style="background:#b0c4de">Year</th><td id="cell">1905</td></tr></table>
   <div id="icon" style="background:#fff url(data:image/gif;base64,R0lGODlhAQABAAAAACw=)">Icon box</div>
   <div style="background:#fff3cd;color:#664d03"><p id="own-colour">Its own colour</p></div>
-  <div class="night"><p id="navy">Light on navy</p></div>`;
+  <div class="night"><p id="navy">Light on navy</p></div>
+  <main style="color:#202122"><div><div id="boxed" style="background:#fff3cd"><p id="boxed-text">Inside a column with a colour</p></div></div></main>
+  <main style="color:#eee"><div class="night"><p id="navy-boxed">Light column</p></div></main>`;
 
 test("text stays readable on the coloured boxes of an archive", { skip, timeout: 120000 }, async (t) => {
   const bridge = await readFile(new URL("../src/reader-bridge.js", import.meta.url), "utf8");
@@ -59,14 +61,19 @@ test("text stays readable on the coloured boxes of an archive", { skip, timeout:
 
   const original = await colours("original");
   const dark = await colours("dark");
-  for (const id of ["callout", "callout-text", "header", "icon"]) assert.equal(dark[id], TEXT.light, id);
+  for (const id of ["callout", "callout-text", "header", "icon", "boxed", "boxed-text"]) assert.equal(dark[id], TEXT.light, id);
   for (const id of ["plain", "cell", "card", "card-text", "navy", "navy-in-callout"]) assert.equal(dark[id], TEXT.dark, id);
   assert.equal(dark["own-colour"], original["own-colour"]);
+
+  // A page that changes a class or style has the element looked at again.
+  await frame.evaluate(() => { for (const element of document.querySelectorAll("[id]")) element.classList.add("seen"); });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.deepEqual(await colours("dark"), dark);
 
   // A theme with dark text has the same trouble on a dark box.
   for (const theme of ["light", "sepia"]) {
     const seen = await colours(theme);
-    for (const id of ["navy", "navy-in-callout"]) assert.equal(seen[id], TEXT.dark, `${id} in ${theme}`);
+    for (const id of ["navy", "navy-in-callout", "navy-boxed"]) assert.equal(seen[id], TEXT.dark, `${id} in ${theme}`);
     for (const id of ["plain", "callout-text", "header", "card-text"]) assert.equal(seen[id], TEXT.light, `${id} in ${theme}`);
   }
   assert.deepEqual(await colours("original"), original);
